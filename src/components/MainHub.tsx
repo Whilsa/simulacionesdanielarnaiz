@@ -7,7 +7,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { User, PropertyAcquisition, MachineryAcquisition, HiredEmployee, ElectricityContract, NaveFloorPlan, PurchasedVehicle } from '../types.js';
 import { 
   Landmark, Building2, Briefcase, ArrowRight, LogOut, ShieldCheck, Sparkles, 
-  Wrench, Users, KeyRound, GripVertical, RotateCcw, Zap, PhoneCall, ShoppingBag, Truck, Package, Lock, MessageSquare, Scale, Store, RefreshCw
+  Wrench, Users, KeyRound, GripVertical, RotateCcw, Zap, PhoneCall, ShoppingBag, Truck, Package, Lock, MessageSquare, Scale, Store, RefreshCw, Database
 } from 'lucide-react';
 import Footer from './Footer.js';
 import { ChangePasswordModal } from './ChangePasswordModal.js';
@@ -20,12 +20,13 @@ interface MainHubProps {
   onLogout: () => void;
   onOpenDirectMessaging?: () => void;
   onOpenFinishedScrewdrivers?: () => void;
+  onOpenTeacherBackups?: () => void;
   availablePropertiesCount?: number;
 }
 
 type ModuleType = 'bank' | 'company' | 'real_estate' | 'machinery' | 'jobs' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court';
 
-export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenFinishedScrewdrivers, availablePropertiesCount = 5 }: MainHubProps) {
+export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenFinishedScrewdrivers, onOpenTeacherBackups, availablePropertiesCount = 5 }: MainHubProps) {
   const isTeacher = currentUser.role === 'teacher';
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState<number>(0);
@@ -622,7 +623,19 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
             </p>
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto">
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            {isTeacher && onOpenTeacherBackups && (
+              <button
+                type="button"
+                onClick={onOpenTeacherBackups}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 hover:text-amber-950 hover:bg-amber-100 text-xs font-semibold shadow-xs transition cursor-pointer"
+                title="Abrir directamente la pestaña de copias de seguridad y restauración"
+              >
+                <Database className="w-3.5 h-3.5 text-amber-600" />
+                <span>Copias de seguridad y restauración</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleManualRefresh}

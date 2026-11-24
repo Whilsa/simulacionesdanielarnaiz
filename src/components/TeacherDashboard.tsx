@@ -20,8 +20,11 @@ import { ChangePasswordModal } from './ChangePasswordModal.js';
 import Footer from './Footer.js';
 import { formatNumber } from '../lib/formatters.js';
 
+type TeacherDashboardTab = 'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings';
+
 interface TeacherDashboardProps {
   currentUser: User;
+  initialTab?: TeacherDashboardTab;
   onLogout: () => void;
   onBackToHub?: () => void;
 }
@@ -56,8 +59,13 @@ const TEACHER_PRODUCT_PRESETS = {
   }
 };
 
-export default function TeacherDashboard({ currentUser, onLogout, onBackToHub }: TeacherDashboardProps) {
-  const [activeTab, setActiveTab] = useState<'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings'>('students');
+export default function TeacherDashboard({ currentUser, initialTab, onLogout, onBackToHub }: TeacherDashboardProps) {
+  const [activeTab, setActiveTab] = useState<TeacherDashboardTab>(initialTab || 'students');
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
   const [users, setUsers] = useState<User[]>([]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [logs, setLogs] = useState<SystemLog[]>([]);

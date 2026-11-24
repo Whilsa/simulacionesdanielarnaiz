@@ -27,6 +27,7 @@ export default function App() {
   const [isInitializing, setIsInitializing] = useState(true);
   const [activeModule, setActiveModule] = useState<'hub' | 'bank' | 'real_estate' | 'machinery' | 'jobs' | 'company' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court'>('hub');
   const [rawMaterialsTab, setRawMaterialsTab] = useState<'catalogo' | 'mensajeria' | 'facturacion' | 'destornilladores_terminados'>('catalogo');
+  const [teacherBankTab, setTeacherBankTab] = useState<'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings'>('students');
   const [availablePropertiesCount, setAvailablePropertiesCount] = useState<number>(5);
 
   // Price Alert Popup State for Student
@@ -41,6 +42,11 @@ export default function App() {
   const handleOpenFinishedScrewdrivers = () => {
     setRawMaterialsTab('destornilladores_terminados');
     setActiveModule('raw_materials');
+  };
+
+  const handleOpenTeacherBackups = () => {
+    setTeacherBankTab('reset');
+    setActiveModule('bank');
   };
 
   useEffect(() => {
@@ -259,6 +265,7 @@ export default function App() {
         return (
           <TeacherDashboard
             currentUser={currentUser}
+            initialTab={teacherBankTab}
             onLogout={handleLogout}
             onBackToHub={() => setActiveModule('hub')}
           />
@@ -418,11 +425,14 @@ export default function App() {
         onSelectModule={(module) => {
           if (module === 'raw_materials') {
             setRawMaterialsTab('catalogo');
+          } else if (module === 'bank') {
+            setTeacherBankTab('students');
           }
           setActiveModule(module);
         }}
         onOpenDirectMessaging={handleOpenDirectMessaging}
         onOpenFinishedScrewdrivers={handleOpenFinishedScrewdrivers}
+        onOpenTeacherBackups={handleOpenTeacherBackups}
         onLogout={handleLogout}
         availablePropertiesCount={availablePropertiesCount}
       />
