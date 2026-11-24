@@ -30,6 +30,11 @@ import {
   isRentalObligationType,
   mapRentalInvoiceRow,
 } from './src/lib/rentalInvoicing.js';
+import {
+  exportFullSupabaseBackup,
+  inspectBackupPayload,
+  restoreFullSupabaseBackup,
+} from './src/lib/supabaseBackup.js';
 
 const { Pool } = pg;
 const SERVER_INSTANCE_ID = 'inst-' + Math.random().toString(36).substring(2, 11) + '-' + Date.now();
@@ -9257,182 +9262,171 @@ app.post('/api/reset-simulation', async (req, res) => {
   }
 });
 
-// Download full backup (Teacher only)
-app.get('/api/backup', (req, res) => {
+// Download full backup directly from PostgreSQL/Supabase (Teacher only, read-only REPEATABLE READ snapshot)
+app.get('/api/backup', async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({
+      error: 'No hay conexión activa con PostgreSQL/Supabase. No se puede generar una copia de seguridad completa.'
+    });
+  }
+
   try {
-    const db = readDb();
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', 'attachment; filename=egobey_backup.json');
-    res.send(JSON.stringify(db, null, 2));
+    let serverVersion = '1.2.1';
+    try {
+      const pkgPath = path.join(process.cwd(), 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        if (pkg?.version) serverVersion = String(pkg.version);
+      }
+    } catch {
+      // Ignore package version lookup errors
+    }
+
+    const backup = await exportFullSupabaseBackup(dbPool, {
+      dbFilePath: DB_FILE,
+      databaseUrl: process.env.DATABASE_URL,
+      serverVersion,
+    });
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${backup.filename}"`);
+    res.setHeader('X-Backup-Format-Version', backup.formatVersion);
+    res.setHeader('X-Backup-Tables', String(backup.inventory.totalTables));
+    res.setHeader('X-Backup-Rows', String(backup.inventory.totalRows));
+    res.send(JSON.stringify(backup, null, 2));
   } catch (error: any) {
-    res.status(500).json({ error: 'Error al generar la copia de seguridad: ' + error.message });
+    console.error('[Backup Export Error]:', error);
+    res.status(500).json({
+      error: 'Error al generar la copia de seguridad completa desde Supabase: ' + (error?.message || String(error))
+    });
   }
 });
 
-// Restore full backup (Teacher only)
-// Restore full backup (Teacher only)
+// Inspect & validate a backup JSON file before confirmation (read-only, does not modify DB or memory)
+app.post('/api/backup/inspect', (req, res) => {
+  try {
+    const inspection = inspectBackupPayload(req.body);
+    return res.status(inspection.valid ? 200 : 400).json(inspection);
+  } catch (error: any) {
+    return res.status(400).json({
+      valid: false,
+      format: 'invalid',
+      formatLabel: 'Archivo inválido',
+      errors: ['Error al analizar la copia de seguridad: ' + (error?.message || String(error))],
+      warnings: [],
+      tableSummaries: [],
+      excludedInternalTables: [],
+      integrityVerified: false,
+      totalTables: 0,
+      totalRows: 0,
+      exportedAt: null,
+      applicationName: null,
+    });
+  }
+});
+
+// Restore full backup atomically into PostgreSQL/Supabase (Teacher only, explicit confirmation required)
 app.post('/api/restore', async (req, res) => {
   try {
-    const backup = req.body;
-    if (!backup || typeof backup !== 'object') {
-      return res.status(400).json({ error: 'Formato de copia de seguridad inválido.' });
-    }
-    
-    // Structure validation
-    if (!Array.isArray(backup.users) || !Array.isArray(backup.transfers) || !Array.isArray(backup.systemLogs)) {
-      return res.status(400).json({ error: 'La copia de seguridad no contiene la estructura requerida (users, transfers, systemLogs).' });
-    }
+    const result = await restoreFullSupabaseBackup(dbPool, req.body);
 
-    // Ensure there is a teacher, and preserve credentials
-    let teacher = backup.users.find((u: any) => u.role === 'teacher' || u.id === 'profesor-1');
-    if (!teacher) {
-      backup.users.unshift({
-        id: 'profesor-1',
-        username: 'pupdaniel',
-        password: '1987',
-        role: 'teacher',
-        name: 'Profesor de Contabilidad',
-        accountNumber: 'ES000000000000000000',
-        balance: 0
-      });
-    } else {
-      teacher.username = 'pupdaniel';
-      teacher.password = teacher.password || '1987';
-    }
-
-    if (dbPool) {
-      const client = await dbPool.connect();
-      try {
-        await client.query('BEGIN');
-        // 1. Acquire exclusive PostgreSQL maintenance advisory lock across the database
-        await client.query('SELECT pg_advisory_xact_lock(987654321)');
-
-        // 2. Atomic purge of tables in foreign-key / dependency order
-        await client.query('DELETE FROM movimientos');
-        await client.query('DELETE FROM facturas_alquiler');
-        await client.query('DELETE FROM adquisiciones');
-        await client.query('DELETE FROM obligaciones_pago');
-        await client.query('DELETE FROM prestamos');
-        await client.query('DELETE FROM maquinaria_adquisiciones');
-        await client.query('DELETE FROM ofertas_empleo');
-        await client.query('DELETE FROM empleados_contratados');
-        await client.query('DELETE FROM registros_nomina');
-        await client.query('DELETE FROM obligaciones_fiscales');
-        await client.query('DELETE FROM contratos_electricos');
-        await client.query('DELETE FROM facturas_electricidad');
-        await client.query('DELETE FROM contratos_telecom');
-        await client.query('DELETE FROM facturas_telecom');
-        await client.query('DELETE FROM pedidos_oficina');
-        await client.query('DELETE FROM vehiculos_comprados');
-        await client.query('DELETE FROM materias_primas_pedidos');
-        await client.query('DELETE FROM materias_primas_inventario');
-        await client.query('DELETE FROM perfiles_empresa');
-        await client.query('DELETE FROM contactos_mercado');
-        await client.query('DELETE FROM market_messages');
-        await client.query('DELETE FROM notificaciones');
-        await client.query('DELETE FROM demandas_judiciales');
-        await client.query('DELETE FROM planos_distribucion_naves');
-        await client.query('DELETE FROM inmuebles');
-        await client.query('DELETE FROM anuncios_materia_prima');
-        await client.query('DELETE FROM cuentas');
-
-        // 3. Atomically restore accounts
-        for (const u of backup.users) {
-          await client.query(
-            `INSERT INTO cuentas (id, alumno, saldo, usuario, password, account_number, role, level)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET
-               alumno = EXCLUDED.alumno,
-               saldo = EXCLUDED.saldo,
-               usuario = EXCLUDED.usuario,
-               password = EXCLUDED.password,
-               account_number = EXCLUDED.account_number,
-               role = EXCLUDED.role,
-               level = EXCLUDED.level`,
-            [u.id, u.name, Number(u.balance || 0), u.username || u.id, u.password || '1234', u.accountNumber || 'ES000000000000000000', u.role || 'student', u.level || 1]
-          );
-        }
-
-        // 4. Atomically restore movements
-        for (const tx of (backup.transfers || [])) {
-          const nowIso = tx.timestamp || new Date().toISOString();
-          await client.query(
-            `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-             VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (id) DO NOTHING`,
-            [tx.id + '-out', tx.senderId, tx.amount, nowIso, tx.concept, tx.senderId, tx.senderName, tx.senderAccount, tx.receiverId, tx.receiverName, tx.receiverAccount]
-          );
-          await client.query(
-            `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-             VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)
-             ON CONFLICT (id) DO NOTHING`,
-            [tx.id + '-in', tx.receiverId, tx.amount, nowIso, tx.concept, tx.senderId, tx.senderName, tx.senderAccount, tx.receiverId, tx.receiverName, tx.receiverAccount]
-          );
-        }
-
-        // 5. Restore properties if present
-        if (Array.isArray(backup.properties)) {
-          for (const p of backup.properties) {
-            await client.query(
-              `INSERT INTO inmuebles (id, titulo, tipo, operacion, precio, superficie, ubicacion, caracteristicas, estado, comprador_id, inquilino_id, fecha_creacion, imagen_url)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-               ON CONFLICT (id) DO NOTHING`,
-              [p.id, p.title, p.type, p.operation, p.price, p.surface || null, p.location || null, p.features ? JSON.stringify(p.features) : null, p.status, p.buyerId || null, p.tenantId || null, p.createdAt || new Date().toISOString(), p.imageUrl || null]
-            );
-          }
-        }
-
-        // 6. Restore raw material announcements if present
-        if (Array.isArray(backup.rawMaterialAnnouncements)) {
-          for (const ann of backup.rawMaterialAnnouncements) {
-            await client.query(
-              `INSERT INTO anuncios_materia_prima (id, tipo, material_id, titulo, descripcion, precio_unitario, unidad, stock_disponible, vendedor_id, vendedor_nombre, fecha_creacion)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-               ON CONFLICT (id) DO NOTHING`,
-              [ann.id, ann.type, ann.materialId, ann.title, ann.description, ann.unitPrice, ann.unit, ann.availableStock, ann.sellerId, ann.sellerName, ann.createdAt || new Date().toISOString()]
-            );
-          }
-        }
-
-        // 7. Restore loans if present
-        if (Array.isArray(backup.loans)) {
-          for (const loan of backup.loans) {
-            await client.query(
-              `INSERT INTO prestamos (id, alumno_id, alumno_nombre, tipo, capital_inicial, capital_pendiente, plazo_meses, cuotas_pagadas, tipo_interes, tipo_interes_aplicado, tae, estado, fecha_concesion, importe_cuota, impagado, cuotas_impagadas)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-               ON CONFLICT (id) DO NOTHING`,
-              [loan.id, loan.studentId, loan.studentName, loan.type, loan.initialCapital, loan.remainingCapital, loan.termMonths, loan.paidInstallments, loan.interestRateType, loan.interestRate, loan.tae, loan.status, loan.grantedAt, loan.installmentAmount, loan.unpaid || false, loan.unpaidCount || 0]
-            );
-          }
-        }
-
-        await client.query('COMMIT');
-      } catch (dbErr) {
-        await client.query('ROLLBACK');
-        throw dbErr;
-      } finally {
-        client.release();
-      }
-    }
-
-    // POST-COMMIT: Update memory and db.json ONLY after PostgreSQL transaction succeeds
-    writeDb(backup);
-
-    // Append restoration log
-    const db = readDb();
-    const newLog: SystemLog = {
-      id: generateId('log'),
-      action: 'RESET_SIMULATION',
-      details: 'Copia de seguridad restaurada de forma exitosa y atómica en PostgreSQL por el profesor.',
-      timestamp: new Date().toISOString()
+    // POST-COMMIT ONLY: Rebuild local in-memory / db.json state from the committed PostgreSQL state
+    const cleanSkeleton: DatabaseSchema = {
+      users: [],
+      transfers: [],
+      systemLogs: Array.isArray(result.auxiliaryAppState?.systemLogs)
+        ? [...result.auxiliaryAppState.systemLogs]
+        : [],
+      properties: [],
+      acquisitions: [],
+      paymentObligations: [],
+      loans: [],
+      machineryAcquisitions: [],
+      jobListings: [],
+      hiredEmployees: [],
+      payrollRecords: [],
+      taxObligations: [],
+      electricityContracts: [],
+      electricityBills: [],
+      naveFloorPlans: [],
+      telecomContracts: [],
+      telecomInvoices: [],
+      officeOrders: [],
+      relocationInvoices: Array.isArray(result.auxiliaryAppState?.relocationInvoices)
+        ? [...result.auxiliaryAppState.relocationInvoices]
+        : [],
+      rentalInvoices: [],
+      purchasedVehicles: [],
+      unifiedMonthlyInvoices: [],
+      rawMaterialAnnouncements: [],
+      rawMaterialOrders: [],
+      rawMaterialInventories: [],
+      teacherScrewdriverListings: [],
+      marketMessages: [],
+      companyProfiles: [],
+      marketContacts: [],
+      courtLawsuits: [],
+      notifications: [],
+      defaultInitialBalance:
+        typeof result.auxiliaryAppState?.defaultInitialBalance === 'number'
+          ? result.auxiliaryAppState.defaultInitialBalance
+          : 1000,
+      isSeed: false,
     };
-    db.systemLogs.unshift(newLog);
-    writeDb(db);
 
-    res.json({ success: true, message: 'Copia de seguridad restaurada con éxito y atomicidad garantizada.' });
+    const restoreLog: SystemLog = {
+      id: generateId('log'),
+      action: 'RESTORE_BACKUP',
+      details:
+        result.format === 'v2_supabase_full'
+          ? `Copia completa de Supabase (v2.0) restaurada atómicamente: ${result.restoredTables} tablas, ${result.totalRestoredRows} registros verificados.`
+          : `Copia antigua parcial (v1) restaurada atómicamente en PostgreSQL (${result.totalRestoredRows} registros importados).`,
+      timestamp: new Date().toISOString(),
+    };
+
+    if ((result.tableCounts.cuentas || 0) > 0) {
+      // Reset db.json skeleton first so restoreFromSupabase does not retain stale pre-restore arrays for empty tables
+      fs.writeFileSync(DB_FILE, JSON.stringify(cleanSkeleton, null, 2), 'utf-8');
+      await restoreFromSupabase();
+
+      const syncedDb = readDb();
+      if (typeof result.auxiliaryAppState?.defaultInitialBalance === 'number') {
+        syncedDb.defaultInitialBalance = result.auxiliaryAppState.defaultInitialBalance;
+      }
+      if (Array.isArray(result.auxiliaryAppState?.relocationInvoices)) {
+        syncedDb.relocationInvoices = result.auxiliaryAppState.relocationInvoices;
+      }
+      const baseLogs = Array.isArray(result.auxiliaryAppState?.systemLogs)
+        ? [...result.auxiliaryAppState.systemLogs]
+        : (syncedDb.systemLogs || []);
+      syncedDb.systemLogs = [restoreLog, ...baseLogs];
+      writeDb(syncedDb);
+    } else {
+      cleanSkeleton.systemLogs.unshift(restoreLog);
+      fs.writeFileSync(DB_FILE, JSON.stringify(cleanSkeleton, null, 2), 'utf-8');
+    }
+
+    clearAllSessionCaches();
+
+    return res.json({
+      success: true,
+      format: result.format,
+      formatLabel: result.formatLabel,
+      restoredTables: result.restoredTables,
+      totalRestoredRows: result.totalRestoredRows,
+      tableCounts: result.tableCounts,
+      warnings: result.warnings,
+      message:
+        result.format === 'v2_supabase_full'
+          ? `Copia de seguridad completa restaurada con éxito (${result.restoredTables} tablas, ${result.totalRestoredRows} registros verificados en PostgreSQL).`
+          : `Copia antigua parcial (v1) restaurada (${result.totalRestoredRows} registros). Recuerda que este formato antiguo no incluía todas las tablas de Supabase.`,
+    });
   } catch (error: any) {
     console.error('[Restore Error]:', error);
-    res.status(500).json({ error: 'Error al restaurar la copia de seguridad: ' + (error.message || String(error)) });
+    const statusCode = error?.statusCode && Number.isInteger(error.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({
+      error: 'Error al restaurar la copia de seguridad: ' + (error?.message || String(error)),
+    });
   }
 });
 

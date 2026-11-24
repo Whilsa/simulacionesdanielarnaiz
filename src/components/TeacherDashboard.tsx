@@ -132,6 +132,24 @@ export default function TeacherDashboard({ currentUser, onLogout, onBackToHub }:
   const [showRestoreSuggestion, setShowRestoreSuggestion] = useState(false);
   const [backupSuccess, setBackupSuccess] = useState('');
   const [backupError, setBackupError] = useState('');
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [isInspectingBackup, setIsInspectingBackup] = useState(false);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const [pendingRestorePayload, setPendingRestorePayload] = useState<any>(null);
+  const [pendingRestoreFilename, setPendingRestoreFilename] = useState('');
+  const [pendingRestoreSummary, setPendingRestoreSummary] = useState<{
+    valid: boolean;
+    format: 'v2_supabase_full' | 'legacy_v1_partial' | 'invalid';
+    formatLabel: string;
+    exportedAt: string | null;
+    totalTables: number;
+    totalRows: number;
+    tableSummaries: Array<{ tableName: string; rowCount: number; empty: boolean; classification: string }>;
+    errors: string[];
+    warnings: string[];
+    integrityVerified: boolean;
+  } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Supabase Status State
   const [supabaseStatus, setSupabaseStatus] = useState<{
@@ -345,41 +363,134 @@ export default function TeacherDashboard({ currentUser, onLogout, onBackToHub }:
     }
   };
 
-  const handleManualExport = () => {
-    window.location.href = '/api/backup';
+  const handleManualExport = async () => {
+    setBackupError('');
+    setBackupSuccess('');
+    setIsExportingBackup(true);
+    try {
+      const response = await fetch('/api/backup');
+      if (!response.ok) {
+        let errMsg = 'Error al generar la copia de seguridad desde Supabase.';
+        try {
+          const errData = await response.json();
+          if (errData?.error) errMsg = errData.error;
+        } catch {
+          // ignore json parse failure
+        }
+        setBackupError(errMsg);
+        return;
+      }
+
+      const contentDisposition = response.headers.get('Content-Disposition') || '';
+      const filenameMatch = contentDisposition.match(/filename="?([^";]+)"?/i);
+      const fallbackNow = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const fallbackName = `contalab_backup_${fallbackNow.getFullYear()}-${pad(fallbackNow.getMonth() + 1)}-${pad(fallbackNow.getDate())}_${pad(fallbackNow.getHours())}${pad(fallbackNow.getMinutes())}${pad(fallbackNow.getSeconds())}.json`;
+      const filename = filenameMatch?.[1] || fallbackName;
+
+      const tablesHeader = response.headers.get('X-Backup-Tables');
+      const rowsHeader = response.headers.get('X-Backup-Rows');
+      const blob = await response.blob();
+
+      const downloadUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = downloadUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(downloadUrl);
+
+      const summaryDetail = tablesHeader && rowsHeader
+        ? ` (${tablesHeader} tablas de Supabase, ${rowsHeader} registros)`
+        : '';
+      setBackupSuccess(`Copia de seguridad completa descargada: ${filename}${summaryDetail}.`);
+    } catch (err: any) {
+      setBackupError('Error de red al descargar la copia de seguridad: ' + (err?.message || String(err)));
+    } finally {
+      setIsExportingBackup(false);
+    }
   };
 
+  const handleCancelRestorePreview = () => {
+    setPendingRestorePayload(null);
+    setPendingRestoreFilename('');
+    setPendingRestoreSummary(null);
+    if (backupFileInputRef.current) {
+      backupFileInputRef.current.value = '';
+    }
+  };
 
   const handleManualImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setBackupError('');
     setBackupSuccess('');
+    setPendingRestorePayload(null);
+    setPendingRestoreSummary(null);
     const file = e.target.files?.[0];
     if (!file) return;
+
+    setPendingRestoreFilename(file.name);
+    setIsInspectingBackup(true);
 
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
         const content = event.target?.result as string;
         const json = JSON.parse(content);
-        
-        const response = await fetch('/api/restore', {
+
+        const inspectRes = await fetch('/api/backup/inspect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(json)
         });
-
-        if (response.ok) {
-          setBackupSuccess('Copia de seguridad importada y restaurada de forma exitosa.');
-          fetchData();
+        const summary = await inspectRes.json();
+        setPendingRestoreSummary(summary);
+        if (summary?.valid) {
+          setPendingRestorePayload(json);
         } else {
-          const data = await response.json();
-          setBackupError(data.error || 'Error al procesar el archivo en el servidor.');
+          setBackupError(
+            (summary?.errors && summary.errors.join(' ')) ||
+            'El archivo seleccionado no es una copia de seguridad válida.'
+          );
         }
       } catch (err: any) {
-        setBackupError('Error al leer el archivo JSON: ' + err.message);
+        setBackupError('Error al leer o analizar el archivo JSON: ' + (err?.message || String(err)));
+      } finally {
+        setIsInspectingBackup(false);
       }
     };
+    reader.onerror = () => {
+      setIsInspectingBackup(false);
+      setBackupError('No se pudo leer el archivo seleccionado.');
+    };
     reader.readAsText(file);
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestorePayload || !pendingRestoreSummary?.valid) return;
+    setBackupError('');
+    setBackupSuccess('');
+    setIsRestoringBackup(true);
+
+    try {
+      const response = await fetch('/api/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pendingRestorePayload)
+      });
+      const data = await response.json();
+      if (response.ok && data?.success) {
+        setBackupSuccess(data.message || 'Copia de seguridad importada y restaurada de forma exitosa.');
+        handleCancelRestorePreview();
+        fetchData();
+      } else {
+        setBackupError(data?.error || 'Error al restaurar la copia de seguridad en el servidor.');
+      }
+    } catch (err: any) {
+      setBackupError('Error de red al restaurar la copia de seguridad: ' + (err?.message || String(err)));
+    } finally {
+      setIsRestoringBackup(false);
+    }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -1855,22 +1966,36 @@ export default function TeacherDashboard({ currentUser, onLogout, onBackToHub }:
                     </div>
                   </div>
 
+                  {(isExportingBackup || isInspectingBackup || isRestoringBackup) && (
+                    <div className="bg-amber-50 border-l-4 border-amber-500 p-3.5 rounded-r-xl flex items-center space-x-2.5 text-xs text-amber-900 font-semibold animate-fade-in">
+                      <RefreshCw className="w-4 h-4 text-amber-600 shrink-0 animate-spin" />
+                      <span>
+                        {isExportingBackup
+                          ? 'Generando instantánea de solo lectura desde PostgreSQL/Supabase...'
+                          : isInspectingBackup
+                            ? 'Validando estructura, inventario e integridad de la copia seleccionada...'
+                            : 'Restaurando copia de seguridad de forma atómica en PostgreSQL/Supabase...'}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {/* Export Card */}
                     <div className="p-4 rounded-xl bg-slate-50 border border-slate-100 flex flex-col justify-between">
                       <div>
-                        <span className="text-xs font-bold text-slate-700 block mb-1">Exportar copia</span>
+                        <span className="text-xs font-bold text-slate-700 block mb-1">Exportar copia completa</span>
                         <span className="text-[11px] text-slate-400 leading-relaxed block mb-4">
-                          Descarga un archivo JSON con todos los alumnos, contraseñas, saldos e historial de transferencias actuales.
+                          Descarga un archivo JSON directamente desde Supabase con todas las tablas y registros de negocio de ContaLab.
                         </span>
                       </div>
                       <button
                         type="button"
+                        disabled={isExportingBackup || isRestoringBackup}
                         onClick={handleManualExport}
-                        className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs rounded-lg transition-all flex items-center justify-center space-x-1.5 shadow-sm cursor-pointer"
+                        className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs rounded-lg transition-all flex items-center justify-center space-x-1.5 shadow-sm cursor-pointer disabled:opacity-50"
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Descargar JSON</span>
+                        {isExportingBackup ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                        <span>{isExportingBackup ? 'Generando JSON...' : 'Descargar JSON'}</span>
                       </button>
                     </div>
 
@@ -1879,21 +2004,96 @@ export default function TeacherDashboard({ currentUser, onLogout, onBackToHub }:
                       <div>
                         <span className="text-xs font-bold text-slate-700 block mb-1">Importar copia</span>
                         <span className="text-[11px] text-slate-400 leading-relaxed block mb-4">
-                          Sube un archivo JSON de copia de seguridad previamente descargado para restaurar el estado completo de la clase.
+                          Selecciona un archivo JSON de copia de seguridad para revisar su resumen y confirmar la restauración en Supabase.
                         </span>
                       </div>
-                      <label className="w-full py-2 px-3 bg-slate-800 hover:bg-slate-900 text-white font-semibold text-xs rounded-lg transition-all flex items-center justify-center space-x-1.5 shadow-sm cursor-pointer text-center">
+                      <label className={`w-full py-2 px-3 bg-slate-800 hover:bg-slate-900 text-white font-semibold text-xs rounded-lg transition-all flex items-center justify-center space-x-1.5 shadow-sm text-center ${isRestoringBackup || isExportingBackup ? 'opacity-50 pointer-events-none' : 'cursor-pointer'}`}>
                         <Upload className="w-3.5 h-3.5" />
-                        <span>Subir copia JSON</span>
+                        <span>{isInspectingBackup ? 'Analizando archivo...' : 'Subir copia JSON'}</span>
                         <input
+                          ref={backupFileInputRef}
                           type="file"
                           accept=".json"
+                          disabled={isRestoringBackup || isExportingBackup}
                           onChange={handleManualImport}
                           className="hidden"
                         />
                       </label>
                     </div>
                   </div>
+
+                  {/* Pre-restore summary & explicit confirmation */}
+                  {pendingRestoreSummary && (
+                    <div className={`p-4 rounded-xl border space-y-3 animate-fade-in ${
+                      !pendingRestoreSummary.valid
+                        ? 'bg-rose-50/70 border-rose-200'
+                        : pendingRestoreSummary.format === 'legacy_v1_partial'
+                          ? 'bg-amber-50/70 border-amber-200'
+                          : 'bg-emerald-50/50 border-emerald-200'
+                    }`}>
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div>
+                          <span className="text-xs font-bold text-slate-900 block">
+                            Resumen de la copia seleccionada: <span className="font-mono">{pendingRestoreFilename}</span>
+                          </span>
+                          <span className="text-[11px] text-slate-600 block mt-0.5">
+                            Formato: <strong>{pendingRestoreSummary.formatLabel}</strong> • Fecha:{' '}
+                            <strong>
+                              {pendingRestoreSummary.exportedAt
+                                ? new Date(pendingRestoreSummary.exportedAt).toLocaleString('es-ES')
+                                : 'No especificada (formato antiguo)'}
+                            </strong>
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700">
+                          {pendingRestoreSummary.totalTables} tablas • {pendingRestoreSummary.totalRows} registros
+                        </span>
+                      </div>
+
+                      {pendingRestoreSummary.warnings.length > 0 && (
+                        <div className="p-2.5 rounded-lg bg-amber-100/80 border border-amber-300 text-[11px] text-amber-900 space-y-1">
+                          {pendingRestoreSummary.warnings.map((w, idx) => (
+                            <p key={idx}>{w}</p>
+                          ))}
+                        </div>
+                      )}
+
+                      {pendingRestoreSummary.tableSummaries.length > 0 && (
+                        <div className="max-h-44 overflow-y-auto bg-white rounded-lg border border-slate-200 p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                          {pendingRestoreSummary.tableSummaries.map((t) => (
+                            <div key={t.tableName} className="flex items-center justify-between px-2 py-1 rounded bg-slate-50">
+                              <span className="font-mono text-slate-700 truncate mr-2" title={t.tableName}>{t.tableName}</span>
+                              <span className={`font-mono font-bold shrink-0 ${t.empty ? 'text-slate-400' : 'text-slate-800'}`}>
+                                {t.rowCount}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isRestoringBackup}
+                          onClick={handleCancelRestorePreview}
+                          className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold text-xs rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Cancelar
+                        </button>
+                        {pendingRestoreSummary.valid && (
+                          <button
+                            type="button"
+                            disabled={isRestoringBackup}
+                            onClick={handleConfirmRestore}
+                            className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs rounded-lg flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {isRestoringBackup ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                            <span>{isRestoringBackup ? 'Restaurando...' : 'Confirmar y restaurar copia'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="bg-rose-50 border-l-4 border-rose-500 p-4 rounded-r-xl">
