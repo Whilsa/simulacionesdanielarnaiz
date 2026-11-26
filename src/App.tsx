@@ -21,6 +21,7 @@ import CourtPortal from './components/CourtPortal.js';
 import PriceAlertModal from './components/PriceAlertModal.js';
 import { ArrowLeft, Landmark } from 'lucide-react';
 import { StudentSessionProvider } from './context/StudentSessionContext.js';
+import { authFetch } from './lib/authHeaders.js';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -56,18 +57,35 @@ export default function App() {
       try {
         const parsed = JSON.parse(savedUser);
 
-        // Security requirement: Students MUST possess a valid cryptographically issued sessionToken
-        if (parsed.role === 'student' && !parsed.sessionToken) {
-          console.warn('[Session Security] Sesión previa de alumno sin token HMAC detectada. Se requiere iniciar sesión con usuario y contraseña.');
+        // Security requirement: Every user (student or teacher) MUST possess a valid cryptographically issued sessionToken
+        if (!parsed.sessionToken) {
+          console.warn('[Session Security] Sesión previa sin token HMAC detectada. Se requiere iniciar sesión con usuario y contraseña.');
           localStorage.removeItem('bes_sim_user');
           setCurrentUser(null);
           setIsInitializing(false);
           return;
         }
 
-        fetch('/api/users')
-          .then(res => (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : null)
+        fetch('/api/users', {
+          headers: {
+            'Authorization': `Bearer ${parsed.sessionToken}`,
+            'x-session-token': parsed.sessionToken
+          }
+        })
+          .then(async res => {
+            if (res.status === 401 || res.status === 403) {
+              localStorage.removeItem('bes_sim_user');
+              setCurrentUser(null);
+              return null;
+            }
+            return (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : { _fallback: true };
+          })
           .then(data => {
+            if (!data) return;
+            if (data._fallback) {
+              setCurrentUser(parsed);
+              return;
+            }
             if (data && Array.isArray(data.users)) {
               const exists = data.users.some((u: User) => u.id === parsed.id || u.username?.toLowerCase() === parsed.username?.toLowerCase());
               if (exists) {
@@ -115,7 +133,7 @@ export default function App() {
 
     const checkStudentPriceAlerts = async () => {
       try {
-        const res = await fetch('/api/raw-materials/announcements');
+        const res = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
         if (!res.ok) return;
         const data = await res.json();
         if (data && Array.isArray(data.announcements)) {
@@ -176,7 +194,7 @@ export default function App() {
   useEffect(() => {
     if (currentUser?.id) {
       // Fetch property count for hub badge
-      fetch('/api/properties')
+      authFetch('/api/properties', {}, currentUser.sessionToken)
         .then(res => (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : null)
         .then(data => {
           if (data && data.properties) {
@@ -226,9 +244,20 @@ export default function App() {
 
   const handleRefreshUser = useCallback(() => {
     const activeUser = currentUserRef.current;
-    if (!activeUser) return;
-    fetch('/api/users')
-      .then(r => (r.ok && r.headers.get('content-type')?.includes('application/json')) ? r.json() : null)
+    if (!activeUser || !activeUser.sessionToken) return;
+    fetch('/api/users', {
+      headers: {
+        'Authorization': `Bearer ${activeUser.sessionToken}`,
+        'x-session-token': activeUser.sessionToken
+      }
+    })
+      .then(r => {
+        if (r.status === 401 || r.status === 403) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          return null;
+        }
+        return (r.ok && r.headers.get('content-type')?.includes('application/json')) ? r.json() : null;
+      })
       .then(d => {
         if (d && d.users) {
           const u = d.users.find((x: User) => x.id === activeUser.id);

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { User, TeacherScrewdriverListing } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface StudentFinishedScrewdriversSectionProps {
   currentUser: User;
@@ -49,13 +50,13 @@ export default function StudentFinishedScrewdriversSection({
     setError('');
     try {
       const studentIdentifier = currentUser.id || currentUser.username;
-      const res = await fetch(`/api/teacher/screwdriver-listings/student?studentId=${encodeURIComponent(studentIdentifier)}`, {
+      const res = await authFetch(`/api/teacher/screwdriver-listings/student?studentId=${encodeURIComponent(studentIdentifier)}`, {
         headers: {
           'x-user-id': currentUser.id || '',
           'x-username': currentUser.username || '',
           'x-user-role': currentUser.role || 'student'
         }
-      });
+      }, currentUser.sessionToken);
       if (res.status === 403) {
         setError('Acceso restringido: Solo las cuentas de nivel 2 pueden consultar estos anuncios.');
         setListings([]);
@@ -114,7 +115,7 @@ export default function StudentFinishedScrewdriversSection({
     setSuccess('');
 
     try {
-      const res = await fetch(`/api/teacher/screwdriver-listings/${selectedListing.id}/buy`, {
+      const res = await authFetch(`/api/teacher/screwdriver-listings/${selectedListing.id}/buy`, {
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',

@@ -13,6 +13,7 @@ import Footer from './Footer.js';
 import { ChangePasswordModal } from './ChangePasswordModal.js';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface MainHubProps {
   currentUser: User;
@@ -43,8 +44,8 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
 
     try {
       const [marketRes, courtRes] = await Promise.all([
-        fetch(`/api/market/messages/unread-count?userId=${currentUser.id}`),
-        fetch(`/api/court/unread-count?userId=${currentUser.id}&role=${currentUser.role || ''}`)
+        authFetch(`/api/market/messages/unread-count?userId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/court/unread-count?userId=${currentUser.id}&role=${currentUser.role || ''}`, {}, currentUser.sessionToken)
       ]);
 
       if (!marketRes.ok || !courtRes.ok) {
@@ -142,11 +143,11 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
   const fetchFallbackHubData = async () => {
     try {
       const [compRes, cRes, fpRes, telRes, offRes] = await Promise.all([
-        fetch(`/api/company/${currentUser.id}`),
-        fetch(`/api/electricity/contracts?studentId=${currentUser.id}`),
-        fetch(`/api/electricity/floor-plans?studentId=${currentUser.id}`),
-        fetch(`/api/telecom/contracts?studentId=${currentUser.id}`),
-        fetch(`/api/office-store/orders?studentId=${currentUser.id}`)
+        authFetch(`/api/company/${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/electricity/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/electricity/floor-plans?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/telecom/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/office-store/orders?studentId=${currentUser.id}`, {}, currentUser.sessionToken)
       ]);
       if (compRes.ok && compRes.headers.get('content-type')?.includes('application/json')) {
         const cData = await compRes.json();
@@ -233,11 +234,11 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
     }
     if (moduleId === 'court') {
       setUnreadCourtCount(0);
-      fetch('/api/court/notifications/mark-read', {
+      authFetch('/api/court/notifications/mark-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id, role: currentUser.role })
-      }).catch(() => {});
+      }, currentUser.sessionToken).catch(() => {});
     }
     onSelectModule(moduleId);
   };
@@ -501,11 +502,11 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
               type="button"
               onClick={() => {
                 setUnreadCourtCount(0);
-                fetch('/api/court/notifications/mark-read', {
+                authFetch('/api/court/notifications/mark-read', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ userId: currentUser.id, role: currentUser.role })
-                }).catch(() => {});
+                }, currentUser.sessionToken).catch(() => {});
                 onSelectModule('court');
               }}
               className="relative flex items-center gap-2 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 px-3 py-1.5 rounded-xl border border-amber-500/40 transition cursor-pointer group shadow-sm"

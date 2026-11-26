@@ -7,6 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { User } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
 import { Building2, Wrench, Landmark, Trash2, Edit3, ShieldAlert, CheckCircle2, AlertTriangle, FileText, Search, RefreshCw, X } from 'lucide-react';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface TeacherAssetsAndDebtsManagementProps {
   students: User[];
@@ -35,7 +36,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   const fetchCompanyData = async (studentId: string) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/company/${studentId}`);
+      const res = await authFetch(`/api/company/${studentId}`);
       const data = await res.json();
       if (data) {
         setCompanyData(data);
@@ -51,7 +52,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   const handleDeleteObligation = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar esta deuda u obligación de pago?')) return;
     try {
-      const res = await fetch(`/api/obligations/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/obligations/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setMsg({ type: 'success', text: 'Deuda/Obligación eliminada correctamente.' });
         fetchCompanyData(selectedStudentId);
@@ -64,7 +65,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   const handleDeleteAcquisition = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este inmueble/alquiler del historial del alumno?')) return;
     try {
-      const res = await fetch(`/api/acquisitions/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/acquisitions/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setMsg({ type: 'success', text: 'Inmueble eliminado correctamente.' });
         fetchCompanyData(selectedStudentId);
@@ -77,7 +78,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   const handleDeleteMachinery = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este lote de maquinaria?')) return;
     try {
-      const res = await fetch(`/api/machinery/acquisitions/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/machinery/acquisitions/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setMsg({ type: 'success', text: 'Maquinaria eliminada correctamente.' });
         fetchCompanyData(selectedStudentId);
@@ -90,7 +91,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   const handleDeleteLoan = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este préstamo bancario?')) return;
     try {
-      const res = await fetch(`/api/loans/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/loans/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setMsg({ type: 'success', text: 'Préstamo eliminado correctamente.' });
         fetchCompanyData(selectedStudentId);
@@ -149,7 +150,7 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
         };
       }
 
-      const res = await fetch(endpoint, {
+      const res = await authFetch(endpoint, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyData)

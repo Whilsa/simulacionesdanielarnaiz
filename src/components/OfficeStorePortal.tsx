@@ -15,6 +15,7 @@ import {
   AlertCircle, Trash2, Plus, Minus, CreditCard, Euro, Download, Layers, RefreshCw
 } from 'lucide-react';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface OfficeStorePortalProps {
   currentUser: User;
@@ -69,7 +70,7 @@ export default function OfficeStorePortal({ currentUser, onBackToHub, onUserBala
 
   const fetchFallbackOrders = async () => {
     try {
-      const res = await fetch(`/api/office-store/orders?studentId=${currentUser.id}`);
+      const res = await authFetch(`/api/office-store/orders?studentId=${currentUser.id}`, {}, currentUser.sessionToken);
       if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
         const data = await res.json();
         // Do not overwrite if sessionData became available in the meantime
@@ -152,7 +153,7 @@ export default function OfficeStorePortal({ currentUser, onBackToHub, onUserBala
     setError(null);
 
     try {
-      const res = await fetch('/api/office-store/checkout', {
+      const res = await authFetch('/api/office-store/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

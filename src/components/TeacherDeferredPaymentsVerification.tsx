@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { User, DeferredPaymentVerificationRecord, DeferredPaymentCategory } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface TeacherAuditStudentSummary {
   studentId: string;
@@ -46,7 +47,7 @@ export default function TeacherDeferredPaymentsVerification() {
   const fetchTeacherAudit = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/teacher/deferred-payments-audit');
+      const res = await authFetch('/api/teacher/deferred-payments-audit');
       if (!res.ok) throw new Error('Error al cargar la auditoría global de pagos');
       const data = await res.json();
       if (data.success) {

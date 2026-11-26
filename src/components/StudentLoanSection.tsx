@@ -13,6 +13,7 @@ import { User, BankLoan, PropertyAcquisition } from '../types.js';
 import LoanAmortizationTable from './LoanAmortizationTable.js';
 import DocumentViewerModal, { DocumentViewerData } from './DocumentViewerModal.js';
 import { formatNumber } from '../lib/formatters.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface StudentLoanSectionProps {
   currentUser: User;
@@ -89,8 +90,8 @@ export default function StudentLoanSection({ currentUser, onBalanceUpdated, onLo
     setIsFallbackLoading(true);
     try {
       const [loansRes, acqRes] = await Promise.all([
-        fetch(`/api/loans?studentId=${encodeURIComponent(targetStudentId)}`),
-        fetch(`/api/acquisitions?studentId=${encodeURIComponent(targetStudentId)}`)
+        authFetch(`/api/loans?studentId=${encodeURIComponent(targetStudentId)}`, {}, currentUser?.sessionToken),
+        authFetch(`/api/acquisitions?studentId=${encodeURIComponent(targetStudentId)}`, {}, currentUser?.sessionToken)
       ]);
 
       if (loansRes.ok) {
@@ -237,7 +238,7 @@ export default function StudentLoanSection({ currentUser, onBalanceUpdated, onLo
     setSubmitting(true);
     try {
       const targetStudentId = currentUser.id || currentUser.username;
-      const res = await fetch('/api/loans/request', {
+      const res = await authFetch('/api/loans/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -282,11 +283,11 @@ export default function StudentLoanSection({ currentUser, onBalanceUpdated, onLo
     setActionSuccess('');
     try {
       const targetStudentId = currentUser.id || currentUser.username;
-      const res = await fetch(`/api/loans/${loanId}/accept`, {
+      const res = await authFetch(`/api/loans/${loanId}/accept`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: targetStudentId })
-      });
+      }, currentUser?.sessionToken);
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Error al formalizar el préstamo.');
 
@@ -311,11 +312,11 @@ export default function StudentLoanSection({ currentUser, onBalanceUpdated, onLo
     setActionSuccess('');
     try {
       const targetStudentId = currentUser.id || currentUser.username;
-      const res = await fetch(`/api/loans/${loanId}/reject`, {
+      const res = await authFetch(`/api/loans/${loanId}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: targetStudentId })
-      });
+      }, currentUser?.sessionToken);
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Error al rechazar el préstamo.');
 

@@ -19,6 +19,7 @@ import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
 import StudentFinishedScrewdriversSection from './StudentFinishedScrewdriversSection.js';
 import TeacherScrewdriverListingsManagement from './TeacherScrewdriverListingsManagement.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 import {
   Package,
   Layers,
@@ -390,7 +391,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     if (!selectedAnnForPriceAlert) return;
     setIsSubmittingPriceAlert(true);
     try {
-      const res = await fetch(`/api/raw-materials/announcements/${selectedAnnForPriceAlert.id}/price-alert`, {
+      const res = await authFetch(`/api/raw-materials/announcements/${selectedAnnForPriceAlert.id}/price-alert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -398,7 +399,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           suggestedPrice: priceAlertSuggestedPrice !== '' ? Number(priceAlertSuggestedPrice) : undefined,
           teacherName: currentUser.name || 'Profesor Daniel'
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Error al enviar aviso de precio.');
@@ -415,9 +416,9 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
   const handleWithdrawPriceAlert = async (annId: string) => {
     try {
-      const res = await fetch(`/api/raw-materials/announcements/${annId}/price-alert`, {
+      const res = await authFetch(`/api/raw-materials/announcements/${annId}/price-alert`, {
         method: 'DELETE'
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Aviso de precio retirado del anuncio.' });
@@ -436,7 +437,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
   const fetchCompanyProfiles = async () => {
     try {
-      const res = await fetch(`/api/market/company-profiles?viewerId=${currentUser.id}`);
+      const res = await authFetch(`/api/market/company-profiles?viewerId=${currentUser.id}`, {}, currentUser.sessionToken);
       const data = await res.json();
       if (data.companyProfiles) setCompanyProfiles(data.companyProfiles);
     } catch (e) {
@@ -454,7 +455,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const handleSaveCompanyProfile = async () => {
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/market/company-profile', {
+      const res = await authFetch('/api/market/company-profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -462,7 +463,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           description: profileDescription,
           logoUrl: profileLogoUrl
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Perfil de empresa guardado y publicado en el mercado correctamente.' });
@@ -482,11 +483,11 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     const targetStudentId = selectedProfileToDelete?.studentId || currentUser.id;
     setIsDeletingProfile(true);
     try {
-      const res = await fetch(`/api/market/company-profile/${targetStudentId}`, {
+      const res = await authFetch(`/api/market/company-profile/${targetStudentId}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: targetStudentId })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Perfil de empresa eliminado del mercado correctamente.' });
@@ -517,7 +518,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       return;
     }
     try {
-      const res = await fetch('/api/market/contact-partner', {
+      const res = await authFetch('/api/market/contact-partner', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -575,7 +576,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       isFetchingPartnersRef.current = true;
       if (isMountedRef.current) setPartnersError(null);
       try {
-        const res = await fetch(`/api/market/trading-partners?userId=${currentUser.id}`);
+        const res = await authFetch(`/api/market/trading-partners?userId=${currentUser.id}`, {}, currentUser.sessionToken);
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !Array.isArray(data.partners)) {
           throw new Error(data.error || 'No se pudieron cargar las empresas y socios comerciales.');
@@ -657,7 +658,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       }
 
       try {
-        const res = await fetch(`/api/market/messages?userId=${currentUser.id}&partnerId=${partnerId}`);
+        const res = await authFetch(`/api/market/messages?userId=${currentUser.id}&partnerId=${partnerId}`, {}, currentUser.sessionToken);
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !Array.isArray(data.messages)) {
           throw new Error(data.error || 'No se pudieron cargar los mensajes de la conversación.');
@@ -767,7 +768,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     const targetPartnerId = selectedPartnerId;
     setIsSendingMessage(true);
     try {
-      const res = await fetch('/api/market/messages', {
+      const res = await authFetch('/api/market/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -858,7 +859,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
     setIsSubmittingManualInvoice(true);
     try {
-      const res = await fetch('/api/market/messages/send-manual-invoice', {
+      const res = await authFetch('/api/market/messages/send-manual-invoice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -950,7 +951,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
     setIsSubmittingPromissory(true);
     try {
-      const res = await fetch('/api/market/messages/sign-promissory-note', {
+      const res = await authFetch('/api/market/messages/sign-promissory-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -992,7 +993,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const handleCollectPromissoryNote = async (messageId: string, note: PromissoryNoteData) => {
     setIsSubmittingPromissory(true);
     try {
-      const res = await fetch('/api/market/messages/collect-promissory-note', {
+      const res = await authFetch('/api/market/messages/collect-promissory-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1048,7 +1049,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const handleDiscountPromissoryNote = async (messageId: string, note: PromissoryNoteData) => {
     setIsSubmittingDiscount(true);
     try {
-      const res = await fetch('/api/market/messages/discount-promissory-note', {
+      const res = await authFetch('/api/market/messages/discount-promissory-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1105,7 +1106,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const handleCollectionManagementPromissoryNote = async (messageId: string, note: PromissoryNoteData) => {
     setIsSubmittingCollection(true);
     try {
-      const res = await fetch('/api/market/messages/collection-management-promissory-note', {
+      const res = await authFetch('/api/market/messages/collection-management-promissory-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2016,14 +2017,14 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const fetchData = async (syncSession = false) => {
     setLoading(true);
     try {
-      const annRes = await fetch('/api/raw-materials/announcements');
+      const annRes = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
       if (annRes.ok) {
         const annData = await annRes.json();
         if (annData.announcements) setAnnouncements(annData.announcements);
       }
 
       if (isTeacher) {
-        const ordRes = await fetch('/api/raw-materials/orders');
+        const ordRes = await authFetch('/api/raw-materials/orders', {}, currentUser.sessionToken);
         if (ordRes.ok) {
           const ordData = await ordRes.json();
           if (ordData.orders) setOrders(ordData.orders);
@@ -2287,7 +2288,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const handleQuickSyncAnnStock = async (ann: RawMaterialAnnouncement) => {
     const stockInfo = getAvailableStockForProductType(ann.title);
     try {
-      const res = await fetch(`/api/raw-materials/announcements/${ann.id}`, {
+      const res = await authFetch(`/api/raw-materials/announcements/${ann.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stock: stockInfo.availableMax })
@@ -2366,17 +2367,17 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
       let res;
       if (editingAnnId) {
-        res = await fetch(`/api/raw-materials/announcements/${editingAnnId}`, {
+        res = await authFetch(`/api/raw-materials/announcements/${editingAnnId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, currentUser.sessionToken);
       } else {
-        res = await fetch('/api/raw-materials/announcements', {
+        res = await authFetch('/api/raw-materials/announcements', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        });
+        }, currentUser.sessionToken);
       }
 
       const data = await res.json();
@@ -2403,7 +2404,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     if (!deletingAnnId) return;
     setIsDeletingAnn(true);
     try {
-      const res = await fetch(`/api/raw-materials/announcements/${deletingAnnId}`, {
+      const res = await authFetch(`/api/raw-materials/announcements/${deletingAnnId}`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
@@ -2683,7 +2684,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setMsg(null);
 
     try {
-      const res = await fetch('/api/raw-materials/orders', {
+      const res = await authFetch('/api/raw-materials/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2743,7 +2744,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsSubmitting(true);
     setMsg(null);
     try {
-      const res = await fetch(`/api/raw-materials/orders/${negotiatingOrder.id}/negotiate`, {
+      const res = await authFetch(`/api/raw-materials/orders/${negotiatingOrder.id}/negotiate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2791,7 +2792,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setMsg(null);
 
     try {
-      const res = await fetch('/api/raw-materials/orders', {
+      const res = await authFetch('/api/raw-materials/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2823,7 +2824,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
   const handleConfirmDelivery = async (orderId: string) => {
     try {
-      const res = await fetch(`/api/raw-materials/orders/${orderId}/deliver`, { method: 'POST' });
+      const res = await authFetch(`/api/raw-materials/orders/${orderId}/deliver`, { method: 'POST' }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
@@ -2840,7 +2841,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsSubmitting(true);
     setMsg(null);
     try {
-      const res = await fetch(`/api/raw-materials/orders/${orderId}/ship`, {
+      const res = await authFetch(`/api/raw-materials/orders/${orderId}/ship`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id })
@@ -2863,7 +2864,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsSubmitting(true);
     setMsg(null);
     try {
-      const res = await fetch(`/api/raw-materials/orders/${orderId}/send-invoice`, {
+      const res = await authFetch(`/api/raw-materials/orders/${orderId}/send-invoice`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id })
@@ -2887,11 +2888,11 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsSubmitting(true);
     setMsg(null);
     try {
-      const res = await fetch(`/api/raw-materials/orders/${orderId}/approve`, {
+      const res = await authFetch(`/api/raw-materials/orders/${orderId}/approve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
@@ -2911,7 +2912,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsSubmitting(true);
     setMsg(null);
     try {
-      const res = await fetch(`/api/raw-materials/orders/${rejectingOrderId}/reject`, {
+      const res = await authFetch(`/api/raw-materials/orders/${rejectingOrderId}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rejectionReason, userId: currentUser.id })

@@ -11,6 +11,7 @@ import {
 import { BankLoan } from '../types.js';
 import LoanAmortizationTable from './LoanAmortizationTable.js';
 import { formatNumber } from '../lib/formatters.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 export default function TeacherLoanManagement() {
   const [loans, setLoans] = useState<BankLoan[]>([]);
@@ -37,7 +38,7 @@ export default function TeacherLoanManagement() {
   const fetchLoans = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/loans');
+      const res = await authFetch('/api/loans');
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.loans) {
@@ -68,7 +69,7 @@ export default function TeacherLoanManagement() {
     setErr('');
 
     try {
-      const res = await fetch(`/api/teacher/loans/${reviewLoan.id}/review`, {
+      const res = await authFetch(`/api/teacher/loans/${reviewLoan.id}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

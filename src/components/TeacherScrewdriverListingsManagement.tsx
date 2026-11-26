@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { User, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
+import { getAuthHeaders as getCentralAuthHeaders } from '../lib/authHeaders.js';
 
 interface TeacherScrewdriverListingsManagementProps {
   currentUser?: User;
@@ -36,15 +37,11 @@ export default function TeacherScrewdriverListingsManagement({ currentUser }: Te
   const [historyListing, setHistoryListing] = useState<TeacherScrewdriverListing | null>(null);
 
   const getAuthHeaders = (includeJson = true) => {
-    const headers: Record<string, string> = {
-      'x-user-id': currentUser?.id || 'profesor-1',
-      'x-username': currentUser?.username || 'pupdaniel',
-      'x-user-role': currentUser?.role || 'teacher'
-    };
+    const extraHeaders: Record<string, string> = {};
     if (includeJson) {
-      headers['Content-Type'] = 'application/json';
+      extraHeaders['Content-Type'] = 'application/json';
     }
-    return headers;
+    return getCentralAuthHeaders(currentUser?.sessionToken, extraHeaders);
   };
 
   useEffect(() => {

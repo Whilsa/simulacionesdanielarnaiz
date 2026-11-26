@@ -9,6 +9,7 @@ import { Users, UserPlus, Trash2, ArrowLeft, Briefcase, Filter, Sparkles, CheckC
 import Footer from './Footer.js';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface JobForumPortalProps {
   currentUser: User;
@@ -62,7 +63,7 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
       setIsRefreshingJobs(true);
     }
     try {
-      const res = await fetch('/api/job-listings');
+      const res = await authFetch('/api/job-listings', {}, currentUser.sessionToken);
       if (!res.ok) {
         throw new Error(`Error ${res.status}: no se pudieron cargar las ofertas`);
       }
@@ -119,11 +120,11 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
 
     setHiringJobId(job.id);
     try {
-      const res = await fetch(`/api/jobs/${job.id}/hire`, {
+      const res = await authFetch(`/api/jobs/${job.id}/hire`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok) {
         setMessage({ type: 'error', text: data.error || 'Error al contratar empleado' });
@@ -155,7 +156,7 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
     setMessage(null);
 
     try {
-      const res = await fetch('/api/teacher/job-listings/batch', {
+      const res = await authFetch('/api/teacher/job-listings/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -187,7 +188,7 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
 
   const handleDeleteJob = async (id: string) => {
     try {
-      const res = await fetch(`/api/teacher/job-listings/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/teacher/job-listings/${id}`, { method: 'DELETE' }, currentUser.sessionToken);
       if (res.ok) {
         setMessage({ type: 'success', text: 'Oferta eliminada' });
         fetchJobs();
@@ -200,7 +201,7 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
   const handleClearAvailableJobs = async () => {
     if (!confirm('¿Seguro que deseas eliminar todas las ofertas disponibles no contratadas?')) return;
     try {
-      const res = await fetch('/api/teacher/job-listings', { method: 'DELETE' });
+      const res = await authFetch('/api/teacher/job-listings', { method: 'DELETE' }, currentUser.sessionToken);
       if (res.ok) {
         setMessage({ type: 'success', text: 'Ofertas disponibles limpiadas' });
         fetchJobs();
@@ -212,11 +213,11 @@ export default function JobForumPortal({ currentUser, onBackToHub, onUserBalance
 
   const handleAssignMachinery = async (employeeId: string, machineryId: string, shift: number) => {
     try {
-      const res = await fetch(`/api/student/employees/${employeeId}/assign-machinery`, {
+      const res = await authFetch(`/api/student/employees/${employeeId}/assign-machinery`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ machineryId, shift, studentId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       if (res.ok) {
         setMessage({ type: 'success', text: 'Asignación de puesto de trabajo actualizada' });
         await refreshSession();

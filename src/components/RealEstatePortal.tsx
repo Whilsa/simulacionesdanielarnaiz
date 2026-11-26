@@ -13,6 +13,7 @@ import {
   AlertCircle, ShieldCheck, FileText, ChevronRight, Layers, RefreshCw
 } from 'lucide-react';
 import Footer from './Footer.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface RealEstatePortalProps {
   currentUser: User;
@@ -85,7 +86,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
   const fetchProperties = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/properties');
+      const res = await authFetch('/api/properties', {}, currentUser.sessionToken);
       if (!res.ok) throw new Error('Error al obtener inmuebles');
       const data = await res.json();
       setProperties(data.properties || []);
@@ -155,7 +156,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
     setSuccessMsg(null);
 
     try {
-      const res = await fetch('/api/properties/buy-rent', {
+      const res = await authFetch('/api/properties/buy-rent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -213,7 +214,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
     };
 
     try {
-      const res = await fetch('/api/properties', {
+      const res = await authFetch('/api/properties', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -264,7 +265,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
     };
 
     try {
-      const res = await fetch('/api/properties', {
+      const res = await authFetch('/api/properties', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -286,7 +287,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
   const handleDeleteProperty = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar esta oferta inmobiliaria?')) return;
     try {
-      const res = await fetch(`/api/properties/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/properties/${id}`, { method: 'DELETE' }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error al eliminar');
       setSuccessMsg(data.message);
@@ -300,7 +301,7 @@ export default function RealEstatePortal({ currentUser, onBackToHub, onUserBalan
   const handleDeleteAllProperties = async () => {
     if (!confirm('¿Seguro que deseas eliminar TODOS los inmuebles del portal inmobiliario?')) return;
     try {
-      const res = await fetch('/api/properties', { method: 'DELETE' });
+      const res = await authFetch('/api/properties', { method: 'DELETE' }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error al eliminar');
       setSuccessMsg(data.message);

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { KeyRound, X, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react';
 import { User } from '../types';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface ChangePasswordModalProps {
   isOpen: boolean;
@@ -50,7 +51,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
     setLoading(true);
     try {
       const endpoint = currentUser.role === 'teacher' ? '/api/teacher/change-password' : '/api/student/change-password';
-      const res = await fetch(endpoint, {
+      const res = await authFetch(endpoint, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

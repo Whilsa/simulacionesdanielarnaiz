@@ -11,6 +11,7 @@ import {
 import { User, UpcomingPaymentItem } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
 import DeferredPaymentsVerificationModal from './DeferredPaymentsVerificationModal.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface UpcomingPaymentsSectionProps {
   currentUser: User;
@@ -59,7 +60,7 @@ export default function UpcomingPaymentsSection({
     setError('');
     onErrorChange?.('');
     try {
-      const res = await fetch(`/api/student/upcoming-payments?studentId=${currentUser.id}`);
+      const res = await authFetch(`/api/student/upcoming-payments?studentId=${currentUser.id}`, {}, currentUser.sessionToken);
       if (!res.ok) throw new Error('Error al consultar los pagos previstos');
       const json = await res.json();
       if (json.success) {

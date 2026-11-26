@@ -12,6 +12,7 @@ import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
+import tls from 'tls';
 import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentCatalogsData, StudentSessionData } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
@@ -91,16 +92,82 @@ function verifySessionToken(token: string): SessionTokenPayload | null {
   }
 }
 
+interface AuthenticatedUser {
+  id: string;
+  role: string;
+  username: string;
+}
+
+function extractSessionToken(req: express.Request): string {
+  const authHeader = (req.headers['authorization'] as string) || '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const headerToken = ((req.headers['x-session-token'] as string) || '').trim();
+  return headerToken || bearerToken;
+}
+
+function authenticateRequest(req: express.Request): AuthenticatedUser | null {
+  const token = extractSessionToken(req);
+  if (!token) return null;
+  const payload = verifySessionToken(token);
+  if (!payload || !payload.sub || !payload.role) return null;
+  return {
+    id: String(payload.sub).trim(),
+    role: String(payload.role).trim(),
+    username: String(payload.u || '').trim()
+  };
+}
+
+const requireAuth: express.RequestHandler = (req, res, next) => {
+  const authUser = authenticateRequest(req);
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  (req as any).authUser = authUser;
+  next();
+};
+
+const requireTeacher: express.RequestHandler = (req, res, next) => {
+  const authUser = authenticateRequest(req);
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere iniciar sesión.' });
+  }
+  if (authUser.role !== 'teacher') {
+    return res.status(403).json({ error: 'Acceso denegado: operación reservada exclusivamente al profesor.' });
+  }
+  (req as any).authUser = authUser;
+  next();
+};
+
+function sanitizeUserRecord(u: any, includeBalance = true) {
+  if (!u) return u;
+  const sanitized: any = {
+    id: String(u.id),
+    username: String(u.username || u.usuario || ''),
+    role: String(u.role || 'student'),
+    name: String(u.name || u.alumno || ''),
+    accountNumber: String(u.accountNumber || u.account_number || ''),
+    level: (Number(u.level || 1) as 1 | 2 | 3)
+  };
+  if (includeBalance) {
+    sanitized.balance = Number(u.balance !== undefined ? u.balance : (u.saldo !== undefined ? u.saldo : 0));
+  }
+  return sanitized;
+}
+
 const app = express();
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), 'db.json');
+const DB_BACKUP_FILE = `${DB_FILE}.bak`;
 
-// Server lifecycle state: ready by default from disk, updated by Supabase restoration
-let isServerReady = true;
+// Server lifecycle state: unavailable until Supabase initialization and recovery complete
+let isServerReady = false;
+let isServerInitializing = true;
 let serverInitError: string | null = null;
 
-// Bypass self-signed TLS/SSL certificate checks for Supabase pooler connections
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+function sanitizeDbErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Error desconocido de base de datos');
+  return raw.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[DATABASE_URL_REDACTED]');
+}
 
 // Supabase PostgreSQL Pool Initialization
 // Use port 6543 (transaction mode pooler) to prevent (EMAXCONNSESSION) max clients reached in session mode (port 5432)
@@ -117,6 +184,34 @@ function normalizeSupabaseUrl(url: string): string {
   return url;
 }
 
+// Public X.509 Root CA for Supabase PostgreSQL pooler (*.pooler.supabase.com / *.supabase.co)
+// Not a secret/credential: public trust anchor used only when SUPABASE_CA_CERT is not explicitly provided.
+const SUPABASE_ROOT_2021_CA_PEM = [
+  '-----BEGIN CERTIFICATE-----',
+  'MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL',
+  'BQAwazELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5l',
+  'dyBDYXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJh',
+  'c2UgUm9vdCAyMDIxIENBMB4XDTIxMDQyODEwNTY1M1oXDTMxMDQyNjEwNTY1M1ow',
+  'azELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5ldyBD',
+  'YXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJhc2Ug',
+  'Um9vdCAyMDIxIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqQXW',
+  'QyHOB+qR2GJobCq/CBmQ40G0oDmCC3mzVnn8sv4XNeWtE5XcEL0uVih7Jo4Dkx1Q',
+  'DmGHBH1zDfgs2qXiLb6xpw/CKQPypZW1JssOTMIfQppNQ87K75Ya0p25Y3ePS2t2',
+  'GtvHxNjUV6kjOZjEn2yWEcBdpOVCUYBVFBNMB4YBHkNRDa/+S4uywAoaTWnCJLUi',
+  'cvTlHmMw6xSQQn1UfRQHk50DMCEJ7Cy1RxrZJrkXXRP3LqQL2ijJ6F4yMfh+Gyb4',
+  'O4XajoVj/+R4GwywKYrrS8PrSNtwxr5StlQO8zIQUSMiq26wM8mgELFlS/32Uclt',
+  'NaQ1xBRizkzpZct9DwIDAQABo2AwXjALBgNVHQ8EBAMCAQYwHQYDVR0OBBYEFKjX',
+  'uXY32CztkhImng4yJNUtaUYsMB8GA1UdIwQYMBaAFKjXuXY32CztkhImng4yJNUt',
+  'aUYsMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAB8spzNn+4VU',
+  'tVxbdMaX+39Z50sc7uATmus16jmmHjhIHz+l/9GlJ5KqAMOx26mPZgfzG7oneL2b',
+  'VW+WgYUkTT3XEPFWnTp2RJwQao8/tYPXWEJDc0WVQHrpmnWOFKU/d3MqBgBm5y+6',
+  'jB81TU/RG2rVerPDWP+1MMcNNy0491CTL5XQZ7JfDJJ9CCmXSdtTl4uUQnSuv/Qx',
+  'Cea13BX2ZgJc7Au30vihLhub52De4P/4gonKsNHYdbWjg7OWKwNv/zitGDVDB9Y2',
+  'CMTyZKG3XEu5Ghl1LEnI3QmEKsqaCLv12BnVjbkSeZsMnevJPs1Ye6TjjJwdik5P',
+  'o/bKiIz+Fq8=',
+  '-----END CERTIFICATE-----'
+].join('\n');
+
 function initPgPool(url: string) {
   if (dbPool) {
     try {
@@ -126,20 +221,53 @@ function initPgPool(url: string) {
 
   const effectiveUrl = normalizeSupabaseUrl(url);
   const isLocal = effectiveUrl.includes('localhost') || effectiveUrl.includes('127.0.0.1');
+  let hostname = '';
+  let poolConnectionString = effectiveUrl;
+  try {
+    const parsedUrl = new URL(effectiveUrl);
+    hostname = parsedUrl.hostname.toLowerCase();
+    // pg-connection-string overwrites the Pool `ssl` option (discarding `ca`) whenever `sslmode` is present in the URL
+    parsedUrl.searchParams.delete('sslmode');
+    parsedUrl.searchParams.delete('sslrootcert');
+    parsedUrl.searchParams.delete('sslcert');
+    parsedUrl.searchParams.delete('sslkey');
+    poolConnectionString = parsedUrl.toString();
+  } catch (e) {}
+  const isSupabaseHost = hostname.endsWith('.supabase.com') || hostname.endsWith('.supabase.co');
+
+  const rawCaCert = process.env.SUPABASE_CA_CERT;
+  const normalizedCaCert = rawCaCert && rawCaCert.trim()
+    ? rawCaCert.replace(/\\n/g, '\n').trim()
+    : undefined;
+
+  const sslCa = normalizedCaCert
+    ? [...tls.rootCertificates, normalizedCaCert]
+    : (isSupabaseHost ? [...tls.rootCertificates, SUPABASE_ROOT_2021_CA_PEM] : undefined);
+
   dbPool = new Pool({
-    connectionString: effectiveUrl,
-    ssl: isLocal ? false : {
-      rejectUnauthorized: false,
-      checkServerIdentity: () => undefined
-    },
+    connectionString: poolConnectionString,
+    ssl: isLocal
+      ? false
+      : {
+          rejectUnauthorized: true,
+          ...(sslCa ? { ca: sslCa } : {})
+        },
     connectionTimeoutMillis: 10000,
     idleTimeoutMillis: 10000,
     max: 25,
     allowExitOnIdle: true
   });
 
+  dbPool.on('error', (err: any) => {
+    const safeMsg = sanitizeDbErrorMessage(err);
+    console.error('[Supabase DB Pool Error] Error inesperado en cliente inactivo del pool:', safeMsg);
+    if (!isServerReady && isServerInitializing && !serverInitError) {
+      serverInitError = safeMsg;
+    }
+  });
+
   process.env.DATABASE_URL = effectiveUrl;
-  console.log('[Supabase DB] PostgreSQL pool configured automatically with transaction pooler.');
+  console.log('[Supabase DB] PostgreSQL pool configured with strict TLS verification.');
 }
 
 let totalPostgresQueriesCount = 0;
@@ -180,7 +308,9 @@ const initialDbUrl = process.env.DATABASE_URL || DEFAULT_SUPABASE_URL;
 try {
   initPgPool(initialDbUrl);
 } catch (err) {
-  console.error('[Supabase DB] Error creating PG pool:', err);
+  const safeErr = sanitizeDbErrorMessage(err);
+  console.error('[Supabase DB] Error creating PG pool:', safeErr);
+  serverInitError = safeErr;
 }
 
 function maskDbUrl(url: string | undefined): string {
@@ -3035,95 +3165,68 @@ async function syncAllToSupabase(db: DatabaseSchema) {
 
 // Restore data from Supabase into application state (Supabase as source of truth)
 async function restoreFromSupabase(): Promise<{ restoredUsers: number; restoredMovements: number }> {
-  if (!dbPool) return { restoredUsers: 0, restoredMovements: 0 };
+  if (!dbPool) {
+    throw new Error('No hay conexión activa con PostgreSQL/Supabase para restaurar los datos.');
+  }
+
+  const client = await dbPool.connect();
+  let transactionOpen = false;
+
+  const queryInSnapshot = async (sql: string): Promise<pg.QueryResult<any>> => {
+    totalPostgresQueriesCount++;
+    return await client.query(sql);
+  };
+
   try {
-    const resCuentas = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas');
-    if (!resCuentas || !resCuentas.rows) {
-      return { restoredUsers: 0, restoredMovements: 0 };
+    await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    transactionOpen = true;
+    totalPostgresQueriesCount++;
+
+    const resCuentas = await queryInSnapshot('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas');
+    if (!resCuentas || !Array.isArray(resCuentas.rows)) {
+      throw new Error('Respuesta inválida al consultar la tabla "cuentas" en Supabase.');
     }
-    
-    // If Supabase has NO records in "cuentas", ensure teacher pupdaniel exists and do NOT auto-seed simulation data
+
+    // Critical safeguard: never overwrite local state or auto-seed when cuentas returns 0 rows
     if (resCuentas.rows.length === 0) {
-      console.log('[Supabase Restore] Supabase "cuentas" table is empty. Ensuring teacher account in PostgreSQL and application state...');
-      await safeDbQuery(
-        `INSERT INTO cuentas (id, alumno, saldo, usuario, password, account_number, role, level)
-         VALUES ('profesor-1', 'Profesor de Contabilidad', 0, 'pupdaniel', '1987', 'ES000000000000000000', 'teacher', 1)
-         ON CONFLICT (id) DO UPDATE SET usuario = 'pupdaniel', role = 'teacher'`
+      throw new Error(
+        'La consulta de "cuentas" en Supabase devolvió 0 registros. Recuperación abortada de forma segura para evitar sobrescribir o inicializar datos vacíos.'
       );
-      const cleanDb = readDb();
-      const teacherUser: User = {
-        id: 'profesor-1',
-        username: 'pupdaniel',
-        password: '1987',
-        role: 'teacher',
-        name: 'Profesor de Contabilidad',
-        accountNumber: 'ES000000000000000000',
-        balance: 0
-      };
-      cleanDb.users = [teacherUser];
-      cleanDb.transfers = [];
-      cleanDb.properties = [];
-      cleanDb.acquisitions = [];
-      cleanDb.paymentObligations = [];
-      cleanDb.loans = [];
-      cleanDb.machineryAcquisitions = [];
-      cleanDb.jobListings = [];
-      cleanDb.hiredEmployees = [];
-      cleanDb.payrollRecords = [];
-      cleanDb.taxObligations = [];
-      cleanDb.electricityContracts = [];
-      cleanDb.electricityBills = [];
-      cleanDb.naveFloorPlans = [];
-      cleanDb.telecomContracts = [];
-      cleanDb.telecomInvoices = [];
-      cleanDb.officeOrders = [];
-      cleanDb.purchasedVehicles = [];
-      cleanDb.unifiedMonthlyInvoices = [];
-      cleanDb.rawMaterialAnnouncements = [];
-      cleanDb.rawMaterialOrders = [];
-      cleanDb.rawMaterialInventories = [];
-      cleanDb.marketMessages = [];
-      cleanDb.companyProfiles = [];
-      cleanDb.marketContacts = [];
-      cleanDb.notifications = [];
-      cleanDb.courtLawsuits = [];
-      cleanDb.rentalInvoices = [];
-      cleanDb.isSeed = false;
-      fs.writeFileSync(DB_FILE, JSON.stringify(cleanDb, null, 2), 'utf-8');
-      clearAllSessionCaches();
-      return { restoredUsers: 1, restoredMovements: 0 };
     }
 
-    console.log(`[Supabase Restore] Found ${resCuentas.rows.length} accounts in Supabase. Restoring to application database...`);
-    const resMov = (await safeDbQuery('SELECT * FROM movimientos ORDER BY fecha DESC')) || { rows: [] };
-    const resInm = (await safeDbQuery('SELECT * FROM inmuebles ORDER BY fecha_creacion DESC')) || { rows: [] };
-    const resAcq = (await safeDbQuery('SELECT * FROM adquisiciones ORDER BY fecha_compra DESC')) || { rows: [] };
-    const resObl = (await safeDbQuery('SELECT * FROM obligaciones_pago ORDER BY fecha_vencimiento ASC')) || { rows: [] };
-    const resRentalInvoices = (await safeDbQuery('SELECT * FROM facturas_alquiler ORDER BY fecha_emision DESC')) || { rows: [] };
-    const resLoans = (await safeDbQuery('SELECT * FROM prestamos ORDER BY fecha_creacion DESC')) || { rows: [] };
-    const resMachinery = (await safeDbQuery('SELECT * FROM maquinaria_adquisiciones ORDER BY fecha_compra DESC')) || { rows: [] };
-    const resJobs = (await safeDbQuery('SELECT * FROM ofertas_empleo ORDER BY fecha_creacion DESC')) || { rows: [] };
-    const resEmployees = (await safeDbQuery('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC')) || { rows: [] };
-    const resPayrolls = (await safeDbQuery('SELECT * FROM registros_nomina ORDER BY fecha_nomina DESC')) || { rows: [] };
-    const resTaxes = (await safeDbQuery('SELECT * FROM obligaciones_fiscales ORDER BY fecha_vencimiento ASC')) || { rows: [] };
-    const resContracts = (await safeDbQuery('SELECT * FROM contratos_electricos ORDER BY fecha_contrato DESC')) || { rows: [] };
-    const resElecBills = (await safeDbQuery('SELECT * FROM facturas_electricidad ORDER BY fecha_vencimiento ASC')) || { rows: [] };
-    const resFloorPlans = (await safeDbQuery('SELECT * FROM planos_distribucion_naves ORDER BY fecha_actualizacion DESC')) || { rows: [] };
-    const resTelContracts = (await safeDbQuery('SELECT * FROM contratos_telecom ORDER BY fecha_contrato DESC')) || { rows: [] };
-    const resTelInvoices = (await safeDbQuery('SELECT * FROM facturas_telecom ORDER BY fecha_emision DESC')) || { rows: [] };
-    const resOfficeOrders = (await safeDbQuery('SELECT * FROM pedidos_oficina ORDER BY fecha_compra DESC')) || { rows: [] };
-    const resVehicles = (await safeDbQuery('SELECT * FROM vehiculos_comprados ORDER BY fecha_compra DESC')) || { rows: [] };
-    const resRawInventories = (await safeDbQuery('SELECT * FROM materias_primas_inventario')) || { rows: [] };
-    const resRawOrders = (await safeDbQuery('SELECT * FROM materias_primas_pedidos ORDER BY fecha_pedido DESC')) || { rows: [] };
-    const resRawAnnouncements = (await safeDbQuery('SELECT * FROM anuncios_materia_prima ORDER BY updated_at DESC')) || { rows: [] };
-    const resProfiles = (await safeDbQuery('SELECT * FROM perfiles_empresa ORDER BY updated_at DESC')) || { rows: [] };
-    const resContacts = (await safeDbQuery('SELECT * FROM contactos_mercado ORDER BY created_at DESC')) || { rows: [] };
-    const resMessages = (await safeDbQuery('SELECT * FROM market_messages ORDER BY timestamp ASC')) || { rows: [] };
-    const resLawsuits = (await safeDbQuery('SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC')) || { rows: [] };
-    const resNotif = (await safeDbQuery('SELECT * FROM notificaciones ORDER BY created_at DESC')) || { rows: [] };
-    const resTeacherScrewdriverListings = (await safeDbQuery('SELECT * FROM profesor_anuncios_destornilladores ORDER BY fecha_creacion DESC')) || { rows: [] };
+    console.log(`[Supabase Restore] Found ${resCuentas.rows.length} accounts in Supabase. Reading consistent REPEATABLE READ snapshot...`);
+    const resMov = await queryInSnapshot('SELECT * FROM movimientos ORDER BY fecha DESC');
+    const resInm = await queryInSnapshot('SELECT * FROM inmuebles ORDER BY fecha_creacion DESC');
+    const resAcq = await queryInSnapshot('SELECT * FROM adquisiciones ORDER BY fecha_compra DESC');
+    const resObl = await queryInSnapshot('SELECT * FROM obligaciones_pago ORDER BY fecha_vencimiento ASC');
+    const resRentalInvoices = await queryInSnapshot('SELECT * FROM facturas_alquiler ORDER BY fecha_emision DESC');
+    const resLoans = await queryInSnapshot('SELECT * FROM prestamos ORDER BY fecha_creacion DESC');
+    const resMachinery = await queryInSnapshot('SELECT * FROM maquinaria_adquisiciones ORDER BY fecha_compra DESC');
+    const resJobs = await queryInSnapshot('SELECT * FROM ofertas_empleo ORDER BY fecha_creacion DESC');
+    const resEmployees = await queryInSnapshot('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC');
+    const resPayrolls = await queryInSnapshot('SELECT * FROM registros_nomina ORDER BY fecha_nomina DESC');
+    const resTaxes = await queryInSnapshot('SELECT * FROM obligaciones_fiscales ORDER BY fecha_vencimiento ASC');
+    const resContracts = await queryInSnapshot('SELECT * FROM contratos_electricos ORDER BY fecha_contrato DESC');
+    const resElecBills = await queryInSnapshot('SELECT * FROM facturas_electricidad ORDER BY fecha_vencimiento ASC');
+    const resFloorPlans = await queryInSnapshot('SELECT * FROM planos_distribucion_naves ORDER BY fecha_actualizacion DESC');
+    const resTelContracts = await queryInSnapshot('SELECT * FROM contratos_telecom ORDER BY fecha_contrato DESC');
+    const resTelInvoices = await queryInSnapshot('SELECT * FROM facturas_telecom ORDER BY fecha_emision DESC');
+    const resOfficeOrders = await queryInSnapshot('SELECT * FROM pedidos_oficina ORDER BY fecha_compra DESC');
+    const resVehicles = await queryInSnapshot('SELECT * FROM vehiculos_comprados ORDER BY fecha_compra DESC');
+    const resRawInventories = await queryInSnapshot('SELECT * FROM materias_primas_inventario');
+    const resRawOrders = await queryInSnapshot('SELECT * FROM materias_primas_pedidos ORDER BY fecha_pedido DESC');
+    const resRawAnnouncements = await queryInSnapshot('SELECT * FROM anuncios_materia_prima ORDER BY updated_at DESC');
+    const resProfiles = await queryInSnapshot('SELECT * FROM perfiles_empresa ORDER BY updated_at DESC');
+    const resContacts = await queryInSnapshot('SELECT * FROM contactos_mercado ORDER BY created_at DESC');
+    const resMessages = await queryInSnapshot('SELECT * FROM market_messages ORDER BY timestamp ASC');
+    const resLawsuits = await queryInSnapshot('SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC');
+    const resNotif = await queryInSnapshot('SELECT * FROM notificaciones ORDER BY created_at DESC');
+    const resTeacherScrewdriverListings = await queryInSnapshot('SELECT * FROM profesor_anuncios_destornilladores ORDER BY fecha_creacion DESC');
 
-      const db = readDb();
+    await client.query('COMMIT');
+    transactionOpen = false;
+
+    const db = loadLocalAuxiliaryBaseForRestore();
 
       // Synchronize students and balances from Supabase "cuentas" (Supabase is source of truth)
       const restoredUsers: User[] = [];
@@ -4022,13 +4125,18 @@ async function restoreFromSupabase(): Promise<{ restoredUsers: number; restoredM
       })) : [];
 
       db.isSeed = false;
-      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
+      atomicWriteDbFile(db, DB_FILE, { allowOverwriteCorrupt: true });
       clearAllSessionCaches();
       console.log(`[Supabase Restore] Successfully restored ${resCuentas.rows.length} accounts, ${restoredTransfers.length} transfers, ${db.properties.length} properties, ${db.acquisitions.length} acquisitions, ${db.paymentObligations.length} obligations, ${resLoans.rows.length} loans, ${db.teacherScrewdriverListings.length} teacher screwdriver listings, ${resJobs.rows.length} jobs, ${resEmployees.rows.length} employees, ${resPayrolls.rows.length} payrolls, ${resTaxes.rows.length} taxes, ${resContracts.rows.length} electricity contracts, ${resFloorPlans.rows.length} floor plans from Supabase!`);
       return { restoredUsers: resCuentas.rows.length, restoredMovements: resMov.rows.length };
   } catch (e) {
-    console.error('[Supabase Restore Error]', e);
-    return { restoredUsers: 0, restoredMovements: 0 };
+    console.error('[Supabase Restore Error]', sanitizeDbErrorMessage(e));
+    throw e;
+  } finally {
+    if (transactionOpen) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    client.release();
   }
 }
 
@@ -4072,14 +4180,37 @@ app.use((req, res, next) => {
 // Guard middleware: prevent operating on half-loaded or uninitialized data before restoreFromSupabase completes
 app.use((req, res, next) => {
   const isApi = req.url.startsWith('/api/') || req.path.startsWith('/api/');
-  if (isApi && !isServerReady && req.path !== '/api/health' && req.path !== '/api/supabase-status') {
+  if (isApi && (!isServerReady || isServerInitializing) && req.path !== '/api/health') {
+    const isErrorState = !isServerInitializing && Boolean(serverInitError);
     return res.status(503).json({
-      error: 'El servidor se está inicializando y restaurando los datos desde Supabase. Por favor, reintenta en unos segundos.',
-      status: 'initializing',
-      initError: serverInitError
+      error: isErrorState
+        ? 'El servidor no está disponible debido a un fallo en la inicialización o recuperación de datos.'
+        : 'El servidor se está inicializando y restaurando los datos desde Supabase. Por favor, reintenta en unos segundos.',
+      status: isErrorState ? 'error' : 'initializing'
     });
   }
   next();
+});
+
+// Healthcheck endpoint (read-only, zero sensitive data or business writes)
+app.get('/api/health', (_req, res) => {
+  if (isServerReady && !isServerInitializing && !serverInitError) {
+    return res.status(200).json({
+      status: 'ready',
+      ready: true
+    });
+  }
+  if (isServerInitializing) {
+    return res.status(503).json({
+      status: 'initializing',
+      ready: false
+    });
+  }
+  return res.status(503).json({
+    status: 'unavailable',
+    ready: false,
+    error: 'Error en la inicialización o recuperación de la base de datos.'
+  });
 });
 
 async function syncNotificationToSupabase(notif: AppNotification) {
@@ -7515,133 +7646,508 @@ function sanitizeDbStrings(db: DatabaseSchema) {
   }
 }
 
-// Initialize / Get Database Helper
-function readDb(): DatabaseSchema {
-  if (!fs.existsSync(DB_FILE)) {
-    const defaultDb: DatabaseSchema = {
-      users: [
-        {
-          id: 'profesor-1',
-          username: 'pupdaniel',
-          password: '1987',
-          role: 'teacher',
-          name: 'Profesor de Contabilidad',
-          accountNumber: 'ES000000000000000000',
-          balance: 0
-        }
-      ],
-      transfers: [],
-      systemLogs: [],
-      properties: [],
-      acquisitions: [],
-      paymentObligations: [],
-      loans: [],
-      machineryAcquisitions: [],
-      jobListings: [],
-      hiredEmployees: [],
-      payrollRecords: [],
-      taxObligations: [],
-      defaultInitialBalance: 1000,
-      rentalInvoices: [],
-      isSeed: false
-    };
-    fs.writeFileSync(DB_FILE, JSON.stringify(defaultDb, null, 2), 'utf-8');
-    return defaultDb;
+const KNOWN_DB_ARRAY_KEYS: ReadonlyArray<keyof DatabaseSchema> = [
+  'users',
+  'transfers',
+  'systemLogs',
+  'properties',
+  'acquisitions',
+  'paymentObligations',
+  'rentalInvoices',
+  'loans',
+  'machineryAcquisitions',
+  'jobListings',
+  'hiredEmployees',
+  'payrollRecords',
+  'taxObligations',
+  'electricityContracts',
+  'electricityBills',
+  'naveFloorPlans',
+  'telecomContracts',
+  'telecomInvoices',
+  'officeOrders',
+  'relocationInvoices',
+  'purchasedVehicles',
+  'unifiedMonthlyInvoices',
+  'rawMaterialAnnouncements',
+  'rawMaterialOrders',
+  'rawMaterialInventories',
+  'teacherScrewdriverListings',
+  'marketMessages',
+  'companyProfiles',
+  'marketContacts',
+  'courtLawsuits',
+  'notifications'
+];
+
+function createDefaultDatabaseSchema(includeTeacher = true): DatabaseSchema {
+  return {
+    users: includeTeacher
+      ? [
+          {
+            id: 'profesor-1',
+            username: 'pupdaniel',
+            password: '1987',
+            role: 'teacher',
+            name: 'Profesor de Contabilidad',
+            accountNumber: 'ES000000000000000000',
+            balance: 0
+          }
+        ]
+      : [],
+    transfers: [],
+    systemLogs: [],
+    properties: [],
+    acquisitions: [],
+    paymentObligations: [],
+    loans: [],
+    machineryAcquisitions: [],
+    jobListings: [],
+    hiredEmployees: [],
+    payrollRecords: [],
+    taxObligations: [],
+    electricityContracts: [],
+    electricityBills: [],
+    naveFloorPlans: [],
+    telecomContracts: [],
+    telecomInvoices: [],
+    officeOrders: [],
+    relocationInvoices: [],
+    rentalInvoices: [],
+    purchasedVehicles: [],
+    unifiedMonthlyInvoices: [],
+    rawMaterialAnnouncements: [],
+    rawMaterialOrders: [],
+    rawMaterialInventories: [],
+    teacherScrewdriverListings: [],
+    marketMessages: [],
+    companyProfiles: [],
+    marketContacts: [],
+    courtLawsuits: [],
+    notifications: [],
+    defaultInitialBalance: 1000,
+    isSeed: false
+  };
+}
+
+function isValidDatabaseSchemaObject(obj: unknown): obj is DatabaseSchema {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return false;
   }
+  const candidate = obj as Record<string, any>;
+  if (!Array.isArray(candidate.users) || !Array.isArray(candidate.transfers)) {
+    return false;
+  }
+  for (const user of candidate.users) {
+    if (!user || typeof user !== 'object' || Array.isArray(user)) return false;
+    if (typeof user.id !== 'string' || !user.id.trim()) return false;
+  }
+  for (const key of KNOWN_DB_ARRAY_KEYS) {
+    if (candidate[key] !== undefined && !Array.isArray(candidate[key])) {
+      return false;
+    }
+  }
+  if (candidate.defaultInitialBalance !== undefined && typeof candidate.defaultInitialBalance !== 'number') {
+    return false;
+  }
+  return true;
+}
 
+function isBareDefaultDb(db: DatabaseSchema): boolean {
+  if (!Array.isArray(db.users) || db.users.length > 1) {
+    return false;
+  }
+  if (db.users.length === 1) {
+    const onlyUser = db.users[0];
+    if (!(onlyUser.id === 'profesor-1' || onlyUser.role === 'teacher')) {
+      return false;
+    }
+  }
+  for (const key of KNOWN_DB_ARRAY_KEYS) {
+    if (key === 'users') continue;
+    const arr = (db as any)[key];
+    if (Array.isArray(arr) && arr.length > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isEligibleForLocalBackup(db: DatabaseSchema): boolean {
+  if (!isValidDatabaseSchemaObject(db)) return false;
+  if (db.users.length === 0) return false;
+  if (isBareDefaultDb(db)) return false;
+  return true;
+}
+
+function normalizeLoadedDbCollections(db: DatabaseSchema): DatabaseSchema {
+  if (!db.properties) db.properties = [];
+  if (!db.acquisitions) db.acquisitions = [];
+  if (!db.paymentObligations) db.paymentObligations = [];
+  if (!db.rentalInvoices) db.rentalInvoices = [];
+  if (!db.loans) db.loans = [];
+  if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+  if (!db.jobListings) db.jobListings = [];
+  if (!db.hiredEmployees) db.hiredEmployees = [];
+  if (!db.payrollRecords) db.payrollRecords = [];
+  if (!db.taxObligations) db.taxObligations = [];
+  if (!db.electricityContracts) db.electricityContracts = [];
+  if (!db.electricityBills) db.electricityBills = [];
+  if (!db.naveFloorPlans) db.naveFloorPlans = [];
+  if (!db.telecomContracts) db.telecomContracts = [];
+  if (!db.telecomInvoices) db.telecomInvoices = [];
+  if (!db.officeOrders) db.officeOrders = [];
+  if (!db.purchasedVehicles) db.purchasedVehicles = [];
+  if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
+  if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+  if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+  if (!db.systemLogs) db.systemLogs = [];
+  if (!db.relocationInvoices) db.relocationInvoices = [];
+
+  sanitizeDbStrings(db);
+  return db;
+}
+
+function isProcessPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const data = fs.readFileSync(DB_FILE, 'utf-8');
-    const db = JSON.parse(data) as DatabaseSchema;
-
-    if (!db.properties) {
-      db.properties = [];
-    }
-    if (!db.acquisitions) db.acquisitions = [];
-    if (!db.paymentObligations) db.paymentObligations = [];
-    if (!db.rentalInvoices) db.rentalInvoices = [];
-    if (!db.loans) db.loans = [];
-    if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
-    if (!db.jobListings) db.jobListings = [];
-    if (!db.hiredEmployees) db.hiredEmployees = [];
-    if (!db.payrollRecords) db.payrollRecords = [];
-    if (!db.taxObligations) db.taxObligations = [];
-    if (!db.electricityContracts) db.electricityContracts = [];
-    if (!db.electricityBills) db.electricityBills = [];
-    if (!db.naveFloorPlans) db.naveFloorPlans = [];
-    if (!db.telecomContracts) db.telecomContracts = [];
-    if (!db.telecomInvoices) db.telecomInvoices = [];
-    if (!db.officeOrders) db.officeOrders = [];
-    if (!db.purchasedVehicles) db.purchasedVehicles = [];
-    if (!db.rawMaterialAnnouncements) {
-      db.rawMaterialAnnouncements = [];
-    }
-    if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-    if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-
-    sanitizeDbStrings(db);
-
-    // Note: Automated background workers (payroll, electricity, telecom) are decoupled
-    // from readDb() to guarantee idempotent, side-effect-free database reads.
-    // They are executed via startup triggers and dedicated periodic intervals.
-
-    let teacher = db.users.find(u => u.role === 'teacher' || u.id === 'profesor-1');
-    if (teacher) {
-      if (teacher.username !== 'pupdaniel') {
-        teacher.username = 'pupdaniel';
-      }
-      if (!teacher.password) {
-        teacher.password = '1987';
-      }
-    } else {
-      db.users.unshift({
-        id: 'profesor-1',
-        username: 'pupdaniel',
-        password: '1987',
-        role: 'teacher',
-        name: 'Profesor de Contabilidad',
-        accountNumber: 'ES000000000000000000',
-        balance: 0
-      });
-      fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
-    }
-
-    return db;
-  } catch (error) {
-    console.error("Error reading database, recreating default:", error);
-    const defaultDb: DatabaseSchema = {
-      users: [
-        {
-          id: 'profesor-1',
-          username: 'pupdaniel',
-          password: '1987',
-          role: 'teacher',
-          name: 'Profesor de Contabilidad',
-          accountNumber: 'ES000000000000000000',
-          balance: 0
-        }
-      ],
-      transfers: [],
-      systemLogs: [],
-      properties: [],
-      acquisitions: [],
-      paymentObligations: [],
-      loans: [],
-      machineryAcquisitions: [],
-      jobListings: [],
-      hiredEmployees: [],
-      payrollRecords: [],
-      taxObligations: [],
-      rawMaterialAnnouncements: [],
-      defaultInitialBalance: 1000,
-      isSeed: false
-    };
-    return defaultDb;
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
   }
 }
 
-function writeDb(db: DatabaseSchema) {
+function cleanupAbandonedDbTempFiles(dir: string, baseName: string, activeTempPaths: Set<string> = new Set()): void {
+  try {
+    const entries = fs.readdirSync(dir);
+    const mainTmpPrefix = `${baseName}.tmp.`;
+    const bakTmpPrefix = `${baseName}.bak.tmp.`;
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!entry.startsWith(mainTmpPrefix) && !entry.startsWith(bakTmpPrefix)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry);
+      if (activeTempPaths.has(fullPath)) {
+        continue;
+      }
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        const suffix = entry.startsWith(bakTmpPrefix)
+          ? entry.slice(bakTmpPrefix.length)
+          : entry.slice(mainTmpPrefix.length);
+        const pidPart = Number(suffix.split('.')[0]);
+        // Only preserve temp files belonging to a live *different* process and newer than 60s
+        if (Number.isInteger(pidPart) && pidPart > 0 && pidPart !== process.pid && isProcessPidAlive(pidPart) && (now - stat.mtimeMs) < 60000) {
+          continue;
+        }
+        fs.unlinkSync(fullPath);
+      } catch {
+        // Ignore transient unlink/stat errors
+      }
+    }
+  } catch {
+    // Ignore directory scan errors
+  }
+}
+
+function writeAndFsyncTempFile(tempPath: string, content: string): void {
+  const buf = Buffer.from(content, 'utf-8');
+  const fd = fs.openSync(tempPath, 'w', 0o644);
+  try {
+    let offset = 0;
+    while (offset < buf.length) {
+      const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+      if (written <= 0) {
+        throw new Error('Escritura incompleta al generar archivo temporal.');
+      }
+      offset += written;
+    }
+    try {
+      fs.fsyncSync(fd);
+    } catch (syncErr: any) {
+      if (syncErr?.code !== 'EINVAL' && syncErr?.code !== 'ENOTSUP') {
+        throw syncErr;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readAndValidateSerializedDbFile(filePath: string): DatabaseSchema {
+  const raw = fs.readFileSync(filePath, 'utf-8');
+  if (!raw || !raw.trim()) {
+    throw new Error(`El archivo ${path.basename(filePath)} está vacío.`);
+  }
+  const parsed = JSON.parse(raw);
+  if (!isValidDatabaseSchemaObject(parsed)) {
+    throw new Error(`La estructura de ${path.basename(filePath)} no es compatible con DatabaseSchema.`);
+  }
+  return parsed;
+}
+
+interface AtomicWriteOptions {
+  skipBackup?: boolean;
+  allowOverwriteCorrupt?: boolean;
+}
+
+function atomicWriteDbFile(db: DatabaseSchema, targetFile: string = DB_FILE, options: AtomicWriteOptions = {}): void {
+  if (!isValidDatabaseSchemaObject(db)) {
+    throw new Error('Escritura abortada: el objeto no cumple la estructura mínima de DatabaseSchema.');
+  }
+
+  const serialized = JSON.stringify(db, null, 2);
+  if (!serialized || !serialized.trim().startsWith('{')) {
+    throw new Error('Escritura abortada: serialización JSON inválida.');
+  }
+
+  const dir = path.dirname(targetFile);
+  const baseName = path.basename(targetFile);
+  const backupFile = `${targetFile}.bak`;
+
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const nonce = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  const mainTmpFile = path.join(dir, `${baseName}.tmp.${nonce}`);
+  const bakTmpFile = path.join(dir, `${baseName}.bak.tmp.${nonce}`);
+  const activeTempPaths = new Set<string>([mainTmpFile, bakTmpFile]);
+
+  cleanupAbandonedDbTempFiles(dir, baseName, activeTempPaths);
+
+  let existingValidRawForBackup: string | null = null;
+  if (fs.existsSync(targetFile)) {
+    let existingRaw = '';
+    try {
+      existingRaw = fs.readFileSync(targetFile, 'utf-8');
+    } catch (ioErr: any) {
+      if (!options.allowOverwriteCorrupt) {
+        throw new Error(`Escritura abortada: no se pudo leer ${baseName} actual (${ioErr?.code || ioErr?.message || 'E/S'}).`);
+      }
+    }
+
+    if (existingRaw) {
+      let existingParsed: unknown = null;
+      let existingValid = false;
+      try {
+        existingParsed = JSON.parse(existingRaw);
+        existingValid = isValidDatabaseSchemaObject(existingParsed);
+      } catch {
+        existingValid = false;
+      }
+
+      if (!existingValid) {
+        if (!options.allowOverwriteCorrupt) {
+          throw new Error(`Escritura bloqueada: ${baseName} en disco está corrupto o incompleto; se preserva el archivo original sin sobrescribir.`);
+        }
+      } else if (!options.skipBackup && isEligibleForLocalBackup(existingParsed as DatabaseSchema)) {
+        existingValidRawForBackup = existingRaw;
+      }
+    } else if (fs.existsSync(targetFile) && !options.allowOverwriteCorrupt) {
+      throw new Error(`Escritura bloqueada: ${baseName} en disco está vacío o ilegible; se preserva el archivo original sin sobrescribir.`);
+    }
+  }
+
+  try {
+    // 1. Escribir y sincronizar contenido nuevo en archivo temporal en el mismo filesystem
+    writeAndFsyncTempFile(mainTmpFile, serialized);
+
+    // 2. Releer y validar completamente el archivo temporal antes de tocar el destino o la copia
+    readAndValidateSerializedDbFile(mainTmpFile);
+
+    // 3. Actualizar db.json.bak de forma atómica únicamente si el original era válido y reconocible
+    if (existingValidRawForBackup !== null) {
+      writeAndFsyncTempFile(bakTmpFile, existingValidRawForBackup);
+      const validatedBak = readAndValidateSerializedDbFile(bakTmpFile);
+      if (!isEligibleForLocalBackup(validatedBak)) {
+        throw new Error('Validación fallida en copia de respaldo temporal.');
+      }
+      fs.renameSync(bakTmpFile, backupFile);
+    }
+
+    // 4. Sustitución atómica del archivo principal
+    fs.renameSync(mainTmpFile, targetFile);
+
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch {
+      // Directory fsync may not be supported on all platforms/filesystems
+    }
+
+    cleanupAbandonedDbTempFiles(dir, baseName);
+  } catch (err) {
+    for (const tmp of [mainTmpFile, bakTmpFile]) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    throw err;
+  }
+}
+
+function tryLoadValidatedBackup(backupFile: string): DatabaseSchema | null {
+  if (!fs.existsSync(backupFile)) {
+    return null;
+  }
+  try {
+    const bakRaw = fs.readFileSync(backupFile, 'utf-8');
+    if (!bakRaw || !bakRaw.trim()) {
+      return null;
+    }
+    const parsed = JSON.parse(bakRaw);
+    if (!isValidDatabaseSchemaObject(parsed)) {
+      return null;
+    }
+    if (!Array.isArray(parsed.users) || parsed.users.length === 0) {
+      return null;
+    }
+    if (!parsed.users.every(u => u && typeof u.id === 'string' && typeof u.role === 'string')) {
+      return null;
+    }
+    if (!Array.isArray(parsed.systemLogs) || !Array.isArray(parsed.properties) || !Array.isArray(parsed.acquisitions)) {
+      return null;
+    }
+    return parsed;
+  } catch (bakErr: any) {
+    console.error(`[DB Backup Validation Error] La copia local ${path.basename(backupFile)} no es válida:`, bakErr?.message || String(bakErr));
+    return null;
+  }
+}
+
+function loadLocalAuxiliaryBaseForRestore(targetFile: string = DB_FILE): DatabaseSchema {
+  const backupFile = `${targetFile}.bak`;
+  const mainExists = fs.existsSync(targetFile);
+
+  if (mainExists) {
+    try {
+      const parsed = readAndValidateSerializedDbFile(targetFile);
+      return normalizeLoadedDbCollections(parsed);
+    } catch (mainErr: any) {
+      console.warn(
+        `[Supabase Restore Warning] ${path.basename(targetFile)} local está corrupto o ilegible (${mainErr?.message || 'error de lectura'}); intentando recuperar datos auxiliares locales desde ${path.basename(backupFile)}...`
+      );
+    }
+  }
+
+  const bakParsed = tryLoadValidatedBackup(backupFile);
+  if (bakParsed) {
+    console.log(`[Supabase Restore] Datos auxiliares locales recuperados correctamente desde ${path.basename(backupFile)}.`);
+    return normalizeLoadedDbCollections(bakParsed);
+  }
+
+  if (mainExists || fs.existsSync(backupFile)) {
+    console.warn(
+      '[Supabase Restore Warning] No se pudieron recuperar datos auxiliares locales (systemLogs, relocationInvoices, defaultInitialBalance) porque db.json y db.json.bak están corruptos o incompletos; se reconstruirá la base local únicamente desde PostgreSQL/Supabase.'
+    );
+  }
+  return createDefaultDatabaseSchema(false);
+}
+
+// Initialize / Get Database Helper (hardened against corruption and silent data loss)
+function readDb(targetFile: string = DB_FILE): DatabaseSchema {
+  const backupFile = `${targetFile}.bak`;
+  const baseName = path.basename(targetFile);
+
+  if (!fs.existsSync(targetFile)) {
+    const recoveredFromBak = tryLoadValidatedBackup(backupFile);
+    if (recoveredFromBak) {
+      normalizeLoadedDbCollections(recoveredFromBak);
+      atomicWriteDbFile(recoveredFromBak, targetFile, { skipBackup: true, allowOverwriteCorrupt: true });
+      console.warn(`[DB Recovery] ${baseName} no existía y fue restaurado automáticamente desde ${path.basename(backupFile)}.`);
+      return recoveredFromBak;
+    }
+
+    const defaultDb = createDefaultDatabaseSchema(true);
+    atomicWriteDbFile(defaultDb, targetFile, { skipBackup: true });
+    return defaultDb;
+  }
+
+  let raw = '';
+  try {
+    raw = fs.readFileSync(targetFile, 'utf-8');
+  } catch (ioErr: any) {
+    console.error(`[DB Read I/O Error] Error leyendo ${baseName}:`, ioErr?.code || ioErr?.message || String(ioErr));
+    const recoveredFromBak = tryLoadValidatedBackup(backupFile);
+    if (recoveredFromBak) {
+      try {
+        normalizeLoadedDbCollections(recoveredFromBak);
+        atomicWriteDbFile(recoveredFromBak, targetFile, { skipBackup: true, allowOverwriteCorrupt: true });
+        console.warn(`[DB Recovery] ${baseName} recuperado desde ${path.basename(backupFile)} tras error de E/S.`);
+        return recoveredFromBak;
+      } catch (recErr: any) {
+        throw new Error(`Error de E/S leyendo ${baseName} y fallo al restaurar desde ${path.basename(backupFile)}: ${recErr?.message || String(recErr)}`);
+      }
+    }
+    throw new Error(`No se pudo leer ${baseName} (${ioErr?.code || ioErr?.message || 'error de E/S'}) y no existe una copia de respaldo válida.`);
+  }
+
+  let parsed: unknown;
+  try {
+    if (!raw || !raw.trim()) {
+      throw new Error(`El archivo ${baseName} está vacío.`);
+    }
+    parsed = JSON.parse(raw);
+    if (!isValidDatabaseSchemaObject(parsed)) {
+      throw new Error(`Estructura incompatible con DatabaseSchema en ${baseName}.`);
+    }
+  } catch (parseOrSchemaErr: any) {
+    console.error(`[DB Corruption Detected] ${baseName} inválido:`, parseOrSchemaErr?.message || String(parseOrSchemaErr));
+    const recoveredFromBak = tryLoadValidatedBackup(backupFile);
+    if (recoveredFromBak) {
+      normalizeLoadedDbCollections(recoveredFromBak);
+      atomicWriteDbFile(recoveredFromBak, targetFile, { skipBackup: true, allowOverwriteCorrupt: true });
+      console.warn(`[DB Recovery] ${baseName} corrupto recuperado con éxito desde ${path.basename(backupFile)}.`);
+      return recoveredFromBak;
+    }
+    throw new Error(
+      `La base de datos local ${baseName} está corrupta o incompleta y no existe una copia local válida (${path.basename(backupFile)}). Operación abortada para evitar pérdida de datos.`
+    );
+  }
+
+  const db = normalizeLoadedDbCollections(parsed);
+
+  // Note: Automated background workers (payroll, electricity, telecom) are decoupled
+  // from readDb() to guarantee idempotent, side-effect-free database reads.
+  // They are executed via startup triggers and dedicated periodic intervals.
+
+  let teacher = db.users.find(u => u.role === 'teacher' || u.id === 'profesor-1');
+  if (teacher) {
+    if (teacher.username !== 'pupdaniel') {
+      teacher.username = 'pupdaniel';
+    }
+    if (!teacher.password) {
+      teacher.password = '1987';
+    }
+  } else {
+    db.users.unshift({
+      id: 'profesor-1',
+      username: 'pupdaniel',
+      password: '1987',
+      role: 'teacher',
+      name: 'Profesor de Contabilidad',
+      accountNumber: 'ES000000000000000000',
+      balance: 0
+    });
+    atomicWriteDbFile(db, targetFile);
+  }
+
+  return db;
+}
+
+function writeDb(db: DatabaseSchema, targetFile: string = DB_FILE) {
   db.isSeed = false;
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
+  atomicWriteDbFile(db, targetFile);
 }
 
 // Generate unique account number
@@ -7660,8 +8166,8 @@ function generateId(prefix: string): string {
 
 // ---------------- API ENDPOINTS ----------------
 
-// Supabase Status Endpoint
-app.get('/api/supabase-status', async (req, res) => {
+// Supabase Status Endpoint (Teacher only)
+app.get('/api/supabase-status', requireTeacher, async (req, res) => {
   if (!dbPool) {
     return res.json({ 
       connected: false, 
@@ -7687,8 +8193,8 @@ app.get('/api/supabase-status', async (req, res) => {
   }
 });
 
-// Supabase Connect / Reconfigure Endpoint
-app.post('/api/supabase-connect', async (req, res) => {
+// Supabase Connect / Reconfigure Endpoint (Teacher only)
+app.post('/api/supabase-connect', requireTeacher, async (req, res) => {
   const { url } = req.body;
   if (!url || typeof url !== 'string' || !url.trim()) {
     return res.status(400).json({ success: false, error: 'Proporciona una URL válida (DATABASE_URL)' });
@@ -7727,8 +8233,8 @@ app.post('/api/supabase-connect', async (req, res) => {
   }
 });
 
-// Supabase Manual Sync Endpoint (Isolated & Advisory-Locked)
-app.post('/api/supabase-sync', async (req, res) => {
+// Supabase Manual Sync Endpoint (Teacher only, Isolated & Advisory-Locked)
+app.post('/api/supabase-sync', requireTeacher, async (req, res) => {
   if (!dbPool) {
     return res.status(400).json({ success: false, error: 'DATABASE_URL no está configurada' });
   }
@@ -7756,21 +8262,26 @@ app.post('/api/supabase-sync', async (req, res) => {
   }
 
   // After COMMIT, reconcile in-memory cache from PostgreSQL (single source of truth)
-  await restoreFromSupabase();
+  try {
+    await restoreFromSupabase();
 
-  let cuentasCount = 0;
-  let movimientosCount = 0;
-  const cRes = await safeDbQuery('SELECT COUNT(*) FROM cuentas');
-  const mRes = await safeDbQuery('SELECT COUNT(*) FROM movimientos');
-  cuentasCount = cRes?.rows?.[0]?.count ? Number(cRes.rows[0].count) : 0;
-  movimientosCount = mRes?.rows?.[0]?.count ? Number(mRes.rows[0].count) : 0;
+    let cuentasCount = 0;
+    let movimientosCount = 0;
+    const cRes = await safeDbQuery('SELECT COUNT(*) FROM cuentas');
+    const mRes = await safeDbQuery('SELECT COUNT(*) FROM movimientos');
+    cuentasCount = cRes?.rows?.[0]?.count ? Number(cRes.rows[0].count) : 0;
+    movimientosCount = mRes?.rows?.[0]?.count ? Number(mRes.rows[0].count) : 0;
 
-  res.json({
-    success: true,
-    message: 'Sincronización y conciliación con PostgreSQL/Supabase completada con éxito (fuente de verdad protegida).',
-    cuentasCount,
-    movimientosCount
-  });
+    res.json({
+      success: true,
+      message: 'Sincronización y conciliación con PostgreSQL/Supabase completada con éxito (fuente de verdad protegida).',
+      cuentasCount,
+      movimientosCount
+    });
+  } catch (err: any) {
+    console.error('[Supabase Sync Post-Commit Restore Error]', sanitizeDbErrorMessage(err));
+    return res.status(500).json({ success: false, error: sanitizeDbErrorMessage(err) });
+  }
 });
 
 // Authenticate / Login
@@ -7834,7 +8345,7 @@ const loginHandler = async (req: express.Request, res: express.Response) => {
             name: String(row.alumno),
             username: row.usuario ? String(row.usuario) : cleanUsername,
             password: dbPass,
-            role: (row.role as any) || 'student',
+            role: isTeacherRow ? 'teacher' : ((row.role as any) || 'student'),
             accountNumber: row.account_number || generateIBAN(),
             balance: Number(row.saldo) || 0,
             level: row.level ? (Number(row.level) as 1 | 2 | 3) : 1
@@ -7877,40 +8388,52 @@ app.post('/entrar', loginHandler);
 app.post('/login', loginHandler);
 
 // Get users list
-// Note: If teacher, returns full details (with passwords so they can hand them out!).
-// If student, returns limited public info (name, username, accountNumber) for transfer targets.
+// Get users list (Authenticated only; teacher gets sanitized full directory, student gets student directory without classmates' balances or passwords)
 const handleGetUsersRoute = async (req: express.Request, res: express.Response) => {
-  const role = req.query.role as string;
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const requestedRole = String(req.query.role || '').trim();
+  if (requestedRole === 'teacher' && authUser.role !== 'teacher') {
+    return res.status(403).json({ error: 'Acceso denegado: el listado docente requiere rol de profesor.' });
+  }
+
+  const isTeacherCaller = authUser.role === 'teacher';
   const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
   const now = Date.now();
 
-  if (!bypass && role !== 'teacher' && globalCatalogCache.users && (now - globalCatalogCache.users.cachedAt < 30000)) {
+  if (!bypass && !isTeacherCaller && requestedRole === 'student' && globalCatalogCache.users && (now - globalCatalogCache.users.cachedAt < 30000)) {
     totalSessionCacheHits++;
-    return res.json(globalCatalogCache.users.data);
+    const cachedStudents = Array.isArray(globalCatalogCache.users.data?.users) ? globalCatalogCache.users.data.users : [];
+    return res.json({
+      users: cachedStudents.map((u: any) => sanitizeUserRecord(u, false))
+    });
   }
   totalSessionCacheMisses++;
 
   const db = readDb();
-  let usersList = (db.users || []).map(u => ({ ...u }));
+  let usersList: any[] = (db.users || []).map(u => sanitizeUserRecord(u, true));
 
   if (dbPool) {
     try {
-      const resCuentas = await safeDbQuery('SELECT * FROM cuentas ORDER BY alumno ASC');
+      const resCuentas = await safeDbQuery('SELECT id, alumno, saldo, usuario, account_number, role, level FROM cuentas ORDER BY alumno ASC');
       if (resCuentas && resCuentas.rows && resCuentas.rows.length > 0) {
         for (const row of resCuentas.rows) {
           const rowId = String(row.id);
+          const rowIsTeacher = row.role === 'teacher' || rowId === 'profesor-1' || (row.usuario && String(row.usuario).toLowerCase() === 'pupdaniel');
           const existing = usersList.find(u => u.id === rowId || (row.usuario && u.username.toLowerCase() === String(row.usuario).toLowerCase()));
           if (existing) {
             existing.balance = Number(row.saldo !== undefined ? row.saldo : existing.balance);
-            if (row.password) existing.password = String(row.password);
             if (row.level) existing.level = Number(row.level) as 1 | 2 | 3;
             if (row.alumno) existing.name = String(row.alumno);
             if (row.account_number) existing.accountNumber = String(row.account_number);
-          } else if (row.rol !== 'teacher' && row.usuario) {
+            if (rowIsTeacher) existing.role = 'teacher';
+          } else if (!rowIsTeacher && row.usuario) {
             usersList.push({
               id: rowId,
               username: String(row.usuario).toLowerCase(),
-              password: String(row.password || '123'),
               role: 'student',
               name: String(row.alumno || row.usuario),
               accountNumber: String(row.account_number || generateIBAN()),
@@ -7925,20 +8448,23 @@ const handleGetUsersRoute = async (req: express.Request, res: express.Response) 
     }
   }
 
-  if (role === 'teacher') {
-    res.json({ users: usersList, instanceId: SERVER_INSTANCE_ID, isSeed: db.isSeed || false, supabaseConnected: !!dbPool });
+  if (isTeacherCaller) {
+    const sanitizedForTeacher = usersList.map(u => sanitizeUserRecord(u, true));
+    return res.json({ users: sanitizedForTeacher, instanceId: SERVER_INSTANCE_ID, isSeed: db.isSeed || false, supabaseConnected: !!dbPool });
   } else {
-    // Only return students and filter out password/admin details
-    const publicStudents = usersList
-      .filter(u => u.role === 'student')
-      .map(({ password: _, ...u }) => u);
-    globalCatalogCache.users = { data: { users: publicStudents }, cachedAt: Date.now() };
-    res.json({ users: publicStudents });
+    // Only return students; strip passwords and hide other students' balances (include balance only for the authenticated student themselves)
+    const studentRows = usersList.filter(
+      u => u.role === 'student' && u.id !== 'profesor-1' && String(u.username || '').toLowerCase() !== 'pupdaniel'
+    );
+    const cachedPublicStudents = studentRows.map(u => sanitizeUserRecord(u, false));
+    globalCatalogCache.users = { data: { users: cachedPublicStudents }, cachedAt: Date.now() };
+    const responseStudents = studentRows.map(u => sanitizeUserRecord(u, u.id === authUser.id));
+    return res.json({ users: responseStudents });
   }
 };
 
-app.get('/api/users', handleGetUsersRoute);
-app.get('/users', handleGetUsersRoute);
+app.get('/api/users', requireAuth, handleGetUsersRoute);
+app.get('/users', requireAuth, handleGetUsersRoute);
 
 // Create new bank user account (Teacher only)
 const handleCreateUserRoute = async (req: express.Request, res: express.Response) => {
@@ -8030,14 +8556,15 @@ const handleCreateUserRoute = async (req: express.Request, res: express.Response
   db.systemLogs.unshift(newLog);
 
   writeDb(db);
-  res.status(201).json({ user: newUser });
+  globalCatalogCache.users = null;
+  res.status(201).json({ user: sanitizeUserRecord(newUser, true) });
 };
 
-app.post('/api/users', handleCreateUserRoute);
-app.post('/users', handleCreateUserRoute);
+app.post('/api/users', requireTeacher, handleCreateUserRoute);
+app.post('/users', requireTeacher, handleCreateUserRoute);
 
 // Update user details (Teacher only)
-app.put('/api/users/:id', async (req, res) => {
+app.put('/api/users/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { name, username, password, level } = req.body;
 
@@ -8084,7 +8611,7 @@ app.put('/api/users/:id', async (req, res) => {
   }
 
   const newName = name ? name.trim() : user.name;
-  const newPassword = password ? password.trim() : user.password;
+  const newPassword = (typeof password === 'string' && password.trim().length > 0) ? password.trim() : user.password;
   const newLevel = (level && [1, 2, 3].includes(Number(level))) ? (Number(level) as 1 | 2 | 3) : user.level;
 
   if (dbPool) {
@@ -8126,7 +8653,8 @@ app.put('/api/users/:id', async (req, res) => {
   db.systemLogs.unshift(newLog);
 
   writeDb(db);
-  res.json({ user });
+  globalCatalogCache.users = null;
+  res.json({ user: sanitizeUserRecord(user, true) });
 });
 
 // Adjust balance of a user (Teacher only)
@@ -8145,7 +8673,7 @@ const handleAdjustBalanceRoute = async (req: express.Request, res: express.Respo
     if (dbPool) {
       const result = await withPostgresTransaction(async (client) => {
         const lockRes = await client.query(
-          'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
+          'SELECT id, alumno, saldo, usuario, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
           [id]
         );
         if (!lockRes || lockRes.rows.length === 0) {
@@ -8242,7 +8770,7 @@ const handleAdjustBalanceRoute = async (req: express.Request, res: express.Respo
         db.systemLogs.unshift(newLog);
         writeDb(db);
 
-        return { user: updatedUser || { ...userRow, balance: newBalance }, updatedBalance: newBalance };
+        return { user: sanitizeUserRecord(updatedUser || userRow, true), updatedBalance: newBalance };
       });
 
       return res.json(result);
@@ -8306,7 +8834,7 @@ const handleAdjustBalanceRoute = async (req: express.Request, res: express.Respo
       db.systemLogs.unshift(newLog);
       writeDb(db);
 
-      return res.json({ user, updatedBalance: user.balance });
+      return res.json({ user: sanitizeUserRecord(user, true), updatedBalance: user.balance });
     }
   } catch (err: any) {
     console.error('[Adjust Balance Transaction Error]:', err);
@@ -8314,8 +8842,8 @@ const handleAdjustBalanceRoute = async (req: express.Request, res: express.Respo
   }
 };
 
-app.put('/api/users/:id/adjust-balance', handleAdjustBalanceRoute);
-app.put('/users/:id/adjust-balance', handleAdjustBalanceRoute);
+app.put('/api/users/:id/adjust-balance', requireTeacher, handleAdjustBalanceRoute);
+app.put('/users/:id/adjust-balance', requireTeacher, handleAdjustBalanceRoute);
 
 // Delete user account (Teacher only) - Transactional & Idempotent with PostgreSQL as single source of truth
 const handleDeleteUserRoute = async (req: express.Request, res: express.Response) => {
@@ -8678,12 +9206,27 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
   }
 };
 
-app.delete('/api/users/:id', handleDeleteUserRoute);
-app.delete('/users/:id', handleDeleteUserRoute);
+app.delete('/api/users/:id', requireTeacher, handleDeleteUserRoute);
+app.delete('/users/:id', requireTeacher, handleDeleteUserRoute);
 
 // Create transfer between students
 const handleTransferRoute = async (req: express.Request, res: express.Response) => {
-  const { senderId, receiverId, amount, concept } = req.body;
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const { senderId: rawSenderId, receiverId: rawReceiverId, amount, concept } = req.body;
+  const requestedSenderId = rawSenderId !== undefined && rawSenderId !== null ? String(rawSenderId).trim() : '';
+
+  if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
+    console.warn(`[Security Alert B3.1] Usuario ${authUser.id} intentó iniciar transferencia suplantando a ${requestedSenderId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes realizar transferencias utilizando la cuenta de otro usuario.' });
+  }
+
+  // Derive sender identity strictly from the server-verified HMAC token (teacher retains administrative flexibility)
+  const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id) : authUser.id;
+  const receiverId = rawReceiverId !== undefined && rawReceiverId !== null ? String(rawReceiverId).trim() : '';
 
   if (!senderId || !receiverId || !amount || isNaN(Number(amount)) || Number(amount) <= 0) {
     return res.status(400).json({ error: 'Datos de transferencia inválidos o cantidad menor/igual a cero' });
@@ -8859,8 +9402,8 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
   }
 };
 
-app.post('/api/transfers', handleTransferRoute);
-app.post('/transfers', handleTransferRoute);
+app.post('/api/transfers', requireAuth, handleTransferRoute);
+app.post('/transfers', requireAuth, handleTransferRoute);
 
 function sortTransfersDesc(list: any[]): any[] {
   return [...list].sort((a, b) => {
@@ -8875,10 +9418,19 @@ function sortTransfersDesc(list: any[]): any[] {
 
 // Get transfers (PostgreSQL Source of Truth with In-Memory fallback)
 const handleGetTransfersRoute = async (req: express.Request, res: express.Response) => {
-  const { userId, role } = req.query;
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const requestedRole = String(req.query.role || '').trim();
+  const requestedUserId = req.query.userId !== undefined && req.query.userId !== null ? String(req.query.userId).trim() : '';
   const db = readDb();
 
-  if (role === 'teacher') {
+  if (requestedRole === 'teacher') {
+    if (authUser.role !== 'teacher') {
+      return res.status(403).json({ error: 'Acceso denegado: el historial global requiere rol de profesor.' });
+    }
     if (dbPool) {
       try {
         const movsRes = await safeDbQuery(
@@ -8906,52 +9458,68 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
       } catch (e) {}
     }
     return res.json({ transfers: sortTransfersDesc(db.transfers || []) });
-  } else if (userId) {
-    if (dbPool) {
-      try {
-        const movsRes = await safeDbQuery(
-          `SELECT id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account
-           FROM movimientos
-           WHERE cuenta_id = $1 OR (cuenta_id IS NULL AND (sender_id = $1 OR receiver_id = $1))
-           ORDER BY fecha DESC, id DESC`,
-          [String(userId)]
-        );
-        if (movsRes && movsRes.rows && movsRes.rows.length > 0) {
-          const mapped = movsRes.rows.map(r => ({
-            id: String(r.id),
-            amount: Number(r.importe),
-            concept: String(r.concepto || ''),
-            tipo: String(r.tipo || ''),
-            type: String(r.tipo || ''),
-            date: new Date(r.fecha).toISOString(),
-            fecha: new Date(r.fecha).toISOString(),
-            timestamp: new Date(r.fecha).toISOString(),
-            senderId: String(r.sender_id || r.cuenta_id),
-            senderName: String(r.sender_name || ''),
-            senderAccount: String(r.sender_account || ''),
-            receiverId: String(r.receiver_id || ''),
-            receiverName: String(r.receiver_name || ''),
-            receiverAccount: String(r.receiver_account || '')
-          }));
-          return res.json({ transfers: sortTransfersDesc(mapped) });
-        }
-      } catch (e) {}
-    }
-    const filtered = (db.transfers || []).filter(tx => tx.senderId === userId || tx.receiverId === userId);
-    return res.json({ transfers: sortTransfersDesc(filtered) });
-  } else {
+  }
+
+  // Non-teacher callers can ONLY view their own transfers derived from the verified HMAC token
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    console.warn(`[Security Alert B3.1] Usuario ${authUser.id} intentó consultar transferencias de ${requestedUserId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar las transferencias de otro usuario.' });
+  }
+
+  const targetUserId = authUser.role === 'teacher' ? requestedUserId : authUser.id;
+  if (!targetUserId) {
     return res.status(400).json({ error: 'Se requiere userId o rol para ver el historial' });
   }
+
+  if (dbPool) {
+    try {
+      const movsRes = await safeDbQuery(
+        `SELECT id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account
+         FROM movimientos
+         WHERE cuenta_id = $1 OR (cuenta_id IS NULL AND (sender_id = $1 OR receiver_id = $1))
+         ORDER BY fecha DESC, id DESC`,
+        [targetUserId]
+      );
+      if (movsRes && movsRes.rows && movsRes.rows.length > 0) {
+        const mapped = movsRes.rows.map(r => ({
+          id: String(r.id),
+          amount: Number(r.importe),
+          concept: String(r.concepto || ''),
+          tipo: String(r.tipo || ''),
+          type: String(r.tipo || ''),
+          date: new Date(r.fecha).toISOString(),
+          fecha: new Date(r.fecha).toISOString(),
+          timestamp: new Date(r.fecha).toISOString(),
+          senderId: String(r.sender_id || r.cuenta_id),
+          senderName: String(r.sender_name || ''),
+          senderAccount: String(r.sender_account || ''),
+          receiverId: String(r.receiver_id || ''),
+          receiverName: String(r.receiver_name || ''),
+          receiverAccount: String(r.receiver_account || '')
+        }));
+        return res.json({ transfers: sortTransfersDesc(mapped) });
+      }
+    } catch (e) {}
+  }
+  const filtered = (db.transfers || []).filter(tx => tx.senderId === targetUserId || tx.receiverId === targetUserId);
+  return res.json({ transfers: sortTransfersDesc(filtered) });
 };
 
-app.get('/api/transfers', handleGetTransfersRoute);
-app.get('/transfers', handleGetTransfersRoute);
+app.get('/api/transfers', requireAuth, handleGetTransfersRoute);
+app.get('/transfers', requireAuth, handleGetTransfersRoute);
 
-// Get single account details with its real movements
-app.get('/api/accounts/:id', async (req, res) => {
-  const { id } = req.params;
+// Get single account details with its real movements (Owner or Teacher only)
+app.get('/api/accounts/:id', requireAuth, async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  if (authUser.role !== 'teacher' && authUser.id !== id) {
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar esta cuenta.' });
+  }
   const db = readDb();
-  let user = (db.users || []).find(u => u.id === id);
+  let user: any = (db.users || []).find(u => u.id === id);
   let movements: any[] = [];
 
   if (dbPool) {
@@ -9011,7 +9579,7 @@ app.get('/api/accounts/:id', async (req, res) => {
 
   return res.json({
     account: {
-      ...user,
+      ...sanitizeUserRecord(user, true),
       movements
     }
   });
@@ -9023,11 +9591,11 @@ const handleGetLogsRoute = (req: express.Request, res: express.Response) => {
   res.json({ logs: db.systemLogs });
 };
 
-app.get('/api/logs', handleGetLogsRoute);
-app.get('/logs', handleGetLogsRoute);
+app.get('/api/logs', requireTeacher, handleGetLogsRoute);
+app.get('/logs', requireTeacher, handleGetLogsRoute);
 
-// Safe Bank Reconciliation Endpoint (Teacher or system trigger)
-app.post('/api/bank/reconcile', async (req, res) => {
+// Safe Bank Reconciliation Endpoint (Teacher only)
+app.post('/api/bank/reconcile', requireTeacher, async (req, res) => {
   if (!dbPool) {
     return res.status(400).json({ success: false, error: 'Supabase PostgreSQL no está configurado.' });
   }
@@ -9252,7 +9820,7 @@ async function executeFullSimulationReset(keepUsers: boolean, defaultBalance: nu
 }
 
 // Reset simulation (Teacher only)
-app.post('/api/reset-simulation', async (req, res) => {
+app.post('/api/reset-simulation', requireTeacher, async (req, res) => {
   try {
     const { keepUsers, defaultBalance } = req.body;
     await executeFullSimulationReset(keepUsers, defaultBalance);
@@ -9263,7 +9831,7 @@ app.post('/api/reset-simulation', async (req, res) => {
 });
 
 // Download full backup directly from PostgreSQL/Supabase (Teacher only, read-only REPEATABLE READ snapshot)
-app.get('/api/backup', async (req, res) => {
+app.get('/api/backup', requireTeacher, async (req, res) => {
   if (!dbPool) {
     return res.status(503).json({
       error: 'No hay conexión activa con PostgreSQL/Supabase. No se puede generar una copia de seguridad completa.'
@@ -9302,8 +9870,8 @@ app.get('/api/backup', async (req, res) => {
   }
 });
 
-// Inspect & validate a backup JSON file before confirmation (read-only, does not modify DB or memory)
-app.post('/api/backup/inspect', (req, res) => {
+// Inspect & validate a backup JSON file before confirmation (Teacher only, read-only, does not modify DB or memory)
+app.post('/api/backup/inspect', requireTeacher, (req, res) => {
   try {
     const inspection = inspectBackupPayload(req.body);
     return res.status(inspection.valid ? 200 : 400).json(inspection);
@@ -9325,9 +9893,21 @@ app.post('/api/backup/inspect', (req, res) => {
   }
 });
 
-// Restore full backup atomically into PostgreSQL/Supabase (Teacher only, explicit confirmation required)
-app.post('/api/restore', async (req, res) => {
+// Restore full backup atomically into PostgreSQL/Supabase (Teacher only, v2_supabase_full only, explicit confirmation required)
+app.post('/api/restore', requireTeacher, async (req, res) => {
   try {
+    const preInspection = inspectBackupPayload(req.body);
+    if (preInspection.format === 'legacy_v1_partial') {
+      return res.status(400).json({
+        error: 'Las copias parciales antiguas (formato v1 / memoria) no pueden restaurarse porque borrarían las tablas completas de Supabase. Utiliza exclusivamente una copia completa de Supabase (v2.0).'
+      });
+    }
+    if (!preInspection.valid || preInspection.format !== 'v2_supabase_full') {
+      return res.status(400).json({
+        error: preInspection.errors.join(' ') || 'La copia de seguridad no es una copia completa válida de Supabase (v2.0) y no puede restaurarse.'
+      });
+    }
+
     const result = await restoreFullSupabaseBackup(dbPool, req.body);
 
     // POST-COMMIT ONLY: Rebuild local in-memory / db.json state from the committed PostgreSQL state
@@ -9386,7 +9966,7 @@ app.post('/api/restore', async (req, res) => {
 
     if ((result.tableCounts.cuentas || 0) > 0) {
       // Reset db.json skeleton first so restoreFromSupabase does not retain stale pre-restore arrays for empty tables
-      fs.writeFileSync(DB_FILE, JSON.stringify(cleanSkeleton, null, 2), 'utf-8');
+      atomicWriteDbFile(cleanSkeleton, DB_FILE, { allowOverwriteCorrupt: true });
       await restoreFromSupabase();
 
       const syncedDb = readDb();
@@ -9403,7 +9983,7 @@ app.post('/api/restore', async (req, res) => {
       writeDb(syncedDb);
     } else {
       cleanSkeleton.systemLogs.unshift(restoreLog);
-      fs.writeFileSync(DB_FILE, JSON.stringify(cleanSkeleton, null, 2), 'utf-8');
+      atomicWriteDbFile(cleanSkeleton, DB_FILE, { allowOverwriteCorrupt: true });
     }
 
     clearAllSessionCaches();
@@ -9433,7 +10013,7 @@ app.post('/api/restore', async (req, res) => {
 // ================= REAL ESTATE & COMPANY PORTAL API ENDPOINTS =================
 
 // Get all property listings (with live Supabase sync)
-app.get('/api/properties', async (req, res) => {
+app.get('/api/properties', requireAuth, async (req, res) => {
   const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
   const now = Date.now();
   if (!bypass && globalCatalogCache.properties && (now - globalCatalogCache.properties.cachedAt < CATALOG_CACHE_TTL_MS)) {
@@ -9479,9 +10059,17 @@ app.get('/api/properties', async (req, res) => {
 });
 
 // Get acquisitions (filtered by studentId if query parameter provided)
-app.get('/api/acquisitions', (req, res) => {
-  const { studentId } = req.query;
-  const sId = studentId ? String(studentId) : '';
+app.get('/api/acquisitions', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = req.query.studentId ? String(req.query.studentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar adquisiciones de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los inmuebles de otro alumno.' });
+  }
+  const sId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
   const now = Date.now();
   if (sId) {
@@ -9504,7 +10092,7 @@ app.get('/api/acquisitions', (req, res) => {
 });
 
 // Publish single property or batch/group of properties (Teacher only)
-app.post('/api/properties', (req, res) => {
+app.post('/api/properties', requireTeacher, (req, res) => {
   const { mode, property, batch } = req.body;
   const db = readDb();
 
@@ -9618,7 +10206,7 @@ app.post('/api/properties', (req, res) => {
 });
 
 // Delete ALL property listings (Teacher option)
-app.delete('/api/properties', (req, res) => {
+app.delete('/api/properties', requireTeacher, (req, res) => {
   const db = readDb();
   db.properties = [];
   writeDb(db);
@@ -9627,7 +10215,7 @@ app.delete('/api/properties', (req, res) => {
 });
 
 // Delete property listing (Teacher only)
-app.delete('/api/properties/:id', async (req, res) => {
+app.delete('/api/properties/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const db = readDb();
   
@@ -9649,8 +10237,18 @@ app.delete('/api/properties/:id', async (req, res) => {
 });
 
 // Buy or Rent Property (Student Action)
-app.post('/api/properties/buy-rent', async (req, res) => {
-  const { propertyId, studentId, useDeferredPayment } = req.body;
+app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { propertyId, studentId: rawStudentId, useDeferredPayment } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó comprar/alquilar inmueble en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes adquirir ni alquilar inmuebles en nombre de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
   if (!propertyId || !studentId) {
     return res.status(400).json({ error: 'Faltan parámetros requeridos (propertyId, studentId)' });
@@ -10318,13 +10916,26 @@ function updateFloorPlanAfterMachineryAcquisition(db: any, studentId: string, ta
 }
 
 // GET machinery catalog
-app.get('/api/machinery/catalog', (req, res) => {
+app.get('/api/machinery/catalog', requireAuth, (req, res) => {
   res.json({ success: true, catalog: MACHINERY_CATALOG });
 });
 
 // BUY machinery line
-app.post('/api/machinery/buy', async (req, res) => {
-  const { studentId, machineryId, optionId, targetNaveId, paymentMethod } = req.body;
+app.post('/api/machinery/buy', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { studentId: rawStudentId, machineryId, optionId, targetNaveId, paymentMethod } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó comprar maquinaria en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes adquirir maquinaria en nombre de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  if (!studentId) {
+    return res.status(400).json({ error: 'Falta el identificador del alumno (studentId)' });
+  }
   const db = readDb();
 
   let student = db.users.find(u => u.id === studentId || u.username === studentId);
@@ -11067,9 +11678,19 @@ app.post('/api/machinery/buy', async (req, res) => {
 });
 
 // Relocate Machinery Endpoint (Transactional PostgreSQL Migration)
-app.put('/api/student/machinery/:id/relocate', async (req, res) => {
+app.put('/api/student/machinery/:id/relocate', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { targetNaveId, studentId } = req.body;
+  const { targetNaveId, studentId: rawStudentId } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó trasladar maquinaria ${id} en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes trasladar maquinaria en nombre de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string) || (req.body?.idempotency_key as string);
   const idemKey = rawIdemKey || (id && targetNaveId ? `relocate_${id}_${targetNaveId}` : undefined);
@@ -11081,7 +11702,7 @@ app.put('/api/student/machinery/:id/relocate', async (req, res) => {
       }
 
       return await withPostgresTransaction(async (client) => {
-        // Resolve student id if not explicitly passed
+        // Resolve student id if not explicitly passed (teacher only; students always use authUser.id)
         let studentIdToUse = studentId;
         if (!studentIdToUse) {
           const preRes = await client.query('SELECT alumno_id FROM maquinaria_adquisiciones WHERE id = $1', [id]);
@@ -11115,6 +11736,11 @@ app.put('/api/student/machinery/:id/relocate', async (req, res) => {
         if (!machRow) {
           const err: any = new Error('Maquinaria no encontrada');
           err.statusCode = 404;
+          throw err;
+        }
+        if (authUser.role !== 'teacher' && String(machRow.alumno_id) !== authUser.id && (!authUser.username || String(machRow.alumno_id) !== authUser.username)) {
+          const err: any = new Error('Acceso denegado: esta maquinaria no pertenece al alumno autenticado.');
+          err.statusCode = 403;
           throw err;
         }
         if (machRow.alumno_id !== effectiveSid && machRow.alumno_id !== cuentaRow.usuario) {
@@ -11389,12 +12015,20 @@ app.put('/api/student/machinery/:id/relocate', async (req, res) => {
 });
 
 // Get Company Financial & Property Assets (Mi Empresa Dashboard)
-app.get('/api/company/:studentId', async (req, res) => {
-  let studentId = req.params.studentId;
-  if (studentId === 'dashboard' && req.query.studentId) {
-    studentId = String(req.query.studentId);
+app.get('/api/company/:studentId', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
-  const sId = String(studentId || '');
+  let studentId = String(req.params.studentId || '').trim();
+  if (studentId === 'dashboard' && req.query.studentId) {
+    studentId = String(req.query.studentId).trim();
+  }
+  const sId = studentId;
+  if (authUser.role !== 'teacher' && authUser.id !== sId) {
+    console.warn(`[Security Alert B3.1] Usuario ${authUser.id} intentó consultar datos financieros de ${sId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los datos financieros de otro alumno.' });
+  }
   console.log('[API COMPANY] 1. Request received for:', sId);
   const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
   const now = Date.now();
@@ -11766,9 +12400,25 @@ app.get('/api/company/:studentId', async (req, res) => {
 });
 
 // Pay due obligation (Promissory note / Bill of exchange / Rent installment)
-app.post('/api/obligations/pay', async (req, res) => {
-  const { obligationId, studentId } = req.body;
+app.post('/api/obligations/pay', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { obligationId, studentId: rawStudentId } = req.body || {};
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó abonar una obligación en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes abonar obligaciones de pago en nombre de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!obligationId || !studentId) {
     return res.status(400).json({ error: 'Faltan parámetros requeridos (obligationId, studentId)' });
   }
@@ -11803,6 +12453,15 @@ app.post('/api/obligations/pay', async (req, res) => {
 
           const studentRow = studentLock.rows[0];
           const oblRow = oblLock.rows[0];
+
+          if (
+            String(oblRow.alumno_id) !== String(studentRow.id) ||
+            (authUser.role !== 'teacher' && String(oblRow.alumno_id) !== authUser.id)
+          ) {
+            const err: any = new Error('Acceso denegado: esta obligación de pago no pertenece a tu empresa.');
+            err.statusCode = 403;
+            throw err;
+          }
 
           if (oblRow.estado === 'pagado') {
             const err: any = new Error('Esta obligación ya ha sido abonada anteriormente');
@@ -11972,8 +12631,13 @@ app.post('/api/obligations/pay', async (req, res) => {
       } else {
         // Fallback in-memory
         const db = readDb();
-        const obligation = db.paymentObligations.find(o => o.id === obligationId && o.studentId === studentId);
+        const obligation = db.paymentObligations.find(o => o.id === obligationId);
         if (!obligation) { const err: any = new Error('Obligación de pago no encontrada'); err.statusCode = 404; throw err; }
+        if (obligation.studentId !== studentId) {
+          const err: any = new Error('Acceso denegado: esta obligación de pago no pertenece a tu empresa.');
+          err.statusCode = 403;
+          throw err;
+        }
         if (obligation.status === 'pagado') { const err: any = new Error('Esta obligación ya ha sido abonada anteriormente'); err.statusCode = 400; throw err; }
         const student = db.users.find(u => u.id === studentId);
         if (!student) { const err: any = new Error('Estudiante no encontrado'); err.statusCode = 404; throw err; }
@@ -12017,9 +12681,25 @@ app.post('/api/obligations/pay', async (req, res) => {
 });
 
 // Pay due tax obligation (IRPF or Social Security)
-app.post('/api/taxes/pay', async (req, res) => {
-  const { taxId, studentId } = req.body;
+app.post('/api/taxes/pay', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { taxId, studentId: rawStudentId } = req.body || {};
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó liquidar impuestos en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes liquidar obligaciones fiscales en nombre de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!taxId || !studentId) {
     return res.status(400).json({ error: 'Faltan parámetros requeridos (taxId, studentId)' });
   }
@@ -12054,6 +12734,15 @@ app.post('/api/taxes/pay', async (req, res) => {
 
           const studentRow = studentLock.rows[0];
           const taxRow = taxLock.rows[0];
+
+          if (
+            String(taxRow.alumno_id) !== String(studentRow.id) ||
+            (authUser.role !== 'teacher' && String(taxRow.alumno_id) !== authUser.id)
+          ) {
+            const err: any = new Error('Acceso denegado: esta obligación fiscal no pertenece a tu empresa.');
+            err.statusCode = 403;
+            throw err;
+          }
 
           if (taxRow.estado === 'pagado') {
             const err: any = new Error('Esta obligación fiscal ya ha sido liquidada');
@@ -12132,8 +12821,13 @@ app.post('/api/taxes/pay', async (req, res) => {
         // Fallback in-memory
         const db = readDb();
         if (!db.taxObligations) db.taxObligations = [];
-        const tax = db.taxObligations.find(t => t.id === taxId && t.studentId === studentId);
+        const tax = db.taxObligations.find(t => t.id === taxId);
         if (!tax) { const err: any = new Error('Obligación fiscal no encontrada'); err.statusCode = 404; throw err; }
+        if (tax.studentId !== studentId) {
+          const err: any = new Error('Acceso denegado: esta obligación fiscal no pertenece a tu empresa.');
+          err.statusCode = 403;
+          throw err;
+        }
         if (tax.status === 'pagado') { const err: any = new Error('Esta obligación fiscal ya ha sido liquidada'); err.statusCode = 400; throw err; }
         const student = db.users.find(u => u.id === studentId);
         if (!student) { const err: any = new Error('Estudiante no encontrado'); err.statusCode = 404; throw err; }
@@ -16176,9 +16870,24 @@ function buildDeferredPaymentsAuditReport(db: DatabaseSchema, studentId: string)
 }
 
 // GET deferred payments audit for a student
-app.get('/api/student/deferred-payments-audit', async (req, res) => {
-  const { studentId } = req.query;
-  if (!studentId || typeof studentId !== 'string') {
+app.get('/api/student/deferred-payments-audit', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = typeof req.query.studentId === 'string' ? req.query.studentId.trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó consultar auditoría de pagos de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los pagos aplazados de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  if (!studentId) {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
@@ -16194,16 +16903,32 @@ app.get('/api/student/deferred-payments-audit', async (req, res) => {
 });
 
 // POST verify and reconcile payments live
-app.post('/api/student/verify-payments', async (req, res) => {
-  const { studentId } = req.body;
+app.post('/api/student/verify-payments', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const rawStudentId = req.body?.studentId;
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó verificar pagos de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para ejecutar la conciliación de pagos de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
   const db = readDb();
-  await processStudentAutomaticPayments(db, String(studentId));
+  await processStudentAutomaticPayments(db, studentId);
   const updatedDb = readDb();
-  const audit = buildDeferredPaymentsAuditReport(updatedDb, String(studentId));
+  const audit = buildDeferredPaymentsAuditReport(updatedDb, studentId);
 
   res.json({
     success: true,
@@ -16213,7 +16938,7 @@ app.post('/api/student/verify-payments', async (req, res) => {
 });
 
 // GET global audit for teacher across all students
-app.get('/api/teacher/deferred-payments-audit', (req, res) => {
+app.get('/api/teacher/deferred-payments-audit', requireTeacher, (req, res) => {
   const db = readDb();
 
   const students = (db.users || []).filter(u => u.role === 'student');
@@ -16947,9 +17672,24 @@ app.get('/api/student/session-init', async (req, res) => {
 });
 
 // GET upcoming payments for student (Pure Read-Only: does not trigger automatic collections or state mutations)
-app.get('/api/student/upcoming-payments', async (req, res) => {
-  const { studentId } = req.query;
-  if (!studentId || typeof studentId !== 'string') {
+app.get('/api/student/upcoming-payments', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = typeof req.query.studentId === 'string' ? req.query.studentId.trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó consultar próximos pagos de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los próximos pagos de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  if (!studentId) {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
@@ -16963,8 +17703,22 @@ app.get('/api/student/upcoming-payments', async (req, res) => {
 });
 
 // GET all loans or student's loans (PostgreSQL as source of truth)
-app.get('/api/loans', async (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/loans', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = typeof req.query.studentId === 'string' ? req.query.studentId.trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó consultar préstamos de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los préstamos de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
   if (dbPool) {
     try {
@@ -17096,9 +17850,25 @@ app.get('/api/loans', async (req, res) => {
 });
 
 // Student requests a loan
-app.post('/api/loans/request', async (req, res) => {
-  const { studentId, requestedAmount, termMonths, collateralType, propertyId, surfaceM2, appraisalValue } = req.body;
+app.post('/api/loans/request', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { studentId: rawStudentId, requestedAmount, termMonths, collateralType, propertyId, surfaceM2, appraisalValue } = req.body || {};
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó solicitar préstamo en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes solicitar un préstamo en nombre de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) {
     return res.status(400).json({ error: 'Falta el identificador del estudiante (studentId)' });
   }
@@ -17445,10 +18215,26 @@ app.post('/api/loans/request', async (req, res) => {
 });
 
 // Student accepts loan offer
-app.post('/api/loans/:id/accept', async (req, res) => {
+app.post('/api/loans/:id/accept', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { studentId } = req.body;
+  const { studentId: rawStudentId } = req.body || {};
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó aceptar el préstamo ${id} en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes aceptar préstamos en nombre de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!id || !studentId) {
     return res.status(400).json({ error: 'Faltan parámetros requeridos (id, studentId)' });
   }
@@ -17509,7 +18295,8 @@ app.post('/api/loans/:id/accept', async (req, res) => {
           const rowUsuarioLower = String(studentRow.usuario || '').trim().toLowerCase();
 
           const isOwner = (loanAlumnoLower === rowIdLower || loanAlumnoLower === rowUsuarioLower) &&
-                          (sIdLower === rowIdLower || sIdLower === rowUsuarioLower || sIdLower === loanAlumnoLower);
+                          (sIdLower === rowIdLower || sIdLower === rowUsuarioLower || sIdLower === loanAlumnoLower) &&
+                          (authUser.role === 'teacher' || rowIdLower === authUser.id.toLowerCase());
           if (!isOwner) {
             const err: any = new Error('El préstamo no pertenece al estudiante indicado');
             err.statusCode = 403;
@@ -17677,8 +18464,13 @@ app.post('/api/loans/:id/accept', async (req, res) => {
         const db = readDb();
         const student = db.users.find(u => u.id === studentId || u.username === studentId);
         if (!student) { const err: any = new Error('Estudiante no encontrado'); err.statusCode = 404; throw err; }
-        const loan = (db.loans || []).find(l => l.id === id && (l.studentId === student.id || l.studentId === student.username || l.studentId === studentId));
+        const loan = (db.loans || []).find(l => l.id === id);
         if (!loan) { const err: any = new Error('Préstamo no encontrado'); err.statusCode = 404; throw err; }
+        if (loan.studentId !== student.id && loan.studentId !== student.username && loan.studentId !== studentId) {
+          const err: any = new Error('El préstamo no pertenece al estudiante indicado');
+          err.statusCode = 403;
+          throw err;
+        }
         if (loan.status !== 'offered' && loan.status !== 'teacher_offered') {
           const err: any = new Error('Este préstamo no se encuentra pendiente de aceptación'); err.statusCode = 400; throw err;
         }
@@ -17747,10 +18539,26 @@ app.post('/api/loans/:id/accept', async (req, res) => {
 });
 
 // Student rejects loan offer
-app.post('/api/loans/:id/reject', async (req, res) => {
+app.post('/api/loans/:id/reject', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { studentId } = req.body;
+  const { studentId: rawStudentId } = req.body || {};
+  const requestedStudentId = rawStudentId !== undefined && rawStudentId !== null ? String(rawStudentId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó rechazar el préstamo ${id} en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes rechazar préstamos en nombre de otro alumno.' });
+  }
+
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) {
     return res.status(400).json({ error: 'Falta el ID del estudiante (studentId)' });
   }
@@ -17802,7 +18610,8 @@ app.post('/api/loans/:id/reject', async (req, res) => {
           const rowUsuarioLower = String(studentRow.usuario || '').trim().toLowerCase();
 
           const isOwner = (loanAlumnoLower === rowIdLower || loanAlumnoLower === rowUsuarioLower) &&
-                          (sIdLower === rowIdLower || sIdLower === rowUsuarioLower || sIdLower === loanAlumnoLower);
+                          (sIdLower === rowIdLower || sIdLower === rowUsuarioLower || sIdLower === loanAlumnoLower) &&
+                          (authUser.role === 'teacher' || rowIdLower === authUser.id.toLowerCase());
           if (!isOwner) {
             const err: any = new Error('El préstamo no pertenece al estudiante indicado');
             err.statusCode = 403;
@@ -17904,10 +18713,15 @@ app.post('/api/loans/:id/reject', async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
-        const loan = (db.loans || []).find(l => l.id === id && (l.studentId === student.id || l.studentId === student.username || l.studentId === studentId));
+        const loan = (db.loans || []).find(l => l.id === id);
         if (!loan) {
           const err: any = new Error('Préstamo no encontrado');
           err.statusCode = 404;
+          throw err;
+        }
+        if (loan.studentId !== student.id && loan.studentId !== student.username && loan.studentId !== studentId) {
+          const err: any = new Error('El préstamo no pertenece al estudiante indicado');
+          err.statusCode = 403;
           throw err;
         }
         if (loan.status === 'active' || loan.status === 'paid_off') {
@@ -17954,7 +18768,7 @@ app.post('/api/loans/:id/reject', async (req, res) => {
 });
 
 // Teacher reviews / modifies / approves loan request
-app.post('/api/teacher/loans/:id/review', async (req, res) => {
+app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { action, offeredAmount, annualInterestRate, termMonths, teacherNotes } = req.body;
 
@@ -18237,13 +19051,73 @@ app.post('/api/teacher/loans/:id/review', async (req, res) => {
 });
 
 // ================= CHANGE PASSWORD (STUDENT & TEACHER) =================
-app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/change-password'], async (req, res) => {
-  const targetId = req.body.studentId || req.body.teacherId || req.body.userId || req.body.id || req.body.username;
-  const { currentPassword, newPassword } = req.body;
-
-  if (!targetId || typeof targetId !== 'string' || !targetId.trim()) {
-    return res.status(400).json({ error: 'Faltan datos requeridos (identificador de la cuenta)' });
+app.use('/api/teacher/change-password', requireTeacher);
+app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/change-password'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
+
+  const isTeacherRoute = req.path.includes('/teacher');
+  const isStudentRoute = req.path.includes('/student');
+  const isGenericRoute = !isTeacherRoute && !isStudentRoute;
+  const isAuthenticatedTeacher = authUser.role === 'teacher';
+
+  if (isTeacherRoute && !isAuthenticatedTeacher) {
+    return res.status(403).json({ error: 'Acceso denegado: operación reservada exclusivamente al profesor.' });
+  }
+
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const { currentPassword, newPassword } = body;
+
+  const idFields = ['studentId', 'teacherId', 'userId', 'id', 'targetId'] as const;
+  const hasMismatchedClientIdentifier = (source: Record<string, any>): boolean => {
+    for (const field of idFields) {
+      const val = source[field];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        if (typeof val !== 'string' || val.trim() !== authUser.id) {
+          return true;
+        }
+      }
+    }
+    const uname = source['username'];
+    if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+      if (
+        typeof uname !== 'string' ||
+        !authUser.username ||
+        uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // En /api/student/change-password y para alumnos en /api/change-password:
+  // nunca confiar en identificadores enviados por el cliente; cualquier intento de seleccionar otra cuenta devuelve 403.
+  if (isStudentRoute) {
+    if (isAuthenticatedTeacher) {
+      return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
+    }
+    if (hasMismatchedClientIdentifier(body) || hasMismatchedClientIdentifier(query)) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes modificar la contraseña de otro usuario' });
+    }
+  } else if (isGenericRoute && !isAuthenticatedTeacher) {
+    if (hasMismatchedClientIdentifier(body) || hasMismatchedClientIdentifier(query)) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes modificar la contraseña de otro usuario' });
+    }
+  }
+
+  const canSelectTargetAsTeacher = isTeacherRoute || (isGenericRoute && isAuthenticatedTeacher);
+  const rawClientTarget = body.studentId || body.teacherId || body.userId || body.id || body.targetId || body.username;
+  if (canSelectTargetAsTeacher && rawClientTarget !== undefined && rawClientTarget !== null && typeof rawClientTarget !== 'string') {
+    return res.status(400).json({ error: 'Identificador de cuenta inválido' });
+  }
+
+  const cleanTargetId = canSelectTargetAsTeacher
+    ? ((typeof rawClientTarget === 'string' && rawClientTarget.trim()) ? rawClientTarget.trim() : authUser.id)
+    : authUser.id;
 
   if (!currentPassword || typeof currentPassword !== 'string' || !currentPassword.trim()) {
     return res.status(400).json({ error: 'La contraseña actual es obligatoria' });
@@ -18253,7 +19127,6 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
     return res.status(400).json({ error: 'La nueva contraseña no puede estar vacía' });
   }
 
-  const cleanTargetId = targetId.trim();
   const inputCurrent = currentPassword.trim();
   const cleanNewPassword = newPassword.trim();
 
@@ -18261,24 +19134,31 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
     return res.status(400).json({ error: 'La nueva contraseña debe tener al menos 3 caracteres' });
   }
 
-  const isTeacherRoute = req.path.includes('/teacher');
-  const isStudentRoute = req.path.includes('/student');
-
   try {
     let affectedUserId = String(cleanTargetId);
     let affectedUserName = '';
     let affectedUsername = '';
+    let affectedIsTeacher = false;
 
     if (dbPool) {
       await withPostgresTransaction(async (client) => {
-        // 1. Localizar la cuenta en PostgreSQL de forma canónica y bloquearla para actualización
-        const checkRes = await client.query(
-          `SELECT id, alumno, usuario, password, role 
-           FROM cuentas 
-           WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR LOWER(alumno) = LOWER($1)
-           LIMIT 1 FOR UPDATE`,
-          [cleanTargetId]
-        );
+        // 1. Localizar la cuenta en PostgreSQL de forma canónica y bloquearla para actualización.
+        // Para rutas de alumno o usuarios no docentes, buscar exclusivamente por req.authUser.id.
+        const checkRes = canSelectTargetAsTeacher
+          ? await client.query(
+              `SELECT id, alumno, usuario, password, role 
+               FROM cuentas 
+               WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR LOWER(alumno) = LOWER($1)
+               LIMIT 1 FOR UPDATE`,
+              [cleanTargetId]
+            )
+          : await client.query(
+              `SELECT id, alumno, usuario, password, role 
+               FROM cuentas 
+               WHERE id = $1
+               LIMIT 1 FOR UPDATE`,
+              [authUser.id]
+            );
 
         if (checkRes.rows.length === 0) {
           const err: any = new Error('Cuenta no encontrada en la base de datos');
@@ -18291,7 +19171,14 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
         affectedUserName = String(userRow.alumno || '');
         affectedUsername = String(userRow.usuario || '');
 
+        if (!canSelectTargetAsTeacher && affectedUserId !== authUser.id) {
+          const err: any = new Error('No autorizado para modificar esta cuenta');
+          err.statusCode = 403;
+          throw err;
+        }
+
         const isTeacherAccount = userRow.role === 'teacher' || userRow.usuario === 'pupdaniel' || userRow.id === 'profesor-1';
+        affectedIsTeacher = isTeacherAccount;
 
         // Verificación de autorización por rol según la ruta invocada
         if (isTeacherRoute && !isTeacherAccount) {
@@ -18299,16 +19186,21 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
           err.statusCode = 403;
           throw err;
         }
-        if (isStudentRoute && isTeacherAccount) {
+        if ((isStudentRoute || !isAuthenticatedTeacher) && isTeacherAccount) {
           const err: any = new Error('No autorizado para modificar esta cuenta');
           err.statusCode = 403;
           throw err;
         }
 
         // 2. Verificar obligatoriamente la contraseña actual contra PostgreSQL.
-        // La contraseña predeterminada (1987 para docente, 123 para alumno) SOLO se acepta
-        // si la cuenta carece realmente de contraseña almacenada en la base de datos.
+        // No se permite utilizar contraseñas predeterminadas (123 / 1987) para modificar otra cuenta.
+        const isSelfChange = affectedUserId === authUser.id;
         const hasStoredPassword = Boolean(userRow.password && typeof userRow.password === 'string' && userRow.password.trim() !== '');
+        if (!hasStoredPassword && !isSelfChange) {
+          const err: any = new Error('No se permite utilizar una contraseña predeterminada para modificar otra cuenta');
+          err.statusCode = 403;
+          throw err;
+        }
         const authoritativeCurrentPass = hasStoredPassword
           ? userRow.password.trim()
           : (isTeacherAccount ? '1987' : '123');
@@ -18337,14 +19229,43 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
 
     // 4. Actualización de memoria (db.users) y db.json DESPUÉS de confirmar el COMMIT en PostgreSQL
     const db = readDb();
-    const user = db.users.find(u => 
-      u.id === affectedUserId || 
-      (u.username && affectedUsername && u.username.toLowerCase() === affectedUsername.toLowerCase()) ||
-      u.id === cleanTargetId ||
-      (u.username && u.username.toLowerCase() === cleanTargetId.toLowerCase())
-    );
+    const user = canSelectTargetAsTeacher
+      ? db.users.find(u =>
+          u.id === affectedUserId ||
+          (u.username && affectedUsername && u.username.toLowerCase() === affectedUsername.toLowerCase()) ||
+          (!dbPool && (u.id === cleanTargetId || (u.username && u.username.toLowerCase() === cleanTargetId.toLowerCase())))
+        )
+      : db.users.find(u => u.id === authUser.id);
 
     if (user) {
+      if (!dbPool) {
+        if (!canSelectTargetAsTeacher && user.id !== authUser.id) {
+          return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
+        }
+        const isTeacherAccount = user.role === 'teacher' || user.username === 'pupdaniel' || user.id === 'profesor-1';
+        if (isTeacherRoute && !isTeacherAccount) {
+          return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
+        }
+        if ((isStudentRoute || !isAuthenticatedTeacher) && isTeacherAccount) {
+          return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
+        }
+
+        const isSelfChange = user.id === authUser.id;
+        const hasStoredPassword = Boolean(user.password && typeof user.password === 'string' && user.password.trim() !== '');
+        if (!hasStoredPassword && !isSelfChange) {
+          return res.status(403).json({ error: 'No se permite utilizar una contraseña predeterminada para modificar otra cuenta' });
+        }
+        const authoritativeCurrentPass = hasStoredPassword
+          ? user.password.trim()
+          : (isTeacherAccount ? '1987' : '123');
+
+        if (inputCurrent !== authoritativeCurrentPass) {
+          return res.status(400).json({ error: 'La contraseña actual no es correcta' });
+        }
+        affectedUserId = String(user.id);
+        affectedUserName = String(user.name || '');
+        affectedUsername = String(user.username || '');
+      }
       user.password = cleanNewPassword;
     } else if (dbPool) {
       db.users.push({
@@ -18352,42 +19273,21 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
         username: affectedUsername || cleanTargetId,
         name: affectedUserName || cleanTargetId,
         password: cleanNewPassword,
-        role: (isTeacherRoute || cleanTargetId === 'pupdaniel' || cleanTargetId === 'profesor-1') ? 'teacher' : 'student',
+        role: affectedIsTeacher ? 'teacher' : 'student',
         accountNumber: 'ES000000000000000000',
         balance: 0
       });
-    } else if (!dbPool) {
+    } else {
       return res.status(404).json({ error: 'Usuario no encontrado' });
-    }
-
-    // Fallback sin dbPool si la base de datos no está disponible
-    if (!dbPool && user) {
-      const isTeacherAccount = user.role === 'teacher' || user.username === 'pupdaniel' || user.id === 'profesor-1';
-      if (isTeacherRoute && !isTeacherAccount) {
-        return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
-      }
-      if (isStudentRoute && isTeacherAccount) {
-        return res.status(403).json({ error: 'No autorizado para modificar esta cuenta' });
-      }
-
-      const hasStoredPassword = Boolean(user.password && typeof user.password === 'string' && user.password.trim() !== '');
-      const authoritativeCurrentPass = hasStoredPassword
-        ? user.password.trim()
-        : (isTeacherAccount ? '1987' : '123');
-
-      if (inputCurrent !== authoritativeCurrentPass) {
-        return res.status(400).json({ error: 'La contraseña actual no es correcta' });
-      }
-      user.password = cleanNewPassword;
     }
 
     db.systemLogs.unshift({
       id: generateId('log'),
       action: 'CHANGE_PASSWORD',
-      details: `El usuario ${affectedUserName || (user && user.name) || cleanTargetId} ha cambiado su contraseña`,
+      details: `El usuario ${affectedUserName || (user && user.name) || affectedUserId} ha cambiado su contraseña`,
       timestamp: new Date().toISOString(),
       studentId: affectedUserId,
-      studentName: affectedUserName || (user && user.name) || cleanTargetId
+      studentName: affectedUserName || (user && user.name) || affectedUserId
     });
 
     writeDb(db);
@@ -18403,7 +19303,7 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
 });
 
 // ================= JOB FORUM (FORO DE EMPLEO) ENDPOINTS =================
-app.get('/api/job-listings', async (req, res) => {
+app.get('/api/job-listings', requireAuth, async (req, res) => {
   const db = readDb();
   await syncEmployeesFromSupabase(db);
   await syncJobListingsFromSupabase(db);
@@ -18420,7 +19320,7 @@ app.get('/api/job-listings', async (req, res) => {
   res.json({ success: true, jobListings: activeJobs });
 });
 
-app.post('/api/teacher/job-listings/batch', (req, res) => {
+app.post('/api/teacher/job-listings/batch', requireTeacher, (req, res) => {
   const { count, gender, minSalary, maxSalary, minAge, maxAge, role } = req.body;
 
   const numCount = Math.max(1, Math.min(Number(count) || 5, 50));
@@ -18505,7 +19405,7 @@ app.post('/api/teacher/job-listings/batch', (req, res) => {
   res.json({ success: true, count: createdJobs.length, createdJobs });
 });
 
-app.delete('/api/teacher/job-listings/:id', (req, res) => {
+app.delete('/api/teacher/job-listings/:id', requireTeacher, (req, res) => {
   const { id } = req.params;
   const db = readDb();
   db.jobListings = (db.jobListings || []).filter(j => j.id !== id);
@@ -18516,7 +19416,7 @@ app.delete('/api/teacher/job-listings/:id', (req, res) => {
   res.json({ success: true, message: 'Oferta de empleo eliminada' });
 });
 
-app.delete('/api/teacher/job-listings', (req, res) => {
+app.delete('/api/teacher/job-listings', requireTeacher, (req, res) => {
   const db = readDb();
   db.jobListings = [];
   if (dbPool) {
@@ -18526,9 +19426,20 @@ app.delete('/api/teacher/job-listings', (req, res) => {
   res.json({ success: true, message: 'Todas las ofertas disponibles han sido eliminadas' });
 });
 
-app.post('/api/jobs/:id/hire', async (req, res) => {
+app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { studentId } = req.body;
+  const rawReqStudentId = req.body?.studentId || req.body?.userId || req.body?.companyId || (req.query?.studentId as string);
+  const requestedStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó contratar empleado ${id} en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes contratar empleados en nombre de otra empresa.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
   if (!id) {
     return res.status(400).json({ error: 'ID de oferta de empleo no proporcionado' });
@@ -18732,18 +19643,40 @@ app.post('/api/jobs/:id/hire', async (req, res) => {
   }
 });
 
-app.get('/api/student/employees', async (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/student/employees', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const rawReqStudentId = req.query?.studentId || req.query?.userId || req.query?.companyId;
+  const requestedStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó consultar empleados de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los empleados de otra empresa.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   const db = readDb();
   await syncEmployeesFromSupabase(db);
-  const list = (db.hiredEmployees || []).filter(e => !studentId || String(e.studentId) === String(studentId));
+  const list = (db.hiredEmployees || []).filter(e =>
+    effectiveStudentId ? String(e.studentId) === effectiveStudentId : authUser.role === 'teacher'
+  );
   res.json({ success: true, employees: list });
 });
 
-app.put('/api/student/employees/:id/assign-machinery', async (req, res) => {
+app.put('/api/student/employees/:id/assign-machinery', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { machineryId, shift } = req.body;
-  const reqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const { machineryId, shift } = req.body || {};
+  const rawReqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const reqStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && reqStudentId && reqStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó asignar maquinaria en nombre de ${reqStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes gestionar la maquinaria de otro alumno.' });
+  }
 
   if (!id) {
     return res.status(400).json({ error: 'ID de empleado no especificado' });
@@ -18768,7 +19701,12 @@ app.put('/api/student/employees/:id/assign-machinery', async (req, res) => {
           }
           const empRow = empRes.rows[0];
 
-          // 2. Verificar pertenencia del empleado al studentId recibido si se proporcionó
+          // 2. Verificar pertenencia del empleado al alumno autenticado o al studentId especificado (profesor)
+          if (authUser.role !== 'teacher' && String(empRow.alumno_id) !== authUser.id) {
+            const err: any = new Error('Acceso denegado: el empleado y su maquinaria no pertenecen al alumno autenticado');
+            err.statusCode = 403;
+            throw err;
+          }
           if (reqStudentId && String(empRow.alumno_id) !== String(reqStudentId)) {
             const err: any = new Error('El empleado no pertenece al alumno especificado');
             err.statusCode = 403;
@@ -18883,6 +19821,11 @@ app.put('/api/student/employees/:id/assign-machinery', async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
+        if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+          const err: any = new Error('Acceso denegado: el empleado y su maquinaria no pertenecen al alumno autenticado');
+          err.statusCode = 403;
+          throw err;
+        }
         if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
           const err: any = new Error('El empleado no pertenece al alumno especificado');
           err.statusCode = 403;
@@ -18928,8 +19871,18 @@ app.put('/api/student/employees/:id/assign-machinery', async (req, res) => {
   }
 });
 
-app.post('/api/student/employees/auto-assign-all', async (req, res) => {
-  const studentId = req.body?.studentId || (req.query?.studentId as string);
+app.post('/api/student/employees/auto-assign-all', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const rawReqStudentId = req.body?.studentId || req.body?.userId || req.body?.companyId || (req.query?.studentId as string) || (req.query?.userId as string) || (req.query?.companyId as string);
+  const requestedStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó auto-asignar operarios en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes modificar las asignaciones de empleados de otra empresa.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) return res.status(400).json({ error: 'Falta studentId' });
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
@@ -19105,8 +20058,18 @@ app.post('/api/student/employees/auto-assign-all', async (req, res) => {
   }
 });
 
-app.post('/api/student/employees/unassign-all', async (req, res) => {
-  const studentId = req.body?.studentId || (req.query?.studentId as string);
+app.post('/api/student/employees/unassign-all', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const rawReqStudentId = req.body?.studentId || req.body?.userId || req.body?.companyId || (req.query?.studentId as string) || (req.query?.userId as string) || (req.query?.companyId as string);
+  const requestedStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó desvincular operarios en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes desasignar empleados de otra empresa.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) return res.status(400).json({ error: 'Falta studentId' });
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
@@ -19334,9 +20297,19 @@ function calculateEmployeeFiniquito(
   return { finiquitoData };
 }
 
-app.post('/api/student/employees/:id/calculate-finiquito', async (req, res) => {
+app.post('/api/student/employees/:id/calculate-finiquito', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const reqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const rawReqStudentId = req.body?.studentId || req.body?.userId || req.body?.companyId || (req.query?.studentId as string) || (req.query?.userId as string) || (req.query?.companyId as string);
+  const reqStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && reqStudentId && reqStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó calcular finiquito de empleado ${id} en nombre de ${reqStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes calcular el finiquito de empleados de otra empresa.' });
+  }
 
   try {
     const db = readDb();
@@ -19347,6 +20320,11 @@ app.post('/api/student/employees/:id/calculate-finiquito', async (req, res) => {
     let emp = (db.hiredEmployees || []).find(e => e.id === id);
     if (!emp) {
       return res.status(404).json({ error: 'Empleado no encontrado' });
+    }
+
+    if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+      console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó acceder al finiquito de empleado ajeno ${id} (titular: ${emp.studentId})`);
+      return res.status(403).json({ error: 'Acceso denegado: el empleado no pertenece a tu empresa.' });
     }
 
     if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
@@ -19365,9 +20343,19 @@ app.post('/api/student/employees/:id/calculate-finiquito', async (req, res) => {
   }
 });
 
-app.post('/api/student/employees/:id/dismiss', async (req, res) => {
+app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const reqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const rawReqStudentId = req.body?.studentId || req.body?.userId || req.body?.companyId || (req.query?.studentId as string) || (req.query?.userId as string) || (req.query?.companyId as string);
+  const reqStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && reqStudentId && reqStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó despedir empleado ${id} en nombre de ${reqStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes despedir empleados de otra empresa.' });
+  }
 
   if (!id) {
     return res.status(400).json({ error: 'ID de empleado no especificado' });
@@ -19394,6 +20382,12 @@ app.post('/api/student/employees/:id/dismiss', async (req, res) => {
             throw err;
           }
           const empRow = empRes.rows[0];
+
+          if (authUser.role !== 'teacher' && String(empRow.alumno_id) !== authUser.id) {
+            const err: any = new Error('Acceso denegado: el empleado no pertenece a tu empresa');
+            err.statusCode = 403;
+            throw err;
+          }
 
           if (reqStudentId && String(empRow.alumno_id) !== String(reqStudentId)) {
             const err: any = new Error('El empleado no pertenece al alumno especificado');
@@ -19583,6 +20577,12 @@ app.post('/api/student/employees/:id/dismiss', async (req, res) => {
           throw err;
         }
 
+        if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+          const err: any = new Error('Acceso denegado: el empleado no pertenece a tu empresa');
+          err.statusCode = 403;
+          throw err;
+        }
+
         if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
           const err: any = new Error('El empleado no pertenece al alumno especificado');
           err.statusCode = 403;
@@ -19686,7 +20686,7 @@ app.post('/api/student/employees/:id/dismiss', async (req, res) => {
 });
 
 // ================= TEACHER ASSET ADMINISTRATION & DELETES =================
-app.delete('/api/obligations/:id', async (req, res) => {
+app.delete('/api/obligations/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const db = readDb();
   if (!db.paymentObligations) db.paymentObligations = [];
@@ -19727,7 +20727,7 @@ app.delete('/api/obligations/:id', async (req, res) => {
   res.json({ success: true, message: 'Deuda eliminada' });
 });
 
-app.delete('/api/acquisitions/:id', async (req, res) => {
+app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const db = readDb();
   if (!db.acquisitions) db.acquisitions = [];
@@ -19786,7 +20786,7 @@ app.delete('/api/acquisitions/:id', async (req, res) => {
   res.json({ success: true, message: 'Inmueble eliminado' });
 });
 
-app.put('/api/acquisitions/:id', async (req, res) => {
+app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { basePrice, propertyTitle, location, landPercentage, monthlyRent } = req.body;
   const db = readDb();
@@ -19815,7 +20815,7 @@ app.put('/api/acquisitions/:id', async (req, res) => {
   res.json({ success: true, acquisition: acq });
 });
 
-app.delete('/api/machinery/acquisitions/:id', async (req, res) => {
+app.delete('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const db = readDb();
   if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
@@ -19866,7 +20866,7 @@ app.delete('/api/machinery/acquisitions/:id', async (req, res) => {
   res.json({ success: true, message: 'Maquinaria eliminada' });
 });
 
-app.put('/api/machinery/acquisitions/:id', async (req, res) => {
+app.put('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { basePrice, status, requiredStaff } = req.body;
   const db = readDb();
@@ -19893,7 +20893,7 @@ app.put('/api/machinery/acquisitions/:id', async (req, res) => {
   res.json({ success: true, machinery: mac });
 });
 
-app.delete('/api/loans/:id', async (req, res) => {
+app.delete('/api/loans/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   if (!id) {
     return res.status(400).json({ error: 'Falta el identificador del préstamo' });
@@ -20019,7 +21019,7 @@ app.delete('/api/loans/:id', async (req, res) => {
   }
 });
 
-app.put('/api/loans/:id', async (req, res) => {
+app.put('/api/loans/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { offeredAmount, annualInterestRate, termMonths, status } = req.body;
 
@@ -20262,7 +21262,7 @@ app.put('/api/loans/:id', async (req, res) => {
 });
 
 // ================= ELECTRICITY & FLOOR PLAN ENDPOINTS =================
-app.get('/api/electricity/contracts', async (req, res) => {
+app.get('/api/electricity/contracts', requireAuth, async (req, res) => {
   const { studentId } = req.query;
   const sId = String(studentId || '').trim();
 
@@ -20312,7 +21312,7 @@ app.get('/api/electricity/contracts', async (req, res) => {
   res.json({ success: true, contracts });
 });
 
-app.get('/api/electricity/contract', async (req, res) => {
+app.get('/api/electricity/contract', requireAuth, async (req, res) => {
   const { studentId, propertyId } = req.query;
   const sId = String(studentId || '').trim();
   const propId = String(propertyId || '').trim();
@@ -20372,20 +21372,55 @@ app.get('/api/electricity/contract', async (req, res) => {
   res.json({ success: true, contract: contract || null, contracts });
 });
 
-app.post('/api/electricity/contract', async (req, res) => {
-  const { studentId, propertyId, acquisitionId, propertyTitle, contractedPowerKw, powerKw } = req.body;
-  const reqStudentId = String(studentId || req.query.studentId || '').trim();
-
-  if (!reqStudentId) {
-    return res.status(400).json({ error: 'Falta el identificador del alumno (studentId)' });
+app.post('/api/electricity/contract', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
+
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const params = (req.params && typeof req.params === 'object') ? req.params : {};
+
+  const idFields = ['studentId', 'userId', 'id'] as const;
+  const hasMismatchedIdentifier = (source: Record<string, any>): boolean => {
+    for (const field of idFields) {
+      const val = source[field];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        if (typeof val !== 'string' || val.trim() !== authUser.id) {
+          return true;
+        }
+      }
+    }
+    const uname = source['username'];
+    if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+      if (
+        typeof uname !== 'string' ||
+        !authUser.username ||
+        uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasMismatchedIdentifier(body) || hasMismatchedIdentifier(query) || hasMismatchedIdentifier(params)) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes contratar suministro eléctrico en nombre de otro alumno.' });
+  }
+
+  const effectiveStudentId = authUser.id;
+  const { propertyId, acquisitionId, propertyTitle, contractedPowerKw, powerKw } = body;
 
   const targetPropId = String(propertyId || acquisitionId || '').trim();
   const targetPropTitle = String(propertyTitle || '').trim();
   const pKw = Number(contractedPowerKw || powerKw) || 30;
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
-  const idemKey = rawIdemKey || `elec_contract_${reqStudentId}_${targetPropId || 'global'}_${pKw}`;
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `elec_contract_${effectiveStudentId}_${cleanRawIdem}`
+    : `elec_contract_${effectiveStudentId}_${targetPropId || 'global'}_${pKw}`;
 
   try {
     const txResult = await executeWithIdempotency(idemKey, async (key) => {
@@ -20397,7 +21432,7 @@ app.post('/api/electricity/contract', async (req, res) => {
         // 1. Validar y bloquear cuenta de alumno para serialización
         const studentRes = await client.query(
           'SELECT id, alumno, saldo, usuario FROM cuentas WHERE id = $1 FOR UPDATE',
-          [reqStudentId]
+          [effectiveStudentId]
         );
         if (!studentRes || studentRes.rows.length === 0) {
           const err: any = new Error('Alumno no encontrado');
@@ -20406,7 +21441,7 @@ app.post('/api/electricity/contract', async (req, res) => {
         }
         const studentName = studentRes.rows[0].alumno || studentRes.rows[0].usuario || 'Estudiante';
 
-        // 2. Si se especifica inmueble, validar y bloquear en adquisiciones (FOR SHARE)
+        // 2. Si se especifica inmueble (por ID o por título), validar existencia y propiedad en adquisiciones (FOR SHARE)
         let resolvedPropTitle = targetPropTitle;
         let resolvedPropId = targetPropId;
         if (targetPropId) {
@@ -20422,28 +21457,35 @@ app.post('/api/electricity/contract', async (req, res) => {
             err.statusCode = 404;
             throw err;
           }
-          const propRow = propRes.rows[0];
-          if (String(propRow.alumno_id) !== String(reqStudentId)) {
+          const ownedPropRow = propRes.rows.find((r: any) => String(r.alumno_id) === effectiveStudentId);
+          if (!ownedPropRow) {
             const err: any = new Error('El inmueble no pertenece al alumno');
             err.statusCode = 403;
             throw err;
           }
-          resolvedPropId = propRow.inmueble_id || propRow.id;
-          if (!resolvedPropTitle && propRow.inmueble_titulo) {
-            resolvedPropTitle = propRow.inmueble_titulo;
-          }
+          resolvedPropId = String(ownedPropRow.inmueble_id || ownedPropRow.id);
+          resolvedPropTitle = String(ownedPropRow.inmueble_titulo || targetPropTitle || '');
         } else if (targetPropTitle) {
           const propRes = await client.query(
             `SELECT id, inmueble_id, alumno_id, inmueble_titulo
              FROM adquisiciones
-             WHERE alumno_id = $1 AND LOWER(TRIM(inmueble_titulo)) = LOWER(TRIM($2))
+             WHERE LOWER(TRIM(inmueble_titulo)) = LOWER(TRIM($1))
              FOR SHARE`,
-            [reqStudentId, targetPropTitle]
+            [targetPropTitle]
           );
-          if (propRes && propRes.rows.length > 0) {
-            resolvedPropId = propRes.rows[0].inmueble_id || propRes.rows[0].id;
-            if (!resolvedPropTitle) resolvedPropTitle = propRes.rows[0].inmueble_titulo;
+          if (!propRes || propRes.rows.length === 0) {
+            const err: any = new Error('Inmueble no encontrado');
+            err.statusCode = 404;
+            throw err;
           }
+          const ownedPropRow = propRes.rows.find((r: any) => String(r.alumno_id) === effectiveStudentId);
+          if (!ownedPropRow) {
+            const err: any = new Error('El inmueble no pertenece al alumno');
+            err.statusCode = 403;
+            throw err;
+          }
+          resolvedPropId = String(ownedPropRow.inmueble_id || ownedPropRow.id);
+          resolvedPropTitle = String(ownedPropRow.inmueble_titulo || targetPropTitle);
         }
 
         // 3. Bloquear contrato eléctrico existente si existe (FOR UPDATE)
@@ -20454,7 +21496,7 @@ app.post('/api/electricity/contract', async (req, res) => {
              ($3 != '' AND LOWER(TRIM(COALESCE(titulo_inmueble, ''))) = LOWER(TRIM($3)))
            )
            FOR UPDATE`,
-          [reqStudentId, resolvedPropId, resolvedPropTitle]
+          [effectiveStudentId, resolvedPropId, resolvedPropTitle]
         );
 
         let existingContract = contractRes.rows.length > 0 ? contractRes.rows[0] : null;
@@ -20464,7 +21506,7 @@ app.post('/api/electricity/contract', async (req, res) => {
             `SELECT * FROM contratos_electricos
              WHERE alumno_id = $1 AND estado = 'active' AND (inmueble_id IS NULL OR inmueble_id = '')
              FOR UPDATE`,
-            [reqStudentId]
+            [effectiveStudentId]
           );
           if (fallbackRes.rows.length > 0) {
             existingContract = fallbackRes.rows[0];
@@ -20497,7 +21539,7 @@ app.post('/api/electricity/contract', async (req, res) => {
              RETURNING *`,
             [
               newId,
-              reqStudentId,
+              effectiveStudentId,
               studentName,
               resolvedPropId || null,
               resolvedPropTitle || null,
@@ -20515,7 +21557,7 @@ app.post('/api/electricity/contract', async (req, res) => {
         // 5. Bloqueo determinista de maquinaria (ORDER BY id ASC FOR UPDATE) y cálculo de desbloqueo
         const propCountRes = await client.query(
           `SELECT COUNT(*) as count FROM adquisiciones WHERE alumno_id = $1`,
-          [reqStudentId]
+          [effectiveStudentId]
         );
         const studentPropCount = parseInt(propCountRes.rows[0]?.count || '0', 10);
 
@@ -20524,7 +21566,7 @@ app.post('/api/electricity/contract', async (req, res) => {
            WHERE alumno_id = $1
            ORDER BY id ASC
            FOR UPDATE`,
-          [reqStudentId]
+          [effectiveStudentId]
         );
 
         const normTargetPropId = String(resolvedPropId || '');
@@ -20612,8 +21654,8 @@ app.post('/api/electricity/contract', async (req, res) => {
         }
         writeDb(currentDb);
       }
-      if (reqStudentId) {
-        const session = getStudentSession(reqStudentId);
+      if (effectiveStudentId) {
+        const session = getStudentSession(effectiveStudentId);
         if (session) {
           session.company = null;
         }
@@ -20641,7 +21683,7 @@ app.post('/api/electricity/contract', async (req, res) => {
   }
 });
 
-app.get('/api/electricity/bills', (req, res) => {
+app.get('/api/electricity/bills', requireAuth, (req, res) => {
   const { studentId } = req.query;
   const db = readDb();
   const bills = (db.electricityBills || []).filter(b => b.studentId === studentId);
@@ -20840,14 +21882,27 @@ async function getStudentFloorPlansAsync(studentId: string, fallbackDb?: any): P
   }
 }
 
-app.get('/api/electricity/floor-plans', async (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/electricity/floor-plans', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = req.query.studentId ? String(req.query.studentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar planos de distribución de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los planos de distribución de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   const db = readDb();
-  const plans = await getStudentFloorPlansAsync(String(studentId || ''), db);
+  const plans = await getStudentFloorPlansAsync(effectiveStudentId, db);
   res.json({ success: true, floorPlans: plans });
 });
 
-app.post('/api/electricity/floor-plan', async (req, res) => {
+app.post('/api/electricity/floor-plan', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
     studentId,
     propertyId,
@@ -20861,9 +21916,14 @@ app.post('/api/electricity/floor-plan', async (req, res) => {
     adminZoneM2,
     freeZoneM2,
     warehousesCount
-  } = req.body;
+  } = req.body || {};
 
-  const reqStudentId = String(studentId || req.query.studentId || '').trim();
+  const requestedStudentId = String(studentId || req.query.studentId || '').trim();
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó modificar el plano de distribución de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes modificar planos de distribución de otro alumno.' });
+  }
+  const reqStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!reqStudentId) {
     return res.status(400).json({ error: 'Falta el identificador del alumno (studentId)' });
   }
@@ -21105,18 +22165,18 @@ app.post('/api/electricity/floor-plan', async (req, res) => {
 // ================= TELECOM & OFFICE STORE ENDPOINTS =================
 
 // TELECOM API ENDPOINTS
-app.get('/api/telecom/plans', (req, res) => {
+app.get('/api/telecom/plans', requireAuth, (req, res) => {
   res.json({ success: true, plans: TELECOM_PLANS });
 });
 
-app.get('/api/telecom/contracts', (req, res) => {
+app.get('/api/telecom/contracts', requireAuth, (req, res) => {
   const { studentId } = req.query;
   const db = readDb();
   const contracts = (db.telecomContracts || []).filter(c => c.studentId === studentId && c.status === 'active');
   res.json({ success: true, contracts });
 });
 
-app.get('/api/telecom/invoices', (req, res) => {
+app.get('/api/telecom/invoices', requireAuth, (req, res) => {
   const { studentId } = req.query;
   const db = readDb();
   const invoices = (db.telecomInvoices || []).filter(i => i.studentId === studentId);
@@ -21124,19 +22184,57 @@ app.get('/api/telecom/invoices', (req, res) => {
   res.json({ success: true, invoices });
 });
 
-app.post('/api/telecom/contract', async (req, res) => {
-  const { studentId, planId, propertyId, propertyTitle } = req.body;
-  const reqStudentId = String(studentId || req.query.studentId || '').trim();
-
-  if (!reqStudentId) {
-    return res.status(400).json({ error: 'Falta el identificador del alumno (studentId)' });
+app.post('/api/telecom/contract', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
+
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const params = (req.params && typeof req.params === 'object') ? req.params : {};
+
+  const idFields = ['studentId', 'userId', 'id'] as const;
+  const hasMismatchedIdentifier = (source: Record<string, any>): boolean => {
+    for (const field of idFields) {
+      const val = source[field];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        if (typeof val !== 'string' || val.trim() !== authUser.id) {
+          return true;
+        }
+      }
+    }
+    const uname = source['username'];
+    if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+      if (
+        typeof uname !== 'string' ||
+        !authUser.username ||
+        uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasMismatchedIdentifier(body) || hasMismatchedIdentifier(query) || hasMismatchedIdentifier(params)) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes contratar telecomunicaciones en nombre de otro alumno.' });
+  }
+
+  const effectiveStudentId = authUser.id;
+  const { planId, propertyId, acquisitionId, propertyTitle } = body;
 
   const plan = TELECOM_PLANS.find(p => p.id === planId);
   if (!plan) return res.status(404).json({ error: 'Plan de telecomunicaciones no encontrado' });
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
-  const idemKey = rawIdemKey || `tel_contract_${reqStudentId}_${plan.id}_${propertyId || 'global'}`;
+  const targetPropId = String(propertyId || acquisitionId || '').trim();
+  const targetPropTitle = String(propertyTitle || '').trim();
+
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `tel_contract_${effectiveStudentId}_${cleanRawIdem}`
+    : `tel_contract_${effectiveStudentId}_${plan.id}_${targetPropId || 'global'}`;
 
   try {
     const txResult = await executeWithIdempotency(idemKey, async (key) => {
@@ -21148,7 +22246,7 @@ app.post('/api/telecom/contract', async (req, res) => {
         // 1. Lock student account for update
         const studentRes = await client.query(
           'SELECT id, alumno, saldo, usuario, role FROM cuentas WHERE id = $1 FOR UPDATE',
-          [reqStudentId]
+          [effectiveStudentId]
         );
         if (!studentRes || studentRes.rows.length === 0) {
           const err: any = new Error('Alumno no encontrado');
@@ -21158,23 +22256,51 @@ app.post('/api/telecom/contract', async (req, res) => {
         const studentName = studentRes.rows[0].alumno || studentRes.rows[0].usuario || 'Estudiante';
         const studentBalance = Number(studentRes.rows[0].saldo);
 
-        // 2. Validate property if provided
-        let resolvedPropId = propertyId ? String(propertyId).trim() : '';
-        let resolvedPropTitle = propertyTitle ? String(propertyTitle).trim() : '';
-        if (resolvedPropId) {
+        // 2. Validate property existence and ownership in adquisiciones if provided (by ID or title)
+        let resolvedPropId = '';
+        let resolvedPropTitle = '';
+        if (targetPropId) {
           const propRes = await client.query(
             `SELECT id, inmueble_id, alumno_id, inmueble_titulo
              FROM adquisiciones
              WHERE (id = $1 OR inmueble_id = $1)
              FOR SHARE`,
-            [resolvedPropId]
+            [targetPropId]
           );
-          if (propRes && propRes.rows.length > 0) {
-            resolvedPropId = propRes.rows[0].inmueble_id || propRes.rows[0].id;
-            if (!resolvedPropTitle && propRes.rows[0].inmueble_titulo) {
-              resolvedPropTitle = propRes.rows[0].inmueble_titulo;
-            }
+          if (!propRes || propRes.rows.length === 0) {
+            const err: any = new Error('Inmueble no encontrado');
+            err.statusCode = 404;
+            throw err;
           }
+          const ownedPropRow = propRes.rows.find((r: any) => String(r.alumno_id) === effectiveStudentId);
+          if (!ownedPropRow) {
+            const err: any = new Error('El inmueble no pertenece al alumno');
+            err.statusCode = 403;
+            throw err;
+          }
+          resolvedPropId = String(ownedPropRow.inmueble_id || ownedPropRow.id);
+          resolvedPropTitle = String(ownedPropRow.inmueble_titulo || targetPropTitle || '');
+        } else if (targetPropTitle) {
+          const propRes = await client.query(
+            `SELECT id, inmueble_id, alumno_id, inmueble_titulo
+             FROM adquisiciones
+             WHERE LOWER(TRIM(inmueble_titulo)) = LOWER(TRIM($1))
+             FOR SHARE`,
+            [targetPropTitle]
+          );
+          if (!propRes || propRes.rows.length === 0) {
+            const err: any = new Error('Inmueble no encontrado');
+            err.statusCode = 404;
+            throw err;
+          }
+          const ownedPropRow = propRes.rows.find((r: any) => String(r.alumno_id) === effectiveStudentId);
+          if (!ownedPropRow) {
+            const err: any = new Error('El inmueble no pertenece al alumno');
+            err.statusCode = 403;
+            throw err;
+          }
+          resolvedPropId = String(ownedPropRow.inmueble_id || ownedPropRow.id);
+          resolvedPropTitle = String(ownedPropRow.inmueble_titulo || targetPropTitle);
         }
 
         // 3. Deactivate any existing active telecom contracts in PostgreSQL
@@ -21182,11 +22308,11 @@ app.post('/api/telecom/contract', async (req, res) => {
           `UPDATE contratos_telecom
            SET estado = 'cancelled'
            WHERE alumno_id = $1 AND estado = 'active'`,
-          [reqStudentId]
+          [effectiveStudentId]
         );
 
         // 4. Artificial test rollback support
-        if (req.headers['x-test-force-rollback'] === 'true' || req.body?.forceRollback) {
+        if (req.headers['x-test-force-rollback'] === 'true' || body.forceRollback) {
           const simErr: any = new Error('Simulated telecom contract creation rollback failure');
           simErr.isSimulated = true;
           simErr.statusCode = 400;
@@ -21208,7 +22334,7 @@ app.post('/api/telecom/contract', async (req, res) => {
            RETURNING *`,
           [
             newId,
-            reqStudentId,
+            effectiveStudentId,
             studentName,
             plan.id,
             plan.name,
@@ -21237,7 +22363,7 @@ app.post('/api/telecom/contract', async (req, res) => {
 
         const mappedContract: TelecomContract = {
           id: newId,
-          studentId: reqStudentId,
+          studentId: effectiveStudentId,
           studentName,
           planId: plan.id,
           planName: plan.name,
@@ -21266,7 +22392,7 @@ app.post('/api/telecom/contract', async (req, res) => {
       if (currentDb) {
         if (!currentDb.telecomContracts) currentDb.telecomContracts = [];
         currentDb.telecomContracts.forEach((c: any) => {
-          if (c.studentId === reqStudentId || String(c.studentId) === String(reqStudentId)) {
+          if (c.studentId === effectiveStudentId) {
             c.status = 'cancelled';
           }
         });
@@ -21301,7 +22427,7 @@ app.post('/api/telecom/contract', async (req, res) => {
 });
 
 // OFFICE STORE API ENDPOINTS
-app.get('/api/office-store/orders', (req, res) => {
+app.get('/api/office-store/orders', requireAuth, (req, res) => {
   const { studentId } = req.query;
   const db = readDb();
   const orders = (db.officeOrders || []).filter((o: any) => o.studentId === studentId || String(o.studentId) === String(studentId));
@@ -21309,33 +22435,108 @@ app.get('/api/office-store/orders', (req, res) => {
   res.json({ success: true, orders });
 });
 
-app.post('/api/office-store/checkout', async (req, res) => {
-  const { studentId, cartItems } = req.body;
-  const db = readDb();
+app.post('/api/office-store/checkout', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
 
-  const student = db.users.find((u: any) => u.id === studentId || String(u.id) === String(studentId));
-  if (!student) return res.status(404).json({ error: 'Alumno no encontrado' });
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+
+  // Identidad estricta desde req.authUser.id: rechazar con 403 si el cliente intenta operar como otro usuario
+  const idFields = ['studentId', 'userId', 'id'] as const;
+  const hasMismatchedIdentifier = (source: Record<string, any>): boolean => {
+    for (const field of idFields) {
+      const val = source[field];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        if (typeof val !== 'string' || val.trim() !== authUser.id) {
+          return true;
+        }
+      }
+    }
+    const uname = source['username'];
+    if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+      if (
+        typeof uname !== 'string' ||
+        !authUser.username ||
+        uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasMismatchedIdentifier(body) || hasMismatchedIdentifier(query)) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes realizar compras en nombre de otro usuario.' });
+  }
+
+  const effectiveStudentId = authUser.id;
+  const { cartItems } = body;
 
   if (!cartItems || !Array.isArray(cartItems) || cartItems.length === 0) {
     return res.status(400).json({ error: 'La cesta de la compra está vacía' });
+  }
+
+  // Límites técnicos de seguridad para evitar desbordamientos numéricos o cargas anómalas
+  const MAX_CART_LINES = 200;
+  const MAX_ITEM_QUANTITY = 10000;
+  const MAX_ORDER_TOTAL_EUR = 100000000;
+
+  if (cartItems.length > MAX_CART_LINES) {
+    return res.status(400).json({ error: `La cesta supera el límite técnico de ${MAX_CART_LINES} líneas por pedido.` });
   }
 
   const detailedItems: OfficePurchaseOrderItem[] = [];
   let subtotal = 0;
 
   for (const ci of cartItems) {
-    const catalogItem = OFFICE_STORE_CATALOG.find(i => i.id === ci.itemId);
-    if (!catalogItem) continue;
-    const qty = Number(ci.quantity) || 1;
-    const itemTotal = catalogItem.price * qty;
-    subtotal += itemTotal;
+    if (!ci || typeof ci !== 'object' || Array.isArray(ci)) {
+      return res.status(400).json({ error: 'Formato inválido en los artículos de la cesta.' });
+    }
+
+    const rawItemId = ci.itemId;
+    if (typeof rawItemId !== 'string' || !rawItemId.trim()) {
+      return res.status(400).json({ error: 'Identificador de producto inválido.' });
+    }
+
+    const catalogItem = OFFICE_STORE_CATALOG.find(i => i.id === rawItemId.trim());
+    if (!catalogItem) {
+      return res.status(400).json({ error: `Producto no encontrado en el catálogo autorizado: ${rawItemId.trim()}` });
+    }
+
+    const rawQty = ci.quantity;
+    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) {
+      return res.status(400).json({ error: `Cantidad inválida para el producto "${catalogItem.name}".` });
+    }
+    const qty = typeof rawQty === 'number' ? rawQty : Number(rawQty.trim());
+    if (!Number.isFinite(qty) || !Number.isSafeInteger(qty) || qty <= 0) {
+      return res.status(400).json({ error: `La cantidad de "${catalogItem.name}" debe ser un número entero mayor que cero.` });
+    }
+    if (qty > MAX_ITEM_QUANTITY) {
+      return res.status(400).json({ error: `La cantidad de "${catalogItem.name}" excede el máximo técnico permitido por línea (${MAX_ITEM_QUANTITY} unidades).` });
+    }
+
+    // Precio autoritativo exclusivamente del catálogo en servidor (se ignora cualquier precio enviado por el cliente)
+    const authoritativeUnitPrice = Number(catalogItem.price);
+    if (!Number.isFinite(authoritativeUnitPrice) || authoritativeUnitPrice <= 0) {
+      return res.status(500).json({ error: 'Error de configuración de precio en el catálogo del servidor.' });
+    }
+
+    const itemTotal = Math.round((authoritativeUnitPrice * qty) * 100) / 100;
+    if (!Number.isFinite(itemTotal) || itemTotal <= 0) {
+      return res.status(400).json({ error: 'Importe de línea inválido.' });
+    }
+
+    subtotal = Math.round((subtotal + itemTotal) * 100) / 100;
 
     detailedItems.push({
       itemId: catalogItem.id,
       itemName: catalogItem.name,
       category: catalogItem.category,
       categoryLabel: catalogItem.categoryLabel,
-      unitPrice: catalogItem.price,
+      unitPrice: authoritativeUnitPrice,
       quantity: qty,
       totalPrice: itemTotal,
       imageUrl: catalogItem.imageUrl
@@ -21349,11 +22550,34 @@ app.post('/api/office-store/checkout', async (req, res) => {
   const ivaAmount = Math.round((subtotal * 0.21) * 100) / 100;
   const totalAmount = Math.round((subtotal + ivaAmount) * 100) / 100;
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `off_chk_${studentId}_${cartItems.length}_${totalAmount}_${Math.floor(Date.now() / 4000)}`;
+  if (
+    !Number.isFinite(subtotal) ||
+    !Number.isFinite(ivaAmount) ||
+    !Number.isFinite(totalAmount) ||
+    subtotal <= 0 ||
+    ivaAmount < 0 ||
+    totalAmount <= 0 ||
+    totalAmount > MAX_ORDER_TOTAL_EUR
+  ) {
+    return res.status(400).json({ error: 'El importe total calculado es inválido o excede el límite técnico permitido.' });
+  }
+
+  if (!dbPool) {
+    const dbCheck = readDb();
+    const studentCheck = dbCheck.users.find((u: any) => u.id === effectiveStudentId);
+    if (!studentCheck) {
+      return res.status(404).json({ error: 'Alumno no encontrado' });
+    }
+  }
+
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `off_chk_${effectiveStudentId}_${cleanRawIdem}`
+    : `off_chk_${effectiveStudentId}_${detailedItems.length}_${totalAmount}_${Math.floor(Date.now() / 4000)}`;
 
   try {
-    const result = await executeWithIdempotency(idemKey, async (key) => {
+    const rawResult: any = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
       const nowIso = now.toISOString();
       const orderNumber = `OFF-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}-${Math.floor(10000 + Math.random() * 90000)}`;
@@ -21364,7 +22588,7 @@ app.post('/api/office-store/checkout', async (req, res) => {
         return await withPostgresTransaction(async (client) => {
           const studentLock = await client.query(
             'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
-            [studentId]
+            [effectiveStudentId]
           );
           if (!studentLock || studentLock.rows.length === 0) {
             const err: any = new Error('Alumno no encontrado en la base de datos');
@@ -21372,15 +22596,20 @@ app.post('/api/office-store/checkout', async (req, res) => {
             throw err;
           }
           const studentRow = studentLock.rows[0];
+          if (String(studentRow.id) !== effectiveStudentId) {
+            const err: any = new Error('No autorizado para operar sobre esta cuenta');
+            err.statusCode = 403;
+            throw err;
+          }
           const currentBal = Number(studentRow.saldo);
-          if (currentBal < totalAmount) {
-            const err: any = new Error(`Saldo insuficiente para realizar el pedido. Total pedido: ${totalAmount.toFixed(2)} € (IVA incl.), Saldo disponible: ${currentBal.toFixed(2)} €.`);
+          if (!Number.isFinite(currentBal) || currentBal < totalAmount) {
+            const err: any = new Error(`Saldo insuficiente para realizar el pedido. Total pedido: ${totalAmount.toFixed(2)} € (IVA incl.), Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
             err.statusCode = 400;
             throw err;
           }
 
           const newBalance = Math.round((currentBal - totalAmount) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentId]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, effectiveStudentId]);
 
           const order: OfficePurchaseOrder = {
             id: orderId,
@@ -21432,26 +22661,27 @@ app.post('/api/office-store/checkout', async (req, res) => {
             ]
           );
 
-          // Update in-memory local state
-          const currentDb = readDb();
-          const sIdx = currentDb.users.findIndex((u: any) => u.id === studentId || String(u.id) === String(studentId));
-          if (sIdx !== -1) currentDb.users[sIdx].balance = newBalance;
-          if (!currentDb.officeOrders) currentDb.officeOrders = [];
-          currentDb.officeOrders.unshift(order);
-          currentDb.transfers.unshift(transfer);
-          writeDb(currentDb);
-
+          // NO escribir db.json dentro de la transacción PostgreSQL: solo retornar los datos para sincronizar tras COMMIT
           return {
             success: true,
             order,
             newBalance,
-            message: `Pedido Nº ${orderNumber} realizado con éxito. Cargados ${totalAmount.toFixed(2)} € (IVA incl.) en cuenta.`
+            message: `Pedido Nº ${orderNumber} realizado con éxito. Cargados ${totalAmount.toFixed(2)} € (IVA incl.) en cuenta.`,
+            _syncTransfer: transfer
           };
         }, key);
       } else {
-        // Fallback in-memory
-        if (student.balance < totalAmount) {
-          const err: any = new Error(`Saldo insuficiente para realizar el pedido. Total pedido: ${totalAmount.toFixed(2)} € (IVA incl.), Saldo disponible: ${student.balance.toFixed(2)} €.`);
+        // Fallback in-memory (única fuente de verdad cuando no hay dbPool)
+        const db = readDb();
+        const student = db.users.find((u: any) => u.id === effectiveStudentId);
+        if (!student) {
+          const err: any = new Error('Alumno no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const currentBal = Number(student.balance);
+        if (!Number.isFinite(currentBal) || currentBal < totalAmount) {
+          const err: any = new Error(`Saldo insuficiente para realizar el pedido. Total pedido: ${totalAmount.toFixed(2)} € (IVA incl.), Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
           err.statusCode = 400;
           throw err;
         }
@@ -21476,7 +22706,7 @@ app.post('/api/office-store/checkout', async (req, res) => {
         if (!db.officeOrders) db.officeOrders = [];
         db.officeOrders.unshift(order);
 
-        student.balance = Math.round((student.balance - totalAmount) * 100) / 100;
+        student.balance = Math.round((currentBal - totalAmount) * 100) / 100;
 
         const transfer: Transfer = {
           id: txId,
@@ -21497,12 +22727,67 @@ app.post('/api/office-store/checkout', async (req, res) => {
           success: true,
           order,
           newBalance: student.balance,
-          message: `Pedido Nº ${orderNumber} realizado con éxito. Cargados ${totalAmount.toFixed(2)} € (IVA incl.) en cuenta.`
+          message: `Pedido Nº ${orderNumber} realizado con éxito. Cargados ${totalAmount.toFixed(2)} € (IVA incl.) en cuenta.`,
+          _syncTransfer: transfer
         };
       }
     });
 
-    return res.json(result);
+    // Sincronización idempotente post-COMMIT con db.json en modo PostgreSQL.
+    // Si la transacción falló o hizo ROLLBACK, nunca se alcanza este bloque.
+    // Si falla la escritura local tras confirmar PostgreSQL, se registra el aviso sin revertir ni repetir en PostgreSQL.
+    if (dbPool && rawResult && rawResult.order) {
+      try {
+        const currentDb = readDb();
+        if (!currentDb.officeOrders) currentDb.officeOrders = [];
+        if (!currentDb.transfers) currentDb.transfers = [];
+
+        const confirmedOrder: OfficePurchaseOrder = rawResult.order;
+        const orderExists = currentDb.officeOrders.some((o: any) => o.id === confirmedOrder.id);
+
+        const syncTransfer: Transfer = rawResult._syncTransfer || {
+          id: `tx-off-${confirmedOrder.id}`,
+          senderId: confirmedOrder.studentId,
+          senderName: confirmedOrder.studentName,
+          senderAccount: '',
+          receiverId: 'ofimatica-suministros',
+          receiverName: 'Suministros OfiTech S.L.',
+          receiverAccount: 'ES910002000588776655',
+          amount: confirmedOrder.totalAmount,
+          concept: `Compra de mobiliario/informática - Pedido Nº ${confirmedOrder.orderNumber}`,
+          timestamp: confirmedOrder.purchaseDate
+        };
+        const transferExists = currentDb.transfers.some((t: any) => t.id === syncTransfer.id);
+
+        let dbDirty = false;
+        if (!orderExists) {
+          currentDb.officeOrders.unshift(confirmedOrder);
+          const sIdx = currentDb.users.findIndex((u: any) => u.id === effectiveStudentId);
+          if (sIdx !== -1 && typeof rawResult.newBalance === 'number' && Number.isFinite(rawResult.newBalance)) {
+            currentDb.users[sIdx].balance = rawResult.newBalance;
+          }
+          dbDirty = true;
+        }
+        if (!transferExists) {
+          currentDb.transfers.unshift(syncTransfer);
+          dbDirty = true;
+        }
+
+        if (dbDirty) {
+          writeDb(currentDb);
+        }
+      } catch (localSyncErr) {
+        console.error('[Office Store Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    // Respuesta HTTP pública idéntica a la original (sin exponer metadatos internos como _syncTransfer)
+    return res.json({
+      success: Boolean(rawResult?.success ?? true),
+      order: rawResult?.order,
+      newBalance: rawResult?.newBalance,
+      message: rawResult?.message
+    });
   } catch (err: any) {
     console.error('[Office Store Checkout Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al procesar el pedido de ofimática' });
@@ -21557,37 +22842,147 @@ function autoAssignForkliftsForStudent(db: any, studentId: string) {
 }
 
 // ================= VEHICLE DEALERSHIP ENDPOINTS =================
-app.get('/api/student/vehicles', (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/student/vehicles', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = req.query.studentId ? String(req.query.studentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar los vehículos de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los vehículos de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   const db = readDb();
-  const list = (db.purchasedVehicles || []).filter(v => v.studentId === studentId);
+  const list = (db.purchasedVehicles || []).filter(v => effectiveStudentId ? String(v.studentId) === effectiveStudentId : false);
   res.json({ success: true, vehicles: list });
 });
 
-app.post('/api/vehicles/buy', async (req, res) => {
-  const { studentId, vehicleType, title, basePrice, paymentMethod } = req.body;
-  const db = readDb();
+app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
 
-  const student = db.users.find(u => u.id === studentId);
-  if (!student) return res.status(404).json({ error: 'Alumno no encontrado' });
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const params = (req.params && typeof req.params === 'object') ? req.params : {};
 
-  const bPrice = Number(basePrice) || 0;
-  if (bPrice <= 0) return res.status(400).json({ error: 'Precio inválido' });
+  if (authUser.role !== 'teacher') {
+    const idFields = ['studentId', 'userId', 'id'] as const;
+    const hasMismatchedIdentifier = (source: Record<string, any>): boolean => {
+      for (const field of idFields) {
+        const val = source[field];
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          if (typeof val !== 'string' || val.trim() !== authUser.id) {
+            return true;
+          }
+        }
+      }
+      const uname = source['username'];
+      if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+        if (
+          typeof uname !== 'string' ||
+          !authUser.username ||
+          uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
 
-  const ivaAmount = Math.round((bPrice * 0.21) * 100) / 100;
-  const totalPrice = Math.round((bPrice + ivaAmount) * 100) / 100;
+    if (hasMismatchedIdentifier(body) || hasMismatchedIdentifier(query) || hasMismatchedIdentifier(params)) {
+      console.warn(`[Security Alert C5] Usuario ${authUser.id} intentó comprar vehículo suplantando identidad`);
+      return res.status(403).json({ error: 'Acceso denegado: no puedes comprar vehículos en nombre de otro alumno.' });
+    }
+  }
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `veh_buy_${studentId}_${vehicleType}_${bPrice}_${Math.floor(Date.now() / 4000)}`;
+  if (authUser.role === 'teacher' && body.studentId !== undefined && body.studentId !== null && typeof body.studentId !== 'string') {
+    return res.status(400).json({ error: 'Identificador de alumno inválido.' });
+  }
+  const requestedStudentId = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  if (!effectiveStudentId) {
+    return res.status(404).json({ error: 'Alumno no encontrado' });
+  }
+
+  const AUTHORITATIVE_VEHICLE_CATALOG: Record<string, { type: string; title: string; basePrice: number; imageUrl: string }> = {
+    furgoneta_transporte: {
+      type: 'furgoneta_transporte',
+      title: 'Furgoneta de transporte de existencias',
+      basePrice: 32000,
+      imageUrl: '/images/vehicles/furgoneta_transporte.jpg'
+    },
+    furgoneta: {
+      type: 'furgoneta_transporte',
+      title: 'Furgoneta de transporte de existencias',
+      basePrice: 32000,
+      imageUrl: '/images/vehicles/furgoneta_transporte.jpg'
+    },
+    camion_trailer: {
+      type: 'camion_trailer',
+      title: 'Camión de gran tonelaje con tráiler',
+      basePrice: 85000,
+      imageUrl: '/images/vehicles/camion_trailer.jpg'
+    },
+    carretilla_elevadora: {
+      type: 'carretilla_elevadora',
+      title: 'Carretilla elevadora contrapesada 2.5T',
+      basePrice: 18500,
+      imageUrl: '/images/vehicles/carretilla_elevadora.jpg'
+    },
+    coche_empresa: {
+      type: 'coche_empresa',
+      title: 'Coche de empresa / berlina corporativa',
+      basePrice: 24000,
+      imageUrl: '/images/vehicles/coche_empresa.jpg'
+    }
+  };
+
+  const rawVehicleType = body.vehicleType;
+  if (typeof rawVehicleType !== 'string' || rawVehicleType.trim() === '') {
+    return res.status(400).json({ error: 'Tipo de vehículo inválido o no especificado.' });
+  }
+  const catalogVehicle = AUTHORITATIVE_VEHICLE_CATALOG[rawVehicleType.trim()];
+  if (!catalogVehicle) {
+    return res.status(404).json({ error: 'Vehículo no encontrado en el catálogo autorizado.' });
+  }
+
+  const rawPaymentMethod = body.paymentMethod;
+  if (rawPaymentMethod !== undefined && rawPaymentMethod !== null && String(rawPaymentMethod).trim() !== '') {
+    if (typeof rawPaymentMethod !== 'string' || rawPaymentMethod.trim() !== 'contado') {
+      return res.status(400).json({ error: 'Método de pago inválido. Solo se admite compra al contado.' });
+    }
+  }
+
+  // Precio y datos autoritativos exclusivamente del servidor (se ignora cualquier basePrice/title enviado por el cliente)
+  const authoritativeBasePrice = catalogVehicle.basePrice;
+  const authoritativeTitle = catalogVehicle.title;
+  const authoritativeType = catalogVehicle.type;
+  const authoritativeImg = catalogVehicle.imageUrl;
+  const ivaAmount = Math.round((authoritativeBasePrice * 0.21) * 100) / 100;
+  const totalPrice = Math.round((authoritativeBasePrice + ivaAmount) * 100) / 100;
+
+  if (!Number.isFinite(authoritativeBasePrice) || authoritativeBasePrice <= 0 || !Number.isFinite(totalPrice) || totalPrice <= 0) {
+    return res.status(500).json({ error: 'Error de configuración de precio en el catálogo de vehículos.' });
+  }
+
+  if (!dbPool) {
+    const dbCheck = readDb();
+    const studentCheck = dbCheck.users.find(u => u.id === effectiveStudentId);
+    if (!studentCheck) return res.status(404).json({ error: 'Alumno no encontrado' });
+  }
+
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `veh_buy_${effectiveStudentId}_${cleanRawIdem}`
+    : `veh_buy_${effectiveStudentId}_${authoritativeType}_${totalPrice}_${Math.floor(Date.now() / 4000)}`;
 
   try {
-    const result = await executeWithIdempotency(idemKey, async (key) => {
+    const rawResult: any = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
-      let img = '/images/vehicles/carretilla_elevadora.jpg';
-      if (vehicleType === 'camion_trailer') img = '/images/vehicles/camion_trailer.jpg';
-      if (vehicleType === 'coche_empresa') img = '/images/vehicles/coche_empresa.jpg';
-      if (vehicleType === 'furgoneta_transporte' || vehicleType === 'furgoneta') img = '/images/vehicles/furgoneta_transporte.jpg';
-
       const vehId = generateId('veh');
       const txId = generateId('tx');
       const nowIso = now.toISOString();
@@ -21596,7 +22991,7 @@ app.post('/api/vehicles/buy', async (req, res) => {
         return await withPostgresTransaction(async (client) => {
           const studentLock = await client.query(
             'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
-            [studentId]
+            [effectiveStudentId]
           );
           if (!studentLock || studentLock.rows.length === 0) {
             const err: any = new Error('Alumno no encontrado en la base de datos');
@@ -21605,14 +23000,14 @@ app.post('/api/vehicles/buy', async (req, res) => {
           }
           const studentRow = studentLock.rows[0];
           const currentBal = Number(studentRow.saldo);
-          if (currentBal < totalPrice) {
-            const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${totalPrice.toFixed(2)} €, Saldo disponible: ${currentBal.toFixed(2)} €.`);
+          if (!Number.isFinite(currentBal) || currentBal < totalPrice) {
+            const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${totalPrice.toFixed(2)} €, Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
             err.statusCode = 400;
             throw err;
           }
 
           const newBalance = Math.round((currentBal - totalPrice) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentId]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, effectiveStudentId]);
 
           const transfer: Transfer = {
             id: txId,
@@ -21623,7 +23018,7 @@ app.post('/api/vehicles/buy', async (req, res) => {
             receiverName: 'Concesionario Industrial AutoCorp S.L.',
             receiverAccount: 'ES880004000998877661',
             amount: totalPrice,
-            concept: `Adquisición de vehículo (${title || 'Vehículo Corporativo'}) - Pago al contado`,
+            concept: `Adquisición de vehículo (${authoritativeTitle}) - Pago al contado`,
             timestamp: nowIso
           };
 
@@ -21645,71 +23040,61 @@ app.post('/api/vehicles/buy', async (req, res) => {
             ]
           );
 
-          const vehicle: any = {
+          const vehicle: PurchasedVehicle = {
             id: vehId,
             studentId: studentRow.id,
             studentName: studentRow.alumno,
-            vehicleType: vehicleType || 'carretilla_elevadora',
-            title: title || 'Vehículo Corporativo',
-            basePrice: bPrice,
+            vehicleType: authoritativeType,
+            title: authoritativeTitle,
+            basePrice: authoritativeBasePrice,
             ivaAmount,
             totalPrice,
-            paymentMethod: paymentMethod || 'contado',
+            paymentMethod: 'contado',
             purchaseDate: nowIso,
             status: 'activo',
-            imageUrl: img
+            imageUrl: authoritativeImg
           };
 
           await syncVehicleToSupabase(vehicle, client);
-
-          // Update in-memory local state
-          const currentDb = readDb();
-          const sIdx = currentDb.users.findIndex(u => u.id === studentId);
-          if (sIdx !== -1) currentDb.users[sIdx].balance = newBalance;
-          if (!currentDb.purchasedVehicles) currentDb.purchasedVehicles = [];
-          currentDb.purchasedVehicles.unshift(vehicle);
-          autoAssignForkliftsForStudent(currentDb, studentId);
-          currentDb.transfers.unshift(transfer);
-          if (!currentDb.systemLogs) currentDb.systemLogs = [];
-          currentDb.systemLogs.unshift({
-            id: generateId('log'),
-            action: 'BUY_VEHICLE',
-            details: `El alumno ${studentRow.alumno} ha comprado un vehículo "${title}" por ${totalPrice.toFixed(2)}€ (IVA incl.)`,
-            timestamp: nowIso,
-            studentId: studentRow.id,
-            studentName: studentRow.alumno
-          });
-          writeDb(currentDb);
 
           return {
             success: true,
             vehicle,
             newBalance,
-            message: `Vehículo "${title}" adquirido con éxito por ${totalPrice.toFixed(2)} € (IVA incl.).`
+            message: `Vehículo "${authoritativeTitle}" adquirido con éxito por ${totalPrice.toFixed(2)} € (IVA incl.).`,
+            _syncTransfer: transfer
           };
         }, key);
       } else {
         // Fallback in-memory
-        if (student.balance < totalPrice) {
-          const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${totalPrice.toFixed(2)} €, Saldo disponible: ${student.balance.toFixed(2)} €.`);
+        const db = readDb();
+        const student = db.users.find(u => u.id === effectiveStudentId);
+        if (!student) {
+          const err: any = new Error('Alumno no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const currentBal = Number(student.balance);
+        if (!Number.isFinite(currentBal) || currentBal < totalPrice) {
+          const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${totalPrice.toFixed(2)} €, Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
           err.statusCode = 400;
           throw err;
         }
 
-        student.balance = Math.round((student.balance - totalPrice) * 100) / 100;
-        const vehicle: any = {
+        student.balance = Math.round((currentBal - totalPrice) * 100) / 100;
+        const vehicle: PurchasedVehicle = {
           id: vehId,
           studentId: student.id,
           studentName: student.name,
-          vehicleType: vehicleType || 'carretilla_elevadora',
-          title: title || 'Vehículo Corporativo',
-          basePrice: bPrice,
+          vehicleType: authoritativeType,
+          title: authoritativeTitle,
+          basePrice: authoritativeBasePrice,
           ivaAmount,
           totalPrice,
-          paymentMethod: paymentMethod || 'contado',
+          paymentMethod: 'contado',
           purchaseDate: nowIso,
           status: 'activo',
-          imageUrl: img
+          imageUrl: authoritativeImg
         };
         if (!db.purchasedVehicles) db.purchasedVehicles = [];
         db.purchasedVehicles.unshift(vehicle);
@@ -21724,7 +23109,7 @@ app.post('/api/vehicles/buy', async (req, res) => {
           receiverName: 'Concesionario Industrial AutoCorp S.L.',
           receiverAccount: 'ES880004000998877661',
           amount: totalPrice,
-          concept: `Adquisición de vehículo (${title}) - Pago al contado`,
+          concept: `Adquisición de vehículo (${authoritativeTitle}) - Pago al contado`,
           timestamp: nowIso
         };
         db.transfers.unshift(transfer);
@@ -21732,7 +23117,7 @@ app.post('/api/vehicles/buy', async (req, res) => {
         db.systemLogs.unshift({
           id: generateId('log'),
           action: 'BUY_VEHICLE',
-          details: `El alumno ${student.name} ha comprado un vehículo "${title}" por ${totalPrice.toFixed(2)}€ (IVA incl.)`,
+          details: `El alumno ${student.name} ha comprado un vehículo "${authoritativeTitle}" por ${totalPrice.toFixed(2)}€ (IVA incl.)`,
           timestamp: nowIso,
           studentId: student.id,
           studentName: student.name
@@ -21743,44 +23128,307 @@ app.post('/api/vehicles/buy', async (req, res) => {
           success: true,
           vehicle,
           newBalance: student.balance,
-          message: `Vehículo "${title}" adquirido con éxito por ${totalPrice.toFixed(2)} € (IVA incl.).`
+          message: `Vehículo "${authoritativeTitle}" adquirido con éxito por ${totalPrice.toFixed(2)} € (IVA incl.).`,
+          _syncTransfer: transfer
         };
       }
     });
 
-    return res.json(result);
+    // Sincronización idempotente post-COMMIT con db.json en modo PostgreSQL
+    if (dbPool && rawResult && rawResult.vehicle) {
+      try {
+        const currentDb = readDb();
+        if (!currentDb.purchasedVehicles) currentDb.purchasedVehicles = [];
+        if (!currentDb.transfers) currentDb.transfers = [];
+        if (!currentDb.systemLogs) currentDb.systemLogs = [];
+
+        const confirmedVehicle: PurchasedVehicle = rawResult.vehicle;
+        const sIdx = currentDb.users.findIndex(u => u.id === effectiveStudentId);
+
+        // Detectar si readDb() devolvió el esquema de emergencia vacío para evitar sobrescribir db.json
+        if (sIdx === -1 && currentDb.users.length <= 1 && effectiveStudentId !== 'profesor-1') {
+          console.warn('[Buy Vehicle Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          const vehicleExists = currentDb.purchasedVehicles.some(v => v.id === confirmedVehicle.id);
+          const syncTransfer: Transfer | undefined = rawResult._syncTransfer;
+          const transferExists = syncTransfer ? currentDb.transfers.some(t => t.id === syncTransfer.id) : true;
+
+          let dbDirty = false;
+          if (!vehicleExists) {
+            currentDb.purchasedVehicles.unshift(confirmedVehicle);
+
+            // Evitar sobrescribir en db.json un saldo más reciente con el valor histórico de una compra anterior
+            const confirmedTimeMs = Date.parse(confirmedVehicle.purchaseDate);
+            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && currentDb.transfers.some(t =>
+              (t.senderId === effectiveStudentId || t.receiverId === effectiveStudentId) &&
+              (!syncTransfer || t.id !== syncTransfer.id) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            const hasNewerVehicle = Number.isFinite(confirmedTimeMs) && currentDb.purchasedVehicles.some(v =>
+              v.studentId === effectiveStudentId &&
+              v.id !== confirmedVehicle.id &&
+              Date.parse(v.purchaseDate) > confirmedTimeMs
+            );
+
+            if (
+              sIdx !== -1 &&
+              !hasNewerTransfer &&
+              !hasNewerVehicle &&
+              typeof rawResult.newBalance === 'number' &&
+              Number.isFinite(rawResult.newBalance)
+            ) {
+              currentDb.users[sIdx].balance = rawResult.newBalance;
+            }
+            autoAssignForkliftsForStudent(currentDb, effectiveStudentId);
+            currentDb.systemLogs.unshift({
+              id: generateId('log'),
+              action: 'BUY_VEHICLE',
+              details: `El alumno ${confirmedVehicle.studentName} ha comprado un vehículo "${confirmedVehicle.title}" por ${confirmedVehicle.totalPrice.toFixed(2)}€ (IVA incl.)`,
+              timestamp: confirmedVehicle.purchaseDate,
+              studentId: confirmedVehicle.studentId,
+              studentName: confirmedVehicle.studentName
+            });
+            dbDirty = true;
+          }
+          if (syncTransfer && !transferExists) {
+            currentDb.transfers.unshift(syncTransfer);
+            dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(currentDb);
+            const cacheTargetId = authUser.role === 'teacher' ? effectiveStudentId : authUser.id;
+            invalidateStudentSessionCache(cacheTargetId, 'company');
+            invalidateStudentSessionCache(cacheTargetId, 'vehicles');
+            invalidateStudentSessionCache(cacheTargetId, 'transfers');
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Buy Vehicle Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    } else if (!dbPool && rawResult && rawResult.success) {
+      const cacheTargetId = authUser.role === 'teacher' ? effectiveStudentId : authUser.id;
+      invalidateStudentSessionCache(cacheTargetId, 'company');
+      invalidateStudentSessionCache(cacheTargetId, 'vehicles');
+      invalidateStudentSessionCache(cacheTargetId, 'transfers');
+    }
+
+    return res.json({
+      success: Boolean(rawResult?.success ?? true),
+      vehicle: rawResult?.vehicle,
+      newBalance: rawResult?.newBalance,
+      message: rawResult?.message
+    });
   } catch (err: any) {
     console.error('[Buy Vehicle Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al comprar vehículo' });
   }
 });
 
-app.post('/api/vehicles/buy-cart', async (req, res) => {
-  const { studentId, cartItems } = req.body;
-  if (!studentId || !Array.isArray(cartItems) || cartItems.length === 0) {
+app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  const query = (req.query && typeof req.query === 'object') ? req.query : {};
+  const params = (req.params && typeof req.params === 'object') ? req.params : {};
+
+  if (authUser.role !== 'teacher') {
+    const idFields = ['studentId', 'userId', 'id'] as const;
+    const hasMismatchedIdentifier = (source: Record<string, any>): boolean => {
+      for (const field of idFields) {
+        const val = source[field];
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          if (typeof val !== 'string' || val.trim() !== authUser.id) {
+            return true;
+          }
+        }
+      }
+      const uname = source['username'];
+      if (uname !== undefined && uname !== null && String(uname).trim() !== '') {
+        if (
+          typeof uname !== 'string' ||
+          !authUser.username ||
+          uname.trim().toLowerCase() !== authUser.username.toLowerCase()
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (hasMismatchedIdentifier(body) || hasMismatchedIdentifier(query) || hasMismatchedIdentifier(params)) {
+      console.warn(`[Security Alert C5] Usuario ${authUser.id} intentó comprar cesta de vehículos suplantando identidad`);
+      return res.status(403).json({ error: 'Acceso denegado: no puedes comprar vehículos en nombre de otro alumno.' });
+    }
+  }
+
+  if (authUser.role === 'teacher' && body.studentId !== undefined && body.studentId !== null && typeof body.studentId !== 'string') {
+    return res.status(400).json({ error: 'Parámetros inválidos para la compra de la cesta de vehículos.' });
+  }
+  const requestedStudentId = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  const { cartItems } = body;
+
+  if (!effectiveStudentId || !Array.isArray(cartItems) || cartItems.length === 0) {
     return res.status(400).json({ error: 'Parámetros inválidos para la compra de la cesta de vehículos.' });
   }
 
-  const db = readDb();
-  const student = db.users.find(u => u.id === studentId);
-  if (!student) return res.status(404).json({ error: 'Alumno no encontrado' });
+  const MAX_CART_LINES = 50;
+  const MAX_VEHICLE_QTY_PER_LINE = 100;
+  const MAX_TOTAL_VEHICLES = 200;
+  const MAX_ORDER_TOTAL_EUR = 100000000;
 
-  // Calculate total base price
+  if (cartItems.length > MAX_CART_LINES) {
+    return res.status(400).json({ error: `La cesta supera el límite técnico de ${MAX_CART_LINES} líneas.` });
+  }
+
+  const AUTHORITATIVE_VEHICLE_CATALOG: Record<string, { type: string; title: string; basePrice: number; imageUrl: string }> = {
+    furgoneta_transporte: {
+      type: 'furgoneta_transporte',
+      title: 'Furgoneta de transporte de existencias',
+      basePrice: 32000,
+      imageUrl: '/images/vehicles/furgoneta_transporte.jpg'
+    },
+    furgoneta: {
+      type: 'furgoneta_transporte',
+      title: 'Furgoneta de transporte de existencias',
+      basePrice: 32000,
+      imageUrl: '/images/vehicles/furgoneta_transporte.jpg'
+    },
+    camion_trailer: {
+      type: 'camion_trailer',
+      title: 'Camión de gran tonelaje con tráiler',
+      basePrice: 85000,
+      imageUrl: '/images/vehicles/camion_trailer.jpg'
+    },
+    carretilla_elevadora: {
+      type: 'carretilla_elevadora',
+      title: 'Carretilla elevadora contrapesada 2.5T',
+      basePrice: 18500,
+      imageUrl: '/images/vehicles/carretilla_elevadora.jpg'
+    },
+    coche_empresa: {
+      type: 'coche_empresa',
+      title: 'Coche de empresa / berlina corporativa',
+      basePrice: 24000,
+      imageUrl: '/images/vehicles/coche_empresa.jpg'
+    }
+  };
+
+  interface ValidatedVehicleLine {
+    vehicleType: string;
+    title: string;
+    basePrice: number;
+    itemIva: number;
+    itemTotal: number;
+    quantity: number;
+    imageUrl: string;
+  }
+
+  const validatedLines: ValidatedVehicleLine[] = [];
   let totalBasePrice = 0;
+  let totalVehiclesCount = 0;
+
   for (const item of cartItems) {
-    const qty = Number(item.quantity) || 1;
-    const bp = Number(item.basePrice) || 0;
-    totalBasePrice += bp * qty;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return res.status(400).json({ error: 'Formato inválido en las líneas de la cesta de vehículos.' });
+    }
+
+    const rawVehicleType = item.vehicleType;
+    if (typeof rawVehicleType !== 'string' || rawVehicleType.trim() === '') {
+      return res.status(400).json({ error: 'Tipo de vehículo inválido en la cesta.' });
+    }
+
+    const catalogVehicle = AUTHORITATIVE_VEHICLE_CATALOG[rawVehicleType.trim()];
+    if (!catalogVehicle) {
+      return res.status(404).json({ error: `Vehículo no encontrado en el catálogo autorizado: ${rawVehicleType.trim()}` });
+    }
+
+    const rawQty = item.quantity;
+    if (
+      typeof rawQty !== 'number' ||
+      !Number.isFinite(rawQty) ||
+      !Number.isSafeInteger(rawQty) ||
+      rawQty <= 0
+    ) {
+      return res.status(400).json({ error: `La cantidad para "${catalogVehicle.title}" debe ser un número entero estrictamente positivo.` });
+    }
+
+    if (rawQty > MAX_VEHICLE_QTY_PER_LINE) {
+      return res.status(400).json({ error: `La cantidad de "${catalogVehicle.title}" excede el máximo permitido por línea (${MAX_VEHICLE_QTY_PER_LINE} unidades).` });
+    }
+
+    totalVehiclesCount += rawQty;
+    if (!Number.isSafeInteger(totalVehiclesCount) || totalVehiclesCount > MAX_TOTAL_VEHICLES) {
+      return res.status(400).json({ error: `La cesta excede el máximo total permitido de ${MAX_TOTAL_VEHICLES} vehículos por compra.` });
+    }
+
+    // Precio autoritativo exclusivamente del catálogo del servidor (se ignora item.basePrice del cliente)
+    const bPrice = catalogVehicle.basePrice;
+    if (!Number.isFinite(bPrice) || bPrice <= 0) {
+      return res.status(500).json({ error: 'Error de configuración de precio en el catálogo de vehículos.' });
+    }
+
+    const lineBase = Math.round((bPrice * rawQty) * 100) / 100;
+    if (!Number.isFinite(lineBase) || lineBase <= 0) {
+      return res.status(400).json({ error: 'Importe de línea inválido.' });
+    }
+
+    totalBasePrice = Math.round((totalBasePrice + lineBase) * 100) / 100;
+    const itemIva = Math.round((bPrice * 0.21) * 100) / 100;
+    const itemTotal = Math.round((bPrice + itemIva) * 100) / 100;
+
+    validatedLines.push({
+      vehicleType: catalogVehicle.type,
+      title: catalogVehicle.title,
+      basePrice: bPrice,
+      itemIva,
+      itemTotal,
+      quantity: rawQty,
+      imageUrl: catalogVehicle.imageUrl
+    });
   }
 
   const totalIva = Math.round((totalBasePrice * 0.21) * 100) / 100;
   const grandTotal = Math.round((totalBasePrice + totalIva) * 100) / 100;
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `veh_cart_${studentId}_${cartItems.length}_${grandTotal}_${Math.floor(Date.now() / 4000)}`;
+  if (
+    !Number.isFinite(totalBasePrice) ||
+    !Number.isFinite(totalIva) ||
+    !Number.isFinite(grandTotal) ||
+    totalBasePrice <= 0 ||
+    totalIva < 0 ||
+    grandTotal <= 0 ||
+    grandTotal > MAX_ORDER_TOTAL_EUR
+  ) {
+    return res.status(400).json({ error: 'El importe total calculado es inválido o excede el límite técnico permitido.' });
+  }
+
+  if (!dbPool) {
+    const dbCheck = readDb();
+    const studentCheck = dbCheck.users.find(u => u.id === effectiveStudentId);
+    if (!studentCheck) return res.status(404).json({ error: 'Alumno no encontrado' });
+  }
+
+  const aggregatedCartMap = new Map<string, number>();
+  for (const line of validatedLines) {
+    aggregatedCartMap.set(line.vehicleType, (aggregatedCartMap.get(line.vehicleType) || 0) + line.quantity);
+  }
+  const deterministicCartSignature = Array.from(aggregatedCartMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([vType, qty]) => `${vType}:${qty}`)
+    .join('|');
+
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `veh_cart_${effectiveStudentId}_${cleanRawIdem}`
+    : `veh_cart_${effectiveStudentId}_${deterministicCartSignature}_${grandTotal}_${Math.floor(Date.now() / 4000)}`;
 
   try {
-    const result = await executeWithIdempotency(idemKey, async (key) => {
+    const rawResult: any = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
       const nowIso = now.toISOString();
       const txId = generateId('tx');
@@ -21789,7 +23437,7 @@ app.post('/api/vehicles/buy-cart', async (req, res) => {
         return await withPostgresTransaction(async (client) => {
           const studentLock = await client.query(
             'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
-            [studentId]
+            [effectiveStudentId]
           );
           if (!studentLock || studentLock.rows.length === 0) {
             const err: any = new Error('Alumno no encontrado en la base de datos');
@@ -21798,14 +23446,14 @@ app.post('/api/vehicles/buy-cart', async (req, res) => {
           }
           const studentRow = studentLock.rows[0];
           const currentBal = Number(studentRow.saldo);
-          if (currentBal < grandTotal) {
-            const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${grandTotal.toFixed(2)} €, Saldo disponible: ${currentBal.toFixed(2)} €.`);
+          if (!Number.isFinite(currentBal) || currentBal < grandTotal) {
+            const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${grandTotal.toFixed(2)} €, Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
             err.statusCode = 400;
             throw err;
           }
 
           const newBalance = Math.round((currentBal - grandTotal) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentId]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, effectiveStudentId]);
 
           const transfer: Transfer = {
             id: txId,
@@ -21839,107 +23487,80 @@ app.post('/api/vehicles/buy-cart', async (req, res) => {
           );
 
           const createdVehicles: PurchasedVehicle[] = [];
-          for (const item of cartItems) {
-            const qty = Math.max(1, Number(item.quantity) || 1);
-            const bPrice = Number(item.basePrice) || 0;
-            const itemIva = Math.round((bPrice * 0.21) * 100) / 100;
-            const itemTotal = Math.round((bPrice + itemIva) * 100) / 100;
-
-            let img = '/images/vehicles/carretilla_elevadora.jpg';
-            if (item.vehicleType === 'camion_trailer') img = '/images/vehicles/camion_trailer.jpg';
-            if (item.vehicleType === 'coche_empresa') img = '/images/vehicles/coche_empresa.jpg';
-            if (item.vehicleType === 'furgoneta_transporte' || item.vehicleType === 'furgoneta') img = '/images/vehicles/furgoneta_transporte.jpg';
-
-            for (let i = 0; i < qty; i++) {
+          for (const line of validatedLines) {
+            for (let i = 0; i < line.quantity; i++) {
               const veh: PurchasedVehicle = {
                 id: generateId('veh'),
                 studentId: studentRow.id,
                 studentName: studentRow.alumno,
-                vehicleType: item.vehicleType || 'carretilla_elevadora',
-                title: item.title || 'Vehículo Corporativo',
-                basePrice: bPrice,
-                ivaAmount: itemIva,
-                totalPrice: itemTotal,
+                vehicleType: line.vehicleType,
+                title: line.title,
+                basePrice: line.basePrice,
+                ivaAmount: line.itemIva,
+                totalPrice: line.itemTotal,
                 paymentMethod: 'contado',
                 purchaseDate: nowIso,
                 status: 'activo',
-                imageUrl: img
+                imageUrl: line.imageUrl
               };
               createdVehicles.push(veh);
               await syncVehicleToSupabase(veh, client);
             }
           }
 
-          // Update local memory
-          const currentDb = readDb();
-          const sIdx = currentDb.users.findIndex(u => u.id === studentId);
-          if (sIdx !== -1) currentDb.users[sIdx].balance = newBalance;
-          if (!currentDb.purchasedVehicles) currentDb.purchasedVehicles = [];
-          currentDb.purchasedVehicles.unshift(...createdVehicles);
-          autoAssignForkliftsForStudent(currentDb, studentId);
-          currentDb.transfers.unshift(transfer);
-          if (!currentDb.systemLogs) currentDb.systemLogs = [];
-          currentDb.systemLogs.unshift({
-            id: generateId('log'),
-            action: 'BUY_VEHICLES_CART',
-            details: `El alumno ${studentRow.alumno} ha comprado ${createdVehicles.length} vehículo(s) en cesta por un total de ${grandTotal.toFixed(2)}€ (IVA incl.)`,
-            timestamp: nowIso,
-            studentId: studentRow.id,
-            studentName: studentRow.alumno
-          });
-          writeDb(currentDb);
-
           return {
             success: true,
             createdCount: createdVehicles.length,
             vehicles: createdVehicles,
             newBalance,
-            message: `Adquisición en cesta completada exitosamente. ${createdVehicles.length} vehículo(s) añadidos a tu flota corporativa.`
+            message: `Adquisición en cesta completada exitosamente. ${createdVehicles.length} vehículo(s) añadidos a tu flota corporativa.`,
+            _syncTransfer: transfer,
+            _grandTotal: grandTotal,
+            _studentName: studentRow.alumno,
+            _studentId: studentRow.id
           };
         }, key);
       } else {
         // Fallback in-memory
-        if (student.balance < grandTotal) {
-          const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${grandTotal.toFixed(2)} €, Saldo disponible: ${student.balance.toFixed(2)} €.`);
+        const db = readDb();
+        const student = db.users.find(u => u.id === effectiveStudentId);
+        if (!student) {
+          const err: any = new Error('Alumno no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const currentBal = Number(student.balance);
+        if (!Number.isFinite(currentBal) || currentBal < grandTotal) {
+          const err: any = new Error(`Saldo insuficiente. Total con IVA (21%): ${grandTotal.toFixed(2)} €, Saldo disponible: ${Number.isFinite(currentBal) ? currentBal.toFixed(2) : '0.00'} €.`);
           err.statusCode = 400;
           throw err;
         }
 
         const createdVehicles: PurchasedVehicle[] = [];
-        for (const item of cartItems) {
-          const qty = Math.max(1, Number(item.quantity) || 1);
-          const bPrice = Number(item.basePrice) || 0;
-          const itemIva = Math.round((bPrice * 0.21) * 100) / 100;
-          const itemTotal = Math.round((bPrice + itemIva) * 100) / 100;
-
-          let img = '/images/vehicles/carretilla_elevadora.jpg';
-          if (item.vehicleType === 'camion_trailer') img = '/images/vehicles/camion_trailer.jpg';
-          if (item.vehicleType === 'coche_empresa') img = '/images/vehicles/coche_empresa.jpg';
-          if (item.vehicleType === 'furgoneta_transporte' || item.vehicleType === 'furgoneta') img = '/images/vehicles/furgoneta_transporte.jpg';
-
-          for (let i = 0; i < qty; i++) {
+        if (!db.purchasedVehicles) db.purchasedVehicles = [];
+        for (const line of validatedLines) {
+          for (let i = 0; i < line.quantity; i++) {
             const veh: PurchasedVehicle = {
               id: generateId('veh'),
               studentId: student.id,
               studentName: student.name,
-              vehicleType: item.vehicleType || 'carretilla_elevadora',
-              title: item.title || 'Vehículo Corporativo',
-              basePrice: bPrice,
-              ivaAmount: itemIva,
-              totalPrice: itemTotal,
+              vehicleType: line.vehicleType,
+              title: line.title,
+              basePrice: line.basePrice,
+              ivaAmount: line.itemIva,
+              totalPrice: line.itemTotal,
               paymentMethod: 'contado',
               purchaseDate: nowIso,
               status: 'activo',
-              imageUrl: img
+              imageUrl: line.imageUrl
             };
-            if (!db.purchasedVehicles) db.purchasedVehicles = [];
             db.purchasedVehicles.unshift(veh);
             createdVehicles.push(veh);
           }
         }
 
         autoAssignForkliftsForStudent(db, student.id);
-        student.balance = Math.round((student.balance - grandTotal) * 100) / 100;
+        student.balance = Math.round((currentBal - grandTotal) * 100) / 100;
 
         const transfer: Transfer = {
           id: txId,
@@ -21970,22 +23591,123 @@ app.post('/api/vehicles/buy-cart', async (req, res) => {
           createdCount: createdVehicles.length,
           vehicles: createdVehicles,
           newBalance: student.balance,
-          message: `Adquisición en cesta completada exitosamente. ${createdVehicles.length} vehículo(s) añadidos a tu flota corporativa.`
+          message: `Adquisición en cesta completada exitosamente. ${createdVehicles.length} vehículo(s) añadidos a tu flota corporativa.`,
+          _syncTransfer: transfer
         };
       }
     });
 
-    return res.json(result);
+    // Sincronización idempotente post-COMMIT con db.json en modo PostgreSQL
+    if (dbPool && rawResult && Array.isArray(rawResult.vehicles)) {
+      try {
+        const currentDb = readDb();
+        if (!currentDb.purchasedVehicles) currentDb.purchasedVehicles = [];
+        if (!currentDb.transfers) currentDb.transfers = [];
+        if (!currentDb.systemLogs) currentDb.systemLogs = [];
+
+        const confirmedVehicles: PurchasedVehicle[] = rawResult.vehicles;
+        const sIdx = currentDb.users.findIndex(u => u.id === effectiveStudentId);
+
+        // Detectar si readDb() devolvió el esquema de emergencia vacío para evitar sobrescribir db.json
+        if (sIdx === -1 && currentDb.users.length <= 1 && effectiveStudentId !== 'profesor-1') {
+          console.warn('[Buy Vehicles Cart Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          const confirmedIdsSet = new Set(confirmedVehicles.map(cv => cv.id));
+          const missingVehicles = confirmedVehicles.filter(
+            cv => !currentDb.purchasedVehicles.some(existing => existing.id === cv.id)
+          );
+          const syncTransfer: Transfer | undefined = rawResult._syncTransfer;
+          const transferExists = syncTransfer ? currentDb.transfers.some(t => t.id === syncTransfer.id) : true;
+
+          let dbDirty = false;
+          if (missingVehicles.length > 0) {
+            currentDb.purchasedVehicles.unshift(...missingVehicles);
+
+            // Evitar sobrescribir en db.json un saldo más reciente con el valor histórico de una compra anterior
+            const confirmedDateStr = confirmedVehicles[0]?.purchaseDate || syncTransfer?.timestamp || '';
+            const confirmedTimeMs = confirmedDateStr ? Date.parse(confirmedDateStr) : NaN;
+            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && currentDb.transfers.some(t =>
+              (t.senderId === effectiveStudentId || t.receiverId === effectiveStudentId) &&
+              (!syncTransfer || t.id !== syncTransfer.id) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            const hasNewerVehicle = Number.isFinite(confirmedTimeMs) && currentDb.purchasedVehicles.some(v =>
+              v.studentId === effectiveStudentId &&
+              !confirmedIdsSet.has(v.id) &&
+              Date.parse(v.purchaseDate) > confirmedTimeMs
+            );
+
+            if (
+              sIdx !== -1 &&
+              !hasNewerTransfer &&
+              !hasNewerVehicle &&
+              typeof rawResult.newBalance === 'number' &&
+              Number.isFinite(rawResult.newBalance)
+            ) {
+              currentDb.users[sIdx].balance = rawResult.newBalance;
+            }
+            autoAssignForkliftsForStudent(currentDb, effectiveStudentId);
+            const sName = rawResult._studentName || confirmedVehicles[0]?.studentName || 'Estudiante';
+            const logTotal = typeof rawResult._grandTotal === 'number' ? rawResult._grandTotal : grandTotal;
+            currentDb.systemLogs.unshift({
+              id: generateId('log'),
+              action: 'BUY_VEHICLES_CART',
+              details: `El alumno ${sName} ha comprado ${confirmedVehicles.length} vehículo(s) en cesta por un total de ${logTotal.toFixed(2)}€ (IVA incl.)`,
+              timestamp: confirmedVehicles[0]?.purchaseDate || new Date().toISOString(),
+              studentId: effectiveStudentId,
+              studentName: sName
+            });
+            dbDirty = true;
+          }
+          if (syncTransfer && !transferExists) {
+            currentDb.transfers.unshift(syncTransfer);
+            dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(currentDb);
+            const cacheTargetId = authUser.role === 'teacher' ? effectiveStudentId : authUser.id;
+            invalidateStudentSessionCache(cacheTargetId, 'company');
+            invalidateStudentSessionCache(cacheTargetId, 'vehicles');
+            invalidateStudentSessionCache(cacheTargetId, 'transfers');
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Buy Vehicles Cart Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    } else if (!dbPool && rawResult && rawResult.success) {
+      const cacheTargetId = authUser.role === 'teacher' ? effectiveStudentId : authUser.id;
+      invalidateStudentSessionCache(cacheTargetId, 'company');
+      invalidateStudentSessionCache(cacheTargetId, 'vehicles');
+      invalidateStudentSessionCache(cacheTargetId, 'transfers');
+    }
+
+    return res.json({
+      success: Boolean(rawResult?.success ?? true),
+      createdCount: rawResult?.createdCount,
+      vehicles: rawResult?.vehicles,
+      newBalance: rawResult?.newBalance,
+      message: rawResult?.message
+    });
   } catch (err: any) {
     console.error('[Buy Vehicles Cart Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al procesar compra de vehículos' });
   }
 });
 
-app.put('/api/student/vehicles/:id/assign-warehouse', async (req, res) => {
+app.put('/api/student/vehicles/:id/assign-warehouse', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
   const { warehouseIndex, propertyId, propertyTitle, warehouseName } = req.body || {};
-  const reqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const rawReqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const reqStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && reqStudentId && reqStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó asignar almacén al vehículo ${id} en nombre de ${reqStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes gestionar vehículos de otro alumno.' });
+  }
 
   if (!id) {
     return res.status(400).json({ error: 'ID de vehículo no especificado' });
@@ -22011,6 +23733,11 @@ app.put('/api/student/vehicles/:id/assign-warehouse', async (req, res) => {
           const vehRow = vehRes.rows[0];
 
           // 2. Verificar autorización sobre el vehículo
+          if (authUser.role !== 'teacher' && String(vehRow.alumno_id) !== authUser.id) {
+            const err: any = new Error('Acceso denegado: el vehículo no pertenece al alumno autenticado');
+            err.statusCode = 403;
+            throw err;
+          }
           if (reqStudentId && String(vehRow.alumno_id) !== String(reqStudentId)) {
             const err: any = new Error('El vehículo no pertenece al alumno especificado');
             err.statusCode = 403;
@@ -22124,6 +23851,12 @@ app.put('/api/student/vehicles/:id/assign-warehouse', async (req, res) => {
           throw err;
         }
 
+        if (authUser.role !== 'teacher' && String(veh.studentId) !== authUser.id) {
+          const err: any = new Error('Acceso denegado: el vehículo no pertenece al alumno autenticado');
+          err.statusCode = 403;
+          throw err;
+        }
+
         if (reqStudentId && String(veh.studentId) !== String(reqStudentId)) {
           const err: any = new Error('El vehículo no pertenece al alumno especificado');
           err.statusCode = 403;
@@ -22165,10 +23898,20 @@ app.put('/api/student/vehicles/:id/assign-warehouse', async (req, res) => {
   }
 });
 
-app.put('/api/student/employees/:id/assign-vehicle', async (req, res) => {
+app.put('/api/student/employees/:id/assign-vehicle', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { vehicleId, warehouseIndex, shift } = req.body;
-  const reqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const { vehicleId, warehouseIndex, shift } = req.body || {};
+  const rawReqStudentId = req.body?.studentId || (req.query?.studentId as string);
+  const reqStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+
+  if (authUser.role !== 'teacher' && reqStudentId && reqStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó asignar vehículo a empleado ${id} en nombre de ${reqStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes gestionar la asignación de vehículos de otro alumno.' });
+  }
 
   if (!id) {
     return res.status(400).json({ error: 'ID de empleado no especificado' });
@@ -22193,7 +23936,12 @@ app.put('/api/student/employees/:id/assign-vehicle', async (req, res) => {
           }
           const empRow = empRes.rows[0];
 
-          // 2. Verificar que pertenece al studentId recibido si se proporcionó
+          // 2. Verificar que pertenece al alumno autenticado y al studentId especificado (profesor)
+          if (authUser.role !== 'teacher' && String(empRow.alumno_id) !== authUser.id) {
+            const err: any = new Error('Acceso denegado: el empleado y el vehículo no pertenecen al alumno autenticado');
+            err.statusCode = 403;
+            throw err;
+          }
           if (reqStudentId && String(empRow.alumno_id) !== String(reqStudentId)) {
             const err: any = new Error('El empleado no pertenece al alumno especificado');
             err.statusCode = 403;
@@ -22379,6 +24127,11 @@ app.put('/api/student/employees/:id/assign-vehicle', async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
+        if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+          const err: any = new Error('Acceso denegado: el empleado y el vehículo no pertenecen al alumno autenticado');
+          err.statusCode = 403;
+          throw err;
+        }
         if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
           const err: any = new Error('El empleado no pertenece al alumno especificado');
           err.statusCode = 403;
@@ -22445,7 +24198,7 @@ app.put('/api/student/employees/:id/assign-vehicle', async (req, res) => {
 
 // RAW MATERIALS & STUDENT LEVEL API ENDPOINTS
 
-app.put('/api/teacher/students/:studentId/level', (req, res) => {
+app.put('/api/teacher/students/:studentId/level', requireTeacher, (req, res) => {
   const { studentId } = req.params;
   const { level } = req.body;
   const db = readDb();
@@ -22458,29 +24211,46 @@ app.put('/api/teacher/students/:studentId/level', (req, res) => {
     syncAccountToSupabase(user.id, user.name, user.balance, user.username, user.password, user.accountNumber, user.role, user.level).catch(e => console.error(e));
   }
   writeDb(db);
-  res.json({ success: true, level: user.level, user });
+  globalCatalogCache.users = null;
+  res.json({ success: true, level: user.level, user: sanitizeUserRecord(user, true) });
 });
 
-app.get('/api/notifications', (req, res) => {
-  const { userId } = req.query;
+app.get('/api/notifications', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = req.query.userId ? String(req.query.userId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consultar notificaciones de otro usuario.' });
+  }
   const db = readDb();
   if (!db.notifications) db.notifications = [];
 
   let notifications = db.notifications;
-  if (userId) {
-    const uid = String(userId);
+  if (authUser.role !== 'teacher') {
+    notifications = notifications.filter(n => n.userId === authUser.id);
+  } else if (requestedUserId) {
+    const uid = requestedUserId;
     notifications = notifications.filter(n => n.userId === uid || (uid === 'profesor-1' && (n.userId === 'teacher' || n.userId === 'profesor-1')));
   }
   const unreadCount = notifications.filter(n => !n.read).length;
   res.json({ success: true, notifications, unreadCount });
 });
 
-app.patch('/api/notifications/:id/read', (req, res) => {
+app.patch('/api/notifications/:id/read', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
   const db = readDb();
   if (!db.notifications) db.notifications = [];
   const notif = db.notifications.find(n => n.id === id);
   if (notif) {
+    if (authUser.role !== 'teacher' && notif.userId !== authUser.id) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes modificar notificaciones de otro usuario.' });
+    }
     notif.read = true;
     syncNotificationToSupabase(notif).catch(e => console.error(e));
     writeDb(db);
@@ -22488,13 +24258,20 @@ app.patch('/api/notifications/:id/read', (req, res) => {
   res.json({ success: true });
 });
 
-app.post('/api/notifications/read-all', (req, res) => {
-  const { userId } = req.body;
+app.post('/api/notifications/read-all', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = req.body?.userId ? String(req.body.userId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes marcar notificaciones de otro usuario.' });
+  }
   const db = readDb();
   if (!db.notifications) db.notifications = [];
-  const uid = String(userId);
+  const uid = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
   db.notifications.forEach(n => {
-    if (n.userId === uid || (uid === 'profesor-1' && (n.userId === 'teacher' || n.userId === 'profesor-1'))) {
+    if (n.userId === uid || (authUser.role === 'teacher' && uid === 'profesor-1' && (n.userId === 'teacher' || n.userId === 'profesor-1'))) {
       n.read = true;
       syncNotificationToSupabase(n).catch(e => console.error(e));
     }
@@ -22779,7 +24556,7 @@ async function getTransportFleetForStudents(
   return { vehicles, employees, acquisitions };
 }
 
-app.get('/api/raw-materials/announcements', async (req, res) => {
+app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
   const db = readDb();
   let announcements = db.rawMaterialAnnouncements || [];
   let vehicles = db.purchasedVehicles || [];
@@ -22856,7 +24633,12 @@ app.get('/api/raw-materials/announcements', async (req, res) => {
   res.json({ success: true, announcements });
 });
 
-app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announcements'], async (req, res) => {
+app.use('/api/teacher/raw-materials', requireTeacher);
+app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announcements'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
     materialType,
     title,
@@ -22874,17 +24656,22 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
     sellerProvince,
     isDesTornillo: rawIsDesTornillo,
     idempotencyKey: bodyIdempotencyKey
-  } = req.body;
+  } = req.body || {};
 
-  let sId = sellerId || 'proveedor-materia-prima';
+  const requestedSellerId = sellerId !== undefined && sellerId !== null ? String(sellerId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedSellerId && requestedSellerId !== authUser.id) {
+    console.warn(`[Security Alert B3.5] Usuario ${authUser.id} intentó publicar anuncio suplantando sellerId ${requestedSellerId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes publicar anuncios en nombre de otro vendedor o del proveedor oficial.' });
+  }
+  const sId = authUser.role === 'teacher' ? (requestedSellerId || 'proveedor-materia-prima') : authUser.id;
 
   // 1. If no PostgreSQL pool available, fallback to legacy in-memory handling
   if (!dbPool) {
     const db = readDb();
     if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
 
-    let sName = sellerName || 'Suministros Industriales S.A.';
-    let sLevel: number | 'official' = 'official';
+    let sName = authUser.role === 'teacher' ? (sellerName || 'Suministros Industriales S.A.') : authUser.username;
+    let sLevel: number | 'official' = authUser.role === 'teacher' ? 'official' : 1;
 
     const user = db.users.find(u => u.id === sId);
     if (user) {
@@ -22897,14 +24684,15 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
     const finalSellerMun = sellerMunicipality || (userWh ? userWh.municipality : ((user as any)?.municipality || (user as any)?.city || ''));
     const finalSellerProv = sellerProvince || (userWh ? userWh.province : ((user as any)?.province || (user as any)?.provincia || ''));
 
-    const isDesTornilloVal = !!rawIsDesTornillo || (user && user.level === 3);
+    const isDesTornilloVal = authUser.role !== 'teacher' ? Boolean(rawIsDesTornillo || (user && user.level === 3)) : (!!rawIsDesTornillo || (user && user.level === 3));
 
     let finalMaterialType = materialType || 'hierro';
     let annStockValue: number | 'ilimitado' = stock !== undefined ? stock : 'ilimitado';
 
-    if (user && user.role !== 'teacher') {
+    if (authUser.role !== 'teacher' || (user && user.role !== 'teacher')) {
       finalMaterialType = 'producto_final';
-      const sellerInv = checkAndCalculateProduction(db, user.id);
+      const targetStudentId = user ? user.id : sId;
+      const sellerInv = checkAndCalculateProduction(db, targetStudentId);
 
       const titleLower = (title || '').toLowerCase();
       const isPlana = titleLower.includes('plana');
@@ -22913,7 +24701,7 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
       const availableUnits = getAvailableStockForSellerProduct(sellerInv, title, finalMaterialType);
 
       const otherActiveAnns = (db.rawMaterialAnnouncements || []).filter(
-        a => a.sellerId === user.id && a.active
+        a => a.sellerId === targetStudentId && a.active
       );
       const lockedInOtherAnns = otherActiveAnns.reduce((sum, a) => {
         const aTitle = (a.title || '').toLowerCase();
@@ -23001,22 +24789,24 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
         const dbSnapshot = readDb();
         const memUser = dbSnapshot.users?.find(u => u.id === sId);
 
-        const isTeacher = (pgUser && pgUser.role === 'teacher') ||
+        const isTeacher = authUser.role === 'teacher' && (
+          (pgUser && pgUser.role === 'teacher') ||
           (memUser && memUser.role === 'teacher') ||
           sId === 'proveedor-materia-prima' ||
-          sId === 'profesor-1';
+          sId === 'profesor-1'
+        );
 
-        let sName = sellerName || 'Suministros Industriales S.A.';
-        let sLevel: number | 'official' = 'official';
+        let sName = isTeacher ? (sellerName || 'BricoMaster Distribuciones, S.A.') : (memUser?.name || authUser.username);
+        let sLevel: number | 'official' = isTeacher ? 'official' : (memUser?.level || 1);
 
         if (isTeacher) {
           sName = 'BricoMaster Distribuciones, S.A.';
           sLevel = 'official';
         } else if (pgUser) {
-          sName = pgUser.alumno || sellerName || 'Estudiante';
+          sName = pgUser.alumno || memUser?.name || authUser.username || 'Estudiante';
           sLevel = pgUser.level || memUser?.level || 1;
         } else if (memUser) {
-          sName = memUser.name || sellerName || 'Estudiante';
+          sName = memUser.name || authUser.username || 'Estudiante';
           sLevel = memUser.level || 1;
         }
 
@@ -23216,7 +25006,11 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
   }
 });
 
-app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/announcements/:id'], async (req, res) => {
+app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/announcements/:id'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
   const {
     pricePerUnit,
@@ -23239,7 +25033,17 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     userId,
     studentId,
     requesterId
-  } = req.body;
+  } = req.body || {};
+
+  if (authUser.role !== 'teacher') {
+    const claimedIds = [userId, studentId, requesterId, req.headers['x-user-id'], sellerId]
+      .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(v => String(v).trim());
+    if (claimedIds.some(cid => cid !== authUser.id)) {
+      console.warn(`[Security Alert B3.5] Usuario ${authUser.id} intentó editar anuncio ${id} suplantando identidad.`);
+      return res.status(403).json({ error: 'Acceso denegado: no tienes permisos para suplantar a otro usuario o vendedor.' });
+    }
+  }
 
   // 1. Idempotency Key Extraction
   const headerIdem = req.headers['x-idempotency-key'] as string | undefined;
@@ -23253,8 +25057,7 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     const ann = db.rawMaterialAnnouncements.find(a => a.id === id);
     if (!ann) return res.status(404).json({ error: 'Anuncio de materia prima no encontrado' });
 
-    const reqUser = userId || studentId || requesterId || (req.headers['x-user-id'] as string | undefined);
-    if (reqUser && reqUser !== ann.sellerId && reqUser !== 'profesor-1') {
+    if (authUser.role !== 'teacher' && ann.sellerId !== authUser.id) {
       return res.status(403).json({ error: 'No tienes permisos para editar este anuncio. Solo el vendedor propietario o el profesor pueden modificarlo.' });
     }
 
@@ -23264,14 +25067,14 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     if (presentation !== undefined) ann.presentation = presentation;
     if (unitWeightKg !== undefined) ann.unitWeightKg = Number(unitWeightKg);
     if (isPallet !== undefined) ann.isPallet = !!isPallet;
-    if (materialType !== undefined) ann.materialType = materialType;
+    if (authUser.role === 'teacher' && materialType !== undefined) ann.materialType = materialType;
     if (durationDays !== undefined) ann.durationDays = durationDays;
     if (stock !== undefined) ann.stock = stock;
     if (active !== undefined) ann.active = !!active;
-    if (isDesTornillo !== undefined) ann.isDesTornillo = !!isDesTornillo;
-    if (sellerId !== undefined) ann.sellerId = sellerId;
-    if (sellerName !== undefined) ann.sellerName = sellerName;
-    if (sellerLevel !== undefined) ann.sellerLevel = sellerLevel;
+    if (authUser.role === 'teacher' && isDesTornillo !== undefined) ann.isDesTornillo = !!isDesTornillo;
+    if (authUser.role === 'teacher' && sellerId !== undefined) ann.sellerId = sellerId;
+    if (authUser.role === 'teacher' && sellerName !== undefined) ann.sellerName = sellerName;
+    if (authUser.role === 'teacher' && sellerLevel !== undefined) ann.sellerLevel = sellerLevel;
     if (sellerLocation !== undefined) ann.sellerLocation = sellerLocation;
     if (sellerMunicipality !== undefined) ann.sellerMunicipality = sellerMunicipality;
     if (sellerProvince !== undefined) ann.sellerProvince = sellerProvince;
@@ -23311,34 +25114,34 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
         const currentDbRow = annRes.rows[0];
         const currentAnn = parseRawMaterialAnnouncementRow(currentDbRow);
 
-        // 3. Authorization check (against PostgreSQL locked announcement)
-        const callingUser = userId || studentId || requesterId || (req.headers['x-user-id'] as string | undefined);
-        if (callingUser && callingUser !== currentAnn.sellerId && callingUser !== 'profesor-1') {
+        // 3. Authorization check (against PostgreSQL locked announcement & verified authUser)
+        if (authUser.role !== 'teacher' && currentAnn.sellerId !== authUser.id) {
           const err: any = new Error('No tienes permisos para editar este anuncio. Solo el vendedor propietario o el profesor pueden modificarlo.');
           err.statusCode = 403;
           throw err;
         }
 
         // 4. Role & product type determination
-        const isTeacherOrOfficial = 
-          currentAnn.sellerId === 'proveedor-materia-prima' || 
-          currentAnn.sellerId === 'profesor-1' || 
+        const isTeacherOrOfficial = authUser.role === 'teacher' && (
+          currentAnn.sellerId === 'proveedor-materia-prima' ||
+          currentAnn.sellerId === 'profesor-1' ||
           currentAnn.sellerLevel === 'official' ||
           sellerId === 'profesor-1' ||
           currentAnn.materialType !== 'producto_final' ||
-          (materialType && materialType !== 'producto_final');
+          (materialType && materialType !== 'producto_final')
+        );
 
         // Fields to update (preserve PostgreSQL value if undefined in request)
         const finalTitle = (title !== undefined && title !== null && String(title).trim() !== '') ? String(title).trim() : currentAnn.title;
-        const finalMaterialType = materialType !== undefined ? materialType : currentAnn.materialType;
+        const finalMaterialType = (authUser.role === 'teacher' && materialType !== undefined) ? materialType : currentAnn.materialType;
         const finalPresentation = presentation !== undefined ? presentation : currentAnn.presentation;
         const finalDescription = description !== undefined ? description : currentAnn.description;
         const finalDurationDays = durationDays !== undefined ? durationDays : currentAnn.durationDays;
         const finalIsPallet = isPallet !== undefined ? !!isPallet : currentAnn.isPallet;
-        const finalIsDesTornillo = isDesTornillo !== undefined ? !!isDesTornillo : currentAnn.isDesTornillo;
-        const finalSellerId = sellerId !== undefined ? sellerId : currentAnn.sellerId;
-        const finalSellerName = sellerName !== undefined ? sellerName : currentAnn.sellerName;
-        const finalSellerLevel = sellerLevel !== undefined ? sellerLevel : currentAnn.sellerLevel;
+        const finalIsDesTornillo = (authUser.role === 'teacher' && isDesTornillo !== undefined) ? !!isDesTornillo : currentAnn.isDesTornillo;
+        const finalSellerId = (authUser.role === 'teacher' && sellerId !== undefined) ? sellerId : currentAnn.sellerId;
+        const finalSellerName = (authUser.role === 'teacher' && sellerName !== undefined) ? sellerName : currentAnn.sellerName;
+        const finalSellerLevel = (authUser.role === 'teacher' && sellerLevel !== undefined) ? sellerLevel : currentAnn.sellerLevel;
         const finalSellerLocation = sellerLocation !== undefined ? sellerLocation : currentAnn.sellerLocation;
         const finalSellerMunicipality = sellerMunicipality !== undefined ? sellerMunicipality : currentAnn.sellerMunicipality;
         const finalSellerProvince = sellerProvince !== undefined ? sellerProvince : currentAnn.sellerProvince;
@@ -23513,7 +25316,7 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
   }
 });
 
-app.post('/api/raw-materials/announcements/:id/price-alert', async (req, res) => {
+app.post('/api/raw-materials/announcements/:id/price-alert', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { message, suggestedPrice, teacherName } = req.body;
   const db = readDb();
@@ -23559,7 +25362,7 @@ app.post('/api/raw-materials/announcements/:id/price-alert', async (req, res) =>
   res.json({ success: true, announcement: ann, message: 'Aviso de precio excesivo enviado al alumno.' });
 });
 
-app.delete('/api/raw-materials/announcements/:id/price-alert', async (req, res) => {
+app.delete('/api/raw-materials/announcements/:id/price-alert', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const db = readDb();
 
@@ -23575,9 +25378,28 @@ app.delete('/api/raw-materials/announcements/:id/price-alert', async (req, res) 
   res.json({ success: true, announcement: ann, message: 'Aviso de precio retirado.' });
 });
 
-app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/announcements/:id'], async (req, res) => {
+app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/announcements/:id'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
   const { userId, studentId, requesterId } = req.body || {};
+
+  if (authUser.role !== 'teacher') {
+    const claimedIds = [userId, studentId, requesterId, req.query?.userId, req.query?.studentId, req.headers['x-user-id']]
+      .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(v => String(v).trim());
+    const claimedUsername = [req.body?.username, req.query?.username, req.headers['x-username']]
+      .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(v => String(v).trim());
+    if (
+      claimedIds.some(cid => cid !== authUser.id) ||
+      claimedUsername.some(uname => uname.toLowerCase() !== authUser.username.toLowerCase() && uname !== authUser.id)
+    ) {
+      return res.status(403).json({ error: 'No tienes permisos para eliminar este anuncio suplantando a otro usuario.' });
+    }
+  }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string) || (req.query?.idempotencyKey as string);
   const idemKey = rawIdemKey || `delete_ann_${id}_${Date.now()}`;
@@ -23585,6 +25407,10 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
   if (!dbPool) {
     const db = readDb();
     if (db.rawMaterialAnnouncements) {
+      const targetAnn = db.rawMaterialAnnouncements.find((a: any) => a.id === id);
+      if (targetAnn && authUser.role !== 'teacher' && targetAnn.sellerId !== authUser.id) {
+        return res.status(403).json({ error: 'No tienes permisos para eliminar este anuncio. Solo el vendedor propietario o el profesor pueden eliminarlo.' });
+      }
       db.rawMaterialAnnouncements = db.rawMaterialAnnouncements.filter((a: any) => a.id !== id);
       writeDb(db);
     }
@@ -23624,40 +25450,8 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
         const currentDbRow = annRes.rows[0];
         const currentAnn = parseRawMaterialAnnouncementRow(currentDbRow);
 
-        // 2. Authorization check against the locked PostgreSQL row
-        const callingUser = userId || studentId || requesterId || req.query?.userId || req.query?.studentId || (req.headers['x-user-id'] as string | undefined);
-        const callingUsername = req.body?.username || req.query?.username || (req.headers['x-username'] as string | undefined);
-        let isTeacher = callingUser === 'profesor-1' || 
-                        callingUser === 'teacher' || 
-                        callingUser === 'pupdaniel' || 
-                        callingUsername === 'pupdaniel' ||
-                        (typeof callingUser === 'string' && callingUser.toLowerCase() === 'pupdaniel') ||
-                        (typeof callingUsername === 'string' && callingUsername.toLowerCase() === 'pupdaniel') ||
-                        req.body?.role === 'teacher' ||
-                        req.originalUrl?.includes('/api/teacher/') || 
-                        req.baseUrl?.includes('/api/teacher/');
-
-        if (callingUser && !isTeacher) {
-          const userCheck = await client.query(
-            `SELECT role, usuario FROM cuentas WHERE id = $1 OR usuario = $1`,
-            [callingUser]
-          );
-          if (userCheck.rows.length > 0 && (userCheck.rows[0].role === 'teacher' || userCheck.rows[0].usuario === 'pupdaniel')) {
-            isTeacher = true;
-          }
-        }
-
-        if (callingUsername && !isTeacher) {
-          const uNameCheck = await client.query(
-            `SELECT role, usuario FROM cuentas WHERE usuario = $1`,
-            [callingUsername]
-          );
-          if (uNameCheck.rows.length > 0 && (uNameCheck.rows[0].role === 'teacher' || uNameCheck.rows[0].usuario === 'pupdaniel')) {
-            isTeacher = true;
-          }
-        }
-
-        if (callingUser && !isTeacher && callingUser !== currentAnn.sellerId) {
+        // 2. Authorization check against the locked PostgreSQL row & verified authUser
+        if (authUser.role !== 'teacher' && currentAnn.sellerId !== authUser.id) {
           const err: any = new Error('No tienes permisos para eliminar este anuncio. Solo el vendedor propietario o el profesor pueden eliminarlo.');
           err.statusCode = 403;
           throw err;
@@ -23700,84 +25494,12 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
 
 // ---------------- TEACHER FINISHED SCREWDRIVER ANNOUNCEMENTS & LEVEL 2 EXCLUSIVE PURCHASE ----------------
 
-async function isAuthorizedTeacher(req: express.Request, client?: pg.PoolClient): Promise<boolean> {
-  const callingUserId = (req.headers['x-user-id'] as string) || req.body?.userId || req.body?.requesterId || (req.query?.userId as string);
-  const callingUsername = (req.headers['x-username'] as string) || req.body?.username || (req.query?.username as string);
-  const callingRole = (req.headers['x-user-role'] as string) || req.body?.role || (req.query?.role as string);
-
-  // 1. Direct recognized teacher identifiers
-  if (
-    callingUserId === 'profesor-1' ||
-    callingUserId === 'pupdaniel' ||
-    callingUsername === 'pupdaniel' ||
-    (typeof callingUserId === 'string' && callingUserId.toLowerCase() === 'pupdaniel') ||
-    (typeof callingUsername === 'string' && callingUsername.toLowerCase() === 'pupdaniel')
-  ) {
-    return true;
-  }
-
-  // 2. Database validation against cuentas table
-  if (dbPool || client) {
-    try {
-      const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
-      if (callingUserId) {
-        const q = await runner(
-          `SELECT id, usuario, role FROM cuentas WHERE id = $1 OR LOWER(usuario) = LOWER($1) LIMIT 1`,
-          [callingUserId]
-        );
-        if (q && q.rows.length > 0) {
-          const row = q.rows[0];
-          const roleLower = String(row.role || '').toLowerCase();
-          if (roleLower === 'teacher' || roleLower === 'profesor' || row.usuario === 'pupdaniel' || row.id === 'profesor-1') {
-            return true;
-          }
-        }
-      }
-      if (callingUsername) {
-        const q2 = await runner(
-          `SELECT id, usuario, role FROM cuentas WHERE LOWER(usuario) = LOWER($1) LIMIT 1`,
-          [callingUsername]
-        );
-        if (q2 && q2.rows.length > 0) {
-          const row = q2.rows[0];
-          const roleLower = String(row.role || '').toLowerCase();
-          if (roleLower === 'teacher' || roleLower === 'profesor' || row.usuario === 'pupdaniel' || row.id === 'profesor-1') {
-            return true;
-          }
-        }
-      }
-    } catch (e) {
-      console.error('[isAuthorizedTeacher] DB query error:', e);
-    }
-  }
-
-  // 3. In-memory check against db.users
-  const db = readDb();
-  const memUser = (db.users || []).find(u => 
-    (callingUserId && (u.id === callingUserId || u.username === callingUserId || u.id?.toLowerCase() === callingUserId.toLowerCase() || u.username?.toLowerCase() === callingUserId.toLowerCase())) ||
-    (callingUsername && (u.username === callingUsername || u.username?.toLowerCase() === callingUsername.toLowerCase()))
-  );
-  if (memUser) {
-    const roleLower = String(memUser.role || '').toLowerCase();
-    if (roleLower === 'teacher' || roleLower === 'profesor' || memUser.id === 'profesor-1' || memUser.username === 'pupdaniel') {
-      return true;
-    }
-  }
-
-  // 4. Role header check with safety check
-  if (callingRole) {
-    const r = String(callingRole).toLowerCase();
-    if (r === 'teacher' || r === 'profesor') {
-      if (!memUser || ['teacher', 'profesor'].includes(String(memUser.role || '').toLowerCase())) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+async function isAuthorizedTeacher(req: express.Request, _client?: pg.PoolClient): Promise<boolean> {
+  const authUser = ((req as any).authUser as AuthenticatedUser | undefined) || authenticateRequest(req);
+  return Boolean(authUser && authUser.role === 'teacher');
 }
 
-app.get('/api/teacher/screwdriver-listings', async (req, res) => {
+app.get('/api/teacher/screwdriver-listings', requireTeacher, async (req, res) => {
   try {
     let listings: TeacherScrewdriverListing[] = [];
     if (dbPool) {
@@ -23830,7 +25552,7 @@ app.get('/api/teacher/screwdriver-listings', async (req, res) => {
   }
 });
 
-app.post('/api/teacher/screwdriver-listings', async (req, res) => {
+app.post('/api/teacher/screwdriver-listings', requireTeacher, async (req, res) => {
   // Strict server-side teacher verification
   if (!(await isAuthorizedTeacher(req))) {
     return res.status(403).json({ error: 'Acceso no autorizado: Solo el profesor puede publicar anuncios de destornilladores.' });
@@ -23907,7 +25629,7 @@ app.post('/api/teacher/screwdriver-listings', async (req, res) => {
   }
 });
 
-app.put('/api/teacher/screwdriver-listings/:id', async (req, res) => {
+app.put('/api/teacher/screwdriver-listings/:id', requireTeacher, async (req, res) => {
   // Strict server-side teacher verification
   if (!(await isAuthorizedTeacher(req))) {
     return res.status(403).json({ error: 'Acceso no autorizado: Solo el profesor puede editar anuncios de destornilladores.' });
@@ -24029,7 +25751,7 @@ app.put('/api/teacher/screwdriver-listings/:id', async (req, res) => {
   }
 });
 
-app.patch('/api/teacher/screwdriver-listings/:id/toggle', async (req, res) => {
+app.patch('/api/teacher/screwdriver-listings/:id/toggle', requireTeacher, async (req, res) => {
   // Strict server-side teacher verification
   if (!(await isAuthorizedTeacher(req))) {
     return res.status(403).json({ error: 'Acceso no autorizado: Solo el profesor puede activar o pausar anuncios de destornilladores.' });
@@ -24111,7 +25833,7 @@ app.patch('/api/teacher/screwdriver-listings/:id/toggle', async (req, res) => {
   }
 });
 
-app.delete('/api/teacher/screwdriver-listings/:id', async (req, res) => {
+app.delete('/api/teacher/screwdriver-listings/:id', requireTeacher, async (req, res) => {
   // Strict server-side teacher verification
   if (!(await isAuthorizedTeacher(req))) {
     return res.status(403).json({ error: 'Acceso no autorizado: Solo el profesor puede retirar anuncios de destornilladores.' });
@@ -24168,27 +25890,39 @@ app.delete('/api/teacher/screwdriver-listings/:id', async (req, res) => {
 });
 
 // Student querying teacher screwdriver listings - STRICT LEVEL 2 VALIDATION ON SERVER
-app.get('/api/teacher/screwdriver-listings/student', async (req, res) => {
-  const studentId = (req.query.studentId as string) || (req.headers['x-user-id'] as string) || (req.headers['x-username'] as string);
-  const headerUsername = (req.headers['x-username'] as string) || '';
-  if (!studentId && !headerUsername) {
-    return res.status(400).json({ error: 'Falta el identificador del alumno (studentId).' });
+app.get('/api/teacher/screwdriver-listings/student', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const reqStudentId = ((req.query.studentId as string) || (req.headers['x-user-id'] as string) || '').trim();
+  const headerUsername = ((req.headers['x-username'] as string) || '').trim();
+
+  if (authUser.role !== 'teacher') {
+    if (
+      (reqStudentId && reqStudentId !== authUser.id && reqStudentId.toLowerCase() !== authUser.username.toLowerCase()) ||
+      (headerUsername && headerUsername.toLowerCase() !== authUser.username.toLowerCase() && headerUsername !== authUser.id)
+    ) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes consultar anuncios en nombre de otro estudiante.' });
+    }
   }
 
-  const lookupId = studentId || headerUsername;
-  const lookupUser = headerUsername || studentId;
+  const lookupId = authUser.role === 'teacher' ? (reqStudentId || headerUsername || authUser.id) : authUser.id;
+  const lookupUser = authUser.role === 'teacher' ? (headerUsername || reqStudentId || authUser.username) : authUser.username;
 
   try {
     // 1. Verify student level and role strictly from DB (SERVER-SIDE MANDATORY ENFORCEMENT)
     let studentLevel: number | undefined;
     let studentRole: string | undefined;
     if (dbPool) {
-      const qUser = await safeDbQuery(
-        `SELECT id, level, role FROM cuentas 
-         WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR id = $2 OR LOWER(usuario) = LOWER($2) 
-         LIMIT 1`,
-        [lookupId, lookupUser]
-      );
+      const qUser = authUser.role !== 'teacher'
+        ? await safeDbQuery(`SELECT id, level, role FROM cuentas WHERE id = $1 LIMIT 1`, [authUser.id])
+        : await safeDbQuery(
+            `SELECT id, level, role FROM cuentas 
+             WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR id = $2 OR LOWER(usuario) = LOWER($2) 
+             LIMIT 1`,
+            [lookupId, lookupUser]
+          );
       if (!qUser || qUser.rows.length === 0) {
         return res.status(404).json({ error: 'Cuenta de estudiante no encontrada.' });
       }
@@ -24196,12 +25930,14 @@ app.get('/api/teacher/screwdriver-listings/student', async (req, res) => {
       studentRole = String(qUser.rows[0].role || 'student').toLowerCase();
     } else {
       const db = readDb();
-      const u = db.users.find(x => 
-        x.id === lookupId || x.username === lookupId ||
-        x.id === lookupUser || x.username === lookupUser ||
-        x.id?.toLowerCase() === lookupId.toLowerCase() || x.username?.toLowerCase() === lookupId.toLowerCase() ||
-        x.id?.toLowerCase() === lookupUser.toLowerCase() || x.username?.toLowerCase() === lookupUser.toLowerCase()
-      );
+      const u = authUser.role !== 'teacher'
+        ? db.users.find(x => x.id === authUser.id)
+        : db.users.find(x => 
+            x.id === lookupId || x.username === lookupId ||
+            x.id === lookupUser || x.username === lookupUser ||
+            x.id?.toLowerCase() === lookupId.toLowerCase() || x.username?.toLowerCase() === lookupId.toLowerCase() ||
+            x.id?.toLowerCase() === lookupUser.toLowerCase() || x.username?.toLowerCase() === lookupUser.toLowerCase()
+          );
       if (!u) {
         return res.status(404).json({ error: 'Cuenta de estudiante no encontrada.' });
       }
@@ -24263,14 +25999,30 @@ app.get('/api/teacher/screwdriver-listings/student', async (req, res) => {
 });
 
 // Student purchasing teacher screwdrivers - ATOMIC WITH ACID TRANSACTION & STRICT LEVEL 2 VALIDATION
-app.post('/api/teacher/screwdriver-listings/:id/buy', async (req, res) => {
-  const { id } = req.params;
-  const { studentId, quantity } = req.body;
-  const callingStudentId = studentId || (req.headers['x-user-id'] as string) || (req.headers['x-username'] as string);
-
-  if (!callingStudentId) {
-    return res.status(400).json({ error: 'Falta el identificador del comprador (studentId).' });
+app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
+  const { id } = req.params;
+  const { studentId, quantity } = req.body || {};
+  const reqStudentId = studentId ? String(studentId).trim() : '';
+  const hdrUserId = req.headers['x-user-id'] ? String(req.headers['x-user-id']).trim() : '';
+  const hdrUsername = req.headers['x-username'] ? String(req.headers['x-username']).trim() : '';
+
+  if (authUser.role !== 'teacher') {
+    if (
+      (reqStudentId && reqStudentId !== authUser.id && reqStudentId.toLowerCase() !== authUser.username.toLowerCase()) ||
+      (hdrUserId && hdrUserId !== authUser.id && hdrUserId.toLowerCase() !== authUser.username.toLowerCase()) ||
+      (hdrUsername && hdrUsername.toLowerCase() !== authUser.username.toLowerCase() && hdrUsername !== authUser.id)
+    ) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes realizar compras suplantando a otro estudiante.' });
+    }
+  }
+
+  const callingStudentId = authUser.role === 'teacher'
+    ? (reqStudentId || hdrUserId || hdrUsername || authUser.id)
+    : authUser.id;
 
   const qty = Number(quantity);
   if (!qty || !Number.isInteger(qty) || qty <= 0) {
@@ -24285,14 +26037,21 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', async (req, res) => {
       if (dbPool) {
         return await withPostgresTransaction(async (client) => {
           // 1. Lock student account row in cuentas
-          const callingHeaderUser = (req.headers['x-username'] as string) || '';
-          const studentLock = await client.query(
-            `SELECT id, alumno, saldo, usuario, account_number, role, level 
-             FROM cuentas 
-             WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR id = $2 OR LOWER(usuario) = LOWER($2) 
-             FOR UPDATE`,
-            [callingStudentId, callingHeaderUser || callingStudentId]
-          );
+          const studentLock = authUser.role !== 'teacher'
+            ? await client.query(
+                `SELECT id, alumno, saldo, usuario, account_number, role, level 
+                 FROM cuentas 
+                 WHERE id = $1 
+                 FOR UPDATE`,
+                [authUser.id]
+              )
+            : await client.query(
+                `SELECT id, alumno, saldo, usuario, account_number, role, level 
+                 FROM cuentas 
+                 WHERE id = $1 OR LOWER(usuario) = LOWER($1) OR id = $2 OR LOWER(usuario) = LOWER($2) 
+                 FOR UPDATE`,
+                [callingStudentId, hdrUsername || callingStudentId]
+              );
 
           if (!studentLock || studentLock.rows.length === 0) {
             const err: any = new Error('Cuenta de estudiante no encontrada.');
@@ -24697,13 +26456,15 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', async (req, res) => {
       } else {
         // Fallback in-memory mode
         const db = readDb();
-        const callingHeaderUser = (req.headers['x-username'] as string) || '';
-        const buyer = db.users.find(u => 
-          u.id === callingStudentId || u.username === callingStudentId ||
-          u.id === callingHeaderUser || u.username === callingHeaderUser ||
-          u.id?.toLowerCase() === callingStudentId.toLowerCase() || u.username?.toLowerCase() === callingStudentId.toLowerCase() ||
-          u.id?.toLowerCase() === callingHeaderUser.toLowerCase() || u.username?.toLowerCase() === callingHeaderUser.toLowerCase()
-        );
+        const callingHeaderUser = authUser.role === 'teacher' ? ((req.headers['x-username'] as string) || '') : '';
+        const buyer = authUser.role !== 'teacher'
+          ? db.users.find(u => u.id === authUser.id)
+          : db.users.find(u => 
+              u.id === callingStudentId || u.username === callingStudentId ||
+              u.id === callingHeaderUser || u.username === callingHeaderUser ||
+              u.id?.toLowerCase() === callingStudentId.toLowerCase() || u.username?.toLowerCase() === callingStudentId.toLowerCase() ||
+              u.id?.toLowerCase() === callingHeaderUser.toLowerCase() || u.username?.toLowerCase() === callingHeaderUser.toLowerCase()
+            );
         if (!buyer) {
           const err: any = new Error('Estudiante no encontrado');
           err.statusCode = 404;
@@ -25320,8 +27081,22 @@ function ensureTransportInvoicesForTransfers(db: any) {
   return changed;
 }
 
-app.get('/api/raw-materials/orders', async (req, res) => {
+app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { studentId } = req.query;
+  const requestedStudentId = studentId ? String(studentId).trim() : '';
+  const wantsAll = req.query.all === 'true' || req.query.all === '1';
+  if (authUser.role !== 'teacher') {
+    if (wantsAll) {
+      return res.status(403).json({ error: 'Acceso denegado: no puedes consultar todos los pedidos del mercado.' });
+    }
+    if (requestedStudentId && requestedStudentId !== authUser.id && requestedStudentId.toLowerCase() !== authUser.username.toLowerCase()) {
+      return res.status(403).json({ error: 'Acceso denegado: solo puedes consultar tus propios pedidos comerciales.' });
+    }
+  }
   const db = readDb();
   if (dbPool) {
     try {
@@ -25388,10 +27163,15 @@ app.get('/api/raw-materials/orders', async (req, res) => {
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
 
   let orders = db.rawMaterialOrders;
-  if (req.query.all === 'true' || req.query.all === '1') {
-    // Return all orders without P2P filtering
-  } else if (studentId) {
-    const sId = String(studentId);
+  if (authUser.role !== 'teacher') {
+    orders = orders.filter(o =>
+      o.studentId === authUser.id ||
+      o.sellerId === authUser.id
+    );
+  } else if (wantsAll) {
+    // Return all orders without P2P filtering (teacher only)
+  } else if (requestedStudentId) {
+    const sId = requestedStudentId;
     if (sId === 'profesor-1') {
       orders = orders.filter(o =>
         o.studentId === 'profesor-1' ||
@@ -25431,9 +27211,13 @@ function getRandomSpanishCommercialBuyerName(): string {
   return `${firstName} ${surname1}`;
 }
 
-app.post('/api/raw-materials/orders', async (req, res) => {
+app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
-    studentId,
+    studentId: rawStudentId,
     announcementId,
     quantity,
     items: rawItems,
@@ -25447,7 +27231,15 @@ app.post('/api/raw-materials/orders', async (req, res) => {
     note,
     paymentMethod: rawPaymentMethod,
     promissoryDaysTerm: rawPromissoryDaysTerm
-  } = req.body;
+  } = req.body || {};
+
+  const requestedBuyerId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedBuyerId && requestedBuyerId !== authUser.id && requestedBuyerId.toLowerCase() !== authUser.username.toLowerCase()) {
+    console.warn(`[Security Alert B3.5] Usuario ${authUser.id} intentó crear pedido comercial suplantando comprador ${requestedBuyerId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes realizar pedidos en nombre de otro alumno o del profesor.' });
+  }
+  const studentId = authUser.role === 'teacher' ? (requestedBuyerId || authUser.id || 'profesor-1') : authUser.id;
+
   const db = readDb();
   const pendingSyncPromises: Promise<any>[] = [];
 
@@ -25476,7 +27268,7 @@ app.post('/api/raw-materials/orders', async (req, res) => {
   }
   if (!buyer) return res.status(404).json({ error: 'Alumno o usuario no encontrado' });
 
-  const isTeacher = buyer.role === 'teacher' || buyer.id === 'profesor-1' || buyer.username === 'pupdaniel';
+  const isTeacher = authUser.role === 'teacher' && (buyer.role === 'teacher' || buyer.id === 'profesor-1' || buyer.username === 'pupdaniel');
   const buyerName = isTeacher ? 'BricoMaster Distribuciones, S.A.' : buyer.name;
   const buyerLevel = isTeacher ? undefined : (Number(buyer.level) || 1);
 
@@ -27311,10 +29103,14 @@ app.post('/api/raw-materials/orders', async (req, res) => {
   }
 });
 
-app.post('/api/raw-materials/orders/:id/negotiate', async (req, res) => {
+app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
   const {
-    userId,
+    userId: rawUserId,
     discountPercentage: rawDiscount,
     insuranceFee: rawInsuranceFee,
     transportMethod: rawTransportMethod,
@@ -27322,6 +29118,12 @@ app.post('/api/raw-materials/orders/:id/negotiate', async (req, res) => {
     quantity: rawQty,
     note
   } = req.body || {};
+
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes negociar un pedido suplantando a otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_neg_${id}`;
@@ -27365,14 +29167,14 @@ app.post('/api/raw-materials/orders/:id/negotiate', async (req, res) => {
 
         // 3. USER VALIDATION
         const dbSnapshot = readDb();
-        const user = (dbSnapshot.users || []).find(u => u.id === userId);
+        const user = (dbSnapshot.users || []).find(u => u.id === userId) || (authUser.role === 'teacher' ? { id: 'profesor-1', role: 'teacher', name: 'Profesor de Contabilidad' } as any : null);
         if (!user) {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
           throw err;
         }
 
-        const isTeacher = user.role === 'teacher' || user.id === 'profesor-1';
+        const isTeacher = authUser.role === 'teacher';
         const authorName = isTeacher ? 'BricoMaster Distribuciones, S.A.' : user.name;
 
         // 4. PARTICIPANT VALIDATION (ONLY BUYER OR SELLER CAN NEGOTIATE)
@@ -27729,9 +29531,18 @@ function parseRawMaterialOrderRow(row: any): RawMaterialOrder {
     };
 }
 
-app.post('/api/raw-materials/orders/:id/approve', async (req, res) => {
+app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { userId } = req.body || {};
+  const { userId: rawUserId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes aprobar pedidos suplantando a otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_appr_${id}`;
@@ -27776,6 +29587,15 @@ app.post('/api/raw-materials/orders/:id/approve', async (req, res) => {
         if (order.status === 'rechazado') {
           const err: any = new Error('La solicitud ha sido rechazada y no puede ser aprobada.');
           err.statusCode = 400;
+          throw err;
+        }
+
+        const callerIsTeacher = authUser.role === 'teacher';
+        const callerIsSeller = order.sellerId === authUser.id || (callerIsTeacher && (!order.sellerId || order.sellerId === 'proveedor-materia-prima' || order.sellerId === 'profesor-1'));
+        const callerIsBuyerAcceptingCounter = order.status === 'en_negociacion' && order.studentId === authUser.id && Boolean(order.lastTurnUserId) && order.lastTurnUserId !== authUser.id;
+        if (!callerIsTeacher && !callerIsSeller && !callerIsBuyerAcceptingCounter) {
+          const err: any = new Error('No tienes permisos para aprobar esta solicitud. Solo el vendedor o el profesor pueden formalizar el pedido.');
+          err.statusCode = 403;
           throw err;
         }
 
@@ -28734,9 +30554,18 @@ app.post('/api/raw-materials/orders/:id/approve', async (req, res) => {
   }
 });
 
-app.post('/api/raw-materials/orders/:id/reject', async (req, res) => {
+app.post('/api/raw-materials/orders/:id/reject', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { rejectionReason, userId } = req.body || {};
+  const { rejectionReason, userId: rawUserId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes rechazar pedidos suplantando a otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_rej_${id}`;
@@ -28766,18 +30595,18 @@ app.post('/api/raw-materials/orders/:id/reject', async (req, res) => {
         }
 
         // 3. USER & ROLE VALIDATION
-        const effectiveUserId = userId || 'profesor-1';
+        const effectiveUserId = userId;
         const dbSnapshot = readDb();
         const user = (dbSnapshot.users || []).find(u => u.id === effectiveUserId);
-        if (!user && effectiveUserId !== 'profesor-1') {
+        if (!user && authUser.role !== 'teacher') {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
           throw err;
         }
 
-        const isTeacher = (user && (user.role === 'teacher' || user.id === 'profesor-1')) || effectiveUserId === 'profesor-1';
-        const isBuyer = user ? user.id === order.studentId : false;
-        const isSeller = user ? (user.id === order.sellerId || (isTeacher && (order.sellerId === 'proveedor-materia-prima' || order.sellerId === 'profesor-1' || !order.sellerId))) : isTeacher;
+        const isTeacher = authUser.role === 'teacher';
+        const isBuyer = effectiveUserId === order.studentId;
+        const isSeller = effectiveUserId === order.sellerId || (isTeacher && (order.sellerId === 'proveedor-materia-prima' || order.sellerId === 'profesor-1' || !order.sellerId));
 
         if (!isBuyer && !isSeller && !isTeacher) {
           const err: any = new Error('No tienes permisos para rechazar este pedido. Solo los participantes o el profesor pueden rechazarlo.');
@@ -29021,9 +30850,17 @@ async function resolveMarketUserRecord(
 }
 
 // Shipping endpoint (Vendedor envía mercancía y se descuenta de su stock)
-app.post('/api/raw-materials/orders/:id/ship', async (req, res) => {
+app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { userId } = req.body || {};
+  const { userId: rawUserId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes expedir pedidos suplantando a otro usuario.' });
+  }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_ship_${id}`;
@@ -29046,12 +30883,10 @@ app.post('/api/raw-materials/orders/:id/ship', async (req, res) => {
           throw err;
         }
         const isStudentSeller = order.sellerId && order.sellerId !== 'proveedor-materia-prima' && order.sellerId !== 'profesor-1';
-        if (isStudentSeller) {
-          if (userId && userId !== order.sellerId && userId !== 'profesor-1') {
-            const err: any = new Error('Solo el alumno vendedor puede autorizar el envío de la mercancía.');
-            err.statusCode = 403;
-            throw err;
-          }
+        if (authUser.role !== 'teacher' && (!isStudentSeller || order.sellerId !== authUser.id)) {
+          const err: any = new Error('Solo el alumno vendedor propietario o el profesor pueden autorizar el envío de la mercancía.');
+          err.statusCode = 403;
+          throw err;
         }
         processStockDeductionForOrder(db, order);
         const now = new Date();
@@ -29128,12 +30963,10 @@ app.post('/api/raw-materials/orders/:id/ship', async (req, res) => {
 
         // 3. AUTHORIZATION VALIDATION
         const isStudentSeller = order.sellerId && order.sellerId !== 'proveedor-materia-prima' && order.sellerId !== 'profesor-1';
-        if (isStudentSeller) {
-          if (userId && userId !== order.sellerId && userId !== 'profesor-1') {
-            const err: any = new Error('Solo el alumno vendedor puede autorizar el envío de la mercancía.');
-            err.statusCode = 403;
-            throw err;
-          }
+        if (authUser.role !== 'teacher' && (!isStudentSeller || order.sellerId !== authUser.id)) {
+          const err: any = new Error('Solo el alumno vendedor propietario o el profesor pueden autorizar el envío de la mercancía.');
+          err.statusCode = 403;
+          throw err;
         }
 
         const now = new Date();
@@ -29505,9 +31338,17 @@ function creditOrderMaterialsToInventory(inv: RawMaterialInventory, order: any, 
 }
 
 // Confirm Receipt / Deliver endpoint (Comprador confirma recepción) - ACID Transactional
-app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:id/confirm-receipt'], async (req, res) => {
+app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:id/confirm-receipt'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { userId } = req.body || {};
+  const { userId: rawUserId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes confirmar la recepción de pedidos suplantando a otro usuario.' });
+  }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idempotencyKey = rawIdemKey || `deliver_${id}_${Date.now()}`;
@@ -29555,9 +31396,9 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
           throw err;
         }
 
-        // 3. AUTHORIZATION VALIDATION (Optional: only if userId is explicitly provided)
-        if (userId && userId !== order.studentId && userId !== 'profesor-1') {
-          const err: any = new Error('Solo el alumno comprador puede confirmar la recepción del pedido.');
+        // 3. AUTHORIZATION VALIDATION
+        if (authUser.role !== 'teacher' && order.studentId !== authUser.id) {
+          const err: any = new Error('Solo el alumno comprador o el profesor pueden confirmar la recepción del pedido.');
           err.statusCode = 403;
           throw err;
         }
@@ -29739,9 +31580,18 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
 });
 
 // Manual Invoice Endpoint ("Enviar factura")
-app.post('/api/raw-materials/orders/:id/send-invoice', async (req, res) => {
+app.post('/api/raw-materials/orders/:id/send-invoice', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { userId } = req.body || {};
+  const { userId: rawUserId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes emitir facturas suplantando a otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_inv_${id}`;
@@ -29764,19 +31614,17 @@ app.post('/api/raw-materials/orders/:id/send-invoice', async (req, res) => {
         const order = parseRawMaterialOrderRow(orderRes.rows[0]);
 
         // 2. AUTHORIZATION CHECK
-        const effectiveUserId = userId || 'profesor-1';
+        const effectiveUserId = userId;
         const dbSnapshot = readDb();
         const user = (dbSnapshot.users || []).find(u => u.id === effectiveUserId);
-        if (!user && effectiveUserId !== 'profesor-1') {
+        if (!user && authUser.role !== 'teacher') {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
           throw err;
         }
 
-        const isTeacher = (user && (user.role === 'teacher' || user.id === 'profesor-1')) || effectiveUserId === 'profesor-1';
-        const isSeller = user
-          ? (user.id === order.sellerId || (isTeacher && (order.sellerId === 'proveedor-materia-prima' || order.sellerId === 'profesor-1' || !order.sellerId)))
-          : isTeacher;
+        const isTeacher = authUser.role === 'teacher';
+        const isSeller = effectiveUserId === order.sellerId || (isTeacher && (order.sellerId === 'proveedor-materia-prima' || order.sellerId === 'profesor-1' || !order.sellerId));
 
         if (!isSeller && !isTeacher) {
           const err: any = new Error('Solo el vendedor del pedido o el profesor pueden emitir y enviar la factura.');
@@ -29914,8 +31762,17 @@ app.post('/api/raw-materials/orders/:id/send-invoice', async (req, res) => {
 });
 
 // Company Profiles Endpoints
-app.get('/api/market/company-profiles', async (req, res) => {
-  const viewerId = req.query.viewerId as string;
+app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedViewerId = req.query.viewerId ? String(req.query.viewerId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedViewerId && requestedViewerId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar perfiles de empresa suplantando viewerId ${requestedViewerId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consultar perfiles de empresa suplantando a otro usuario.' });
+  }
+  const viewerId = authUser.role === 'teacher' ? requestedViewerId : authUser.id;
   const db = readDb();
   if (dbPool) {
     try {
@@ -29937,7 +31794,11 @@ app.get('/api/market/company-profiles', async (req, res) => {
   }
   if (!db.companyProfiles) db.companyProfiles = [];
 
-  const viewer = viewerId ? await resolveMarketUserRecord(db, viewerId) : null;
+  const resolvedViewer = viewerId ? await resolveMarketUserRecord(db, viewerId) : null;
+  if (authUser.role !== 'teacher' && !resolvedViewer) {
+    return res.status(403).json({ error: 'Acceso denegado: no se pudo verificar tu cuenta para consultar perfiles de empresa.' });
+  }
+  const viewer = resolvedViewer;
 
   let usersById = new Map<string, { id: string; role: string; level: number }>();
   if (dbPool && viewer && viewer.role !== 'teacher') {
@@ -29975,8 +31836,21 @@ app.get('/api/market/company-profiles', async (req, res) => {
   res.json({ success: true, companyProfiles: profiles });
 });
 
-app.post('/api/market/company-profile', async (req, res) => {
-  const { studentId, description, logoUrl } = req.body;
+app.post('/api/market/company-profile', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { studentId: rawStudentId, description, logoUrl } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó modificar perfil de empresa de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes crear o modificar el perfil de empresa de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  if (!studentId) {
+    return res.status(400).json({ error: 'studentId es requerido' });
+  }
   const db = readDb();
   const user = db.users.find(u => u.id === studentId);
   if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
@@ -30011,9 +31885,17 @@ app.post('/api/market/company-profile', async (req, res) => {
   res.json({ success: true, profile, message: 'Perfil de empresa guardado correctamente.' });
 });
 
-app.delete('/api/market/company-profile/:studentId', async (req, res) => {
-  const { studentId } = req.params;
+app.delete('/api/market/company-profile/:studentId', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const studentId = String(req.params.studentId || '').trim();
   if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
+  if (authUser.role !== 'teacher' && studentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó eliminar perfil de empresa de ${studentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes eliminar el perfil de empresa de otro alumno.' });
+  }
 
   const db = readDb();
   if (!db.companyProfiles) db.companyProfiles = [];
@@ -30031,8 +31913,17 @@ app.delete('/api/market/company-profile/:studentId', async (req, res) => {
   });
 });
 
-app.delete('/api/market/company-profile', async (req, res) => {
-  const studentId = (req.body && req.body.studentId) || (req.query && req.query.studentId);
+app.delete('/api/market/company-profile', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String((req.body && req.body.studentId) || (req.query && req.query.studentId) || '').trim();
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó eliminar perfil de empresa de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes eliminar el perfil de empresa de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
 
   const db = readDb();
@@ -30052,8 +31943,17 @@ app.delete('/api/market/company-profile', async (req, res) => {
 });
 
 // Contact Partner Endpoint (When clicking "Contactar" in Company Profile)
-app.post('/api/market/contact-partner', async (req, res) => {
-  const { userId, partnerId } = req.body || {};
+app.post('/api/market/contact-partner', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { userId: rawUserId, partnerId } = req.body || {};
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes añadir contactos comerciales en nombre de otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
   if (!userId || !partnerId) return res.status(400).json({ error: 'userId y partnerId son requeridos' });
 
   const db = readDb();
@@ -30096,7 +31996,7 @@ app.post('/api/market/contact-partner', async (req, res) => {
 });
 
 // Students List Endpoint (For selecting recipient when transferring inventory)
-app.get('/api/students-list', async (req, res) => {
+app.get('/api/students-list', requireAuth, async (req, res) => {
   const isWarehouseAcquisition = (title: string, type: string) => {
     const t = (type || '').toLowerCase();
     const ttl = (title || '').toLowerCase();
@@ -30338,8 +32238,18 @@ function parseInventoryRow(row: any, preloadedNaves?: PropertyAcquisition[]): Ra
   };
 }
 
-app.post('/api/inventory/transfer-stock', async (req, res) => {
-  const { senderId, recipientId, itemKey, quantity, transportMethod, destinationNaveId, fromNaveId } = req.body;
+app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { senderId: rawSenderId, recipientId, itemKey, quantity, transportMethod, destinationNaveId, fromNaveId } = req.body || {};
+  const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó enviar existencias en nombre de ${requestedSenderId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes enviar existencias en nombre de otra empresa.' });
+  }
+  const senderId = authUser.role === 'teacher' ? requestedSenderId : authUser.id;
   const qty = Number(quantity);
 
   if (!senderId || !recipientId || !itemKey || isNaN(qty) || qty <= 0) {
@@ -31207,8 +33117,18 @@ app.post('/api/inventory/transfer-stock', async (req, res) => {
 });
 
 // Inter-warehouse / Inter-nave stock transfer endpoint
-app.post('/api/inventory/transfer-nave-stock', async (req, res) => {
-  const { studentId, fromNaveId, toNaveId, itemKey, quantity, transportMethod } = req.body;
+app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { studentId: rawStudentId, fromNaveId, toNaveId, itemKey, quantity, transportMethod } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó trasladar existencias entre naves en nombre de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes trasladar existencias entre naves de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   const qty = Number(quantity);
 
   const fromNaveIdStr = String(fromNaveId ?? '').trim();
@@ -31876,8 +33796,16 @@ app.post('/api/inventory/transfer-nave-stock', async (req, res) => {
 });
 
 // Trading Partners list endpoint (Filtered to contacted partners in Direct Messaging)
-app.get('/api/market/trading-partners', async (req, res) => {
-  const userId = req.query.userId as string;
+app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = req.query.userId ? String(req.query.userId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consultar socios comerciales de otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
   if (!userId) return res.status(400).json({ error: 'userId requerido' });
 
   const levelNames: Record<number | string, string> = {
@@ -32159,8 +34087,16 @@ app.get('/api/market/trading-partners', async (req, res) => {
 });
 
 // Market Chat Messages Endpoints
-app.get('/api/market/messages/unread-count', (req, res) => {
-  const { userId } = req.query as { userId: string };
+app.get('/api/market/messages/unread-count', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = req.query.userId ? String(req.query.userId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consultar mensajes no leídos de otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
   if (!userId) return res.status(400).json({ unreadCount: 0 });
   const db = readDb();
   if (!db.marketMessages) db.marketMessages = [];
@@ -32173,16 +34109,37 @@ app.get('/api/market/messages/unread-count', (req, res) => {
 });
 
 // Court / Legal Portal Badges & Notifications Endpoints
-app.get('/api/court/unread-count', (req, res) => {
-  const { userId, role } = req.query as { userId: string; role?: string };
-  if (!userId) return res.status(400).json({ unreadCount: 0 });
+app.get('/api/court/unread-count', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+  const requestedRole = typeof req.query.role === 'string' ? req.query.role.trim().toLowerCase() : '';
+
+  if (
+    authUser.role !== 'teacher' &&
+    (
+      (requestedUserId &&
+        requestedUserId !== authUser.id &&
+        (!authUser.username || requestedUserId.toLowerCase() !== authUser.username.toLowerCase())) ||
+      requestedRole === 'teacher'
+    )
+  ) {
+    console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó consultar notificaciones judiciales de ${requestedUserId || requestedRole}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar notificaciones judiciales de otro usuario.' });
+  }
+
+  const uid = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+  if (!uid) return res.status(400).json({ unreadCount: 0 });
 
   const db = readDb();
   if (!db.notifications) db.notifications = [];
   if (!db.courtLawsuits) db.courtLawsuits = [];
 
-  const uid = String(userId);
-  const isTeacher = role === 'teacher' || uid === 'profesor-1';
+  const isTeacher =
+    authUser.role === 'teacher' &&
+    (uid === authUser.id || uid === 'profesor-1' || uid === 'teacher' || uid.toLowerCase().includes('pupdaniel'));
 
   let unreadCount = 0;
 
@@ -32209,14 +34166,36 @@ app.get('/api/court/unread-count', (req, res) => {
   res.json({ success: true, unreadCount });
 });
 
-app.post('/api/court/notifications/mark-read', (req, res) => {
-  const { userId, role } = req.body;
-  if (!userId) return res.status(400).json({ success: false });
+app.post('/api/court/notifications/mark-read', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { userId: rawUserId, role: rawRole } = req.body || {};
+  const requestedUserId = rawUserId !== undefined && rawUserId !== null ? String(rawUserId).trim() : '';
+  const requestedRole = rawRole !== undefined && rawRole !== null ? String(rawRole).trim().toLowerCase() : '';
+
+  if (
+    authUser.role !== 'teacher' &&
+    (
+      (requestedUserId &&
+        requestedUserId !== authUser.id &&
+        (!authUser.username || requestedUserId.toLowerCase() !== authUser.username.toLowerCase())) ||
+      requestedRole === 'teacher'
+    )
+  ) {
+    console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó marcar como leídas notificaciones judiciales de ${requestedUserId || requestedRole}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para modificar notificaciones judiciales de otro usuario.' });
+  }
+
+  const uid = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+  if (!uid) return res.status(400).json({ success: false });
 
   const db = readDb();
   if (!db.notifications) db.notifications = [];
-  const uid = String(userId);
-  const isTeacher = role === 'teacher' || uid === 'profesor-1';
+  const isTeacher =
+    authUser.role === 'teacher' &&
+    (uid === authUser.id || uid === 'profesor-1' || uid === 'teacher' || uid.toLowerCase().includes('pupdaniel'));
 
   let modified = false;
   db.notifications.forEach(n => {
@@ -32244,8 +34223,19 @@ app.post('/api/court/notifications/mark-read', (req, res) => {
   res.json({ success: true });
 });
 
-app.get('/api/market/messages', async (req, res) => {
-  const { userId, partnerId } = req.query as { userId: string; partnerId: string };
+app.get('/api/market/messages', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { userId: rawUserId, partnerId: rawPartnerId } = req.query as { userId?: string; partnerId?: string };
+  const requestedUserId = rawUserId ? String(rawUserId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
+    console.warn(`[Security Alert B3.5] Usuario ${authUser.id} intentó leer mensajes de otro usuario ${requestedUserId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consultar mensajes o conversaciones de otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+  const partnerId = rawPartnerId ? String(rawPartnerId).trim() : '';
   if (!userId || !partnerId) {
     return res.json({ messages: [] });
   }
@@ -32373,8 +34363,19 @@ app.get('/api/market/messages', async (req, res) => {
   res.json({ messages: msgs });
 });
 
-app.post('/api/market/messages', async (req, res) => {
-  const { senderId, recipientId, content } = req.body;
+app.post('/api/market/messages', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { senderId: rawSenderId, recipientId: rawRecipientId, content } = req.body || {};
+  const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
+    console.warn(`[Security Alert B3.5] Usuario ${authUser.id} intentó enviar mensaje suplantando a ${requestedSenderId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes enviar mensajes suplantando la identidad de otro usuario.' });
+  }
+  const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
+  const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
   if (!senderId || !recipientId || !content || !content.trim()) {
     return res.status(400).json({ error: 'Remitente, destinatario y contenido requeridos.' });
   }
@@ -32469,17 +34470,28 @@ app.post('/api/market/messages', async (req, res) => {
   res.json({ success: true, message: msg });
 });
 
-app.post('/api/market/messages/send-manual-invoice', async (req, res) => {
+app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
-    senderId,
-    recipientId,
+    senderId: rawSenderId,
+    recipientId: rawRecipientId,
     concept,
     items: rawItems,
     discountAmount: rawDiscount,
     transportCost: rawTransport,
     insuranceFee: rawInsurance,
     orderId
-  } = req.body;
+  } = req.body || {};
+
+  const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
+    return res.status(403).json({ error: 'Acceso denegado: no puedes emitir facturas manuales suplantando a otro usuario.' });
+  }
+  const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
+  const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
 
   if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Emisor y receptor requeridos.' });
@@ -32556,6 +34568,13 @@ app.post('/api/market/messages/send-manual-invoice', async (req, res) => {
       }
     }
     if (linkedOrder) {
+      const isOrderSeller = linkedOrder.sellerId === senderId;
+      const isOrderBuyerMatch = linkedOrder.studentId === recipientId;
+      if (authUser.role !== 'teacher' && (!isOrderSeller || !isOrderBuyerMatch)) {
+        return res.status(403).json({
+          error: 'Acceso denegado: solo el vendedor del pedido vinculado puede emitir o modificar su factura.'
+        });
+      }
       if (!linkedOrder.invoicedAt && dbPool) {
         try {
           const pgRes = await safeDbQuery('SELECT invoiced_at, invoice_number FROM materias_primas_pedidos WHERE id = $1', [linkedOrder.id]);
@@ -32735,9 +34754,13 @@ app.post('/api/market/messages/send-manual-invoice', async (req, res) => {
   });
 });
 
-app.post('/api/market/messages/sign-promissory-note', async (req, res) => {
+app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
-    senderId,
+    senderId: rawSenderId,
     recipientId,
     amount: rawAmount,
     dueDate: rawDueDate,
@@ -32750,8 +34773,20 @@ app.post('/api/market/messages/sign-promissory-note', async (req, res) => {
     linkedInvoiceNumber,
     issuerNif: rawIssuerNif,
     beneficiaryNif: rawBeneficiaryNif
-  } = req.body;
+  } = req.body || {};
 
+  const requestedSenderId = rawSenderId !== undefined && rawSenderId !== null ? String(rawSenderId).trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedSenderId &&
+    requestedSenderId !== authUser.id &&
+    (!authUser.username || requestedSenderId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó firmar pagaré como ${requestedSenderId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes firmar ni emitir pagarés en nombre de otra empresa.' });
+  }
+
+  const senderId = authUser.role === 'teacher' ? requestedSenderId : authUser.id;
   if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Emisor (firmante/comprador) y receptor (tomador/vendedor) requeridos.' });
   }
@@ -32797,13 +34832,21 @@ app.post('/api/market/messages/sign-promissory-note', async (req, res) => {
     if (dbPool) {
       return await withPostgresTransaction(async (client) => {
         // 1. Obtener emisor y receptor desde PostgreSQL
-        const senderRes = await client.query(
-          `SELECT id, alumno, saldo, usuario, role, account_number, level
-           FROM cuentas
-           WHERE id = $1 OR usuario = $1 OR alumno = $1
-           LIMIT 1`,
-          [senderId]
-        );
+        const senderRes = authUser.role === 'teacher'
+          ? await client.query(
+              `SELECT id, alumno, saldo, usuario, role, account_number, level
+               FROM cuentas
+               WHERE id = $1 OR usuario = $1 OR alumno = $1
+               LIMIT 1`,
+              [senderId]
+            )
+          : await client.query(
+              `SELECT id, alumno, saldo, usuario, role, account_number, level
+               FROM cuentas
+               WHERE id = $1
+               LIMIT 1`,
+              [senderId]
+            );
         const recipientRes = await client.query(
           `SELECT id, alumno, saldo, usuario, role, account_number, level
            FROM cuentas
@@ -33139,8 +35182,25 @@ app.post('/api/market/messages/sign-promissory-note', async (req, res) => {
 });
 
 // Endpoint for beneficiary/vendor to discount a promissory note early at bank
-app.post('/api/market/messages/discount-promissory-note', async (req, res) => {
-  const { messageId, beneficiaryId, noteNumber } = req.body;
+app.post('/api/market/messages/discount-promissory-note', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { messageId, beneficiaryId: rawBeneficiaryId, noteNumber } = req.body || {};
+  const requestedBeneficiaryId = rawBeneficiaryId !== undefined && rawBeneficiaryId !== null ? String(rawBeneficiaryId).trim() : '';
+
+  if (
+    authUser.role !== 'teacher' &&
+    requestedBeneficiaryId &&
+    requestedBeneficiaryId !== authUser.id &&
+    (!authUser.username || requestedBeneficiaryId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó descontar pagaré en nombre de ${requestedBeneficiaryId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes descontar pagarés en nombre de otro usuario.' });
+  }
+
+  const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }
@@ -33203,29 +35263,38 @@ app.post('/api/market/messages/discount-promissory-note', async (req, res) => {
           throw err;
         }
 
-        // PASO 4: Autorización
+        // PASO 4: Autorización basada exclusivamente en identidad verificada (req.authUser)
         let requesterUser: any = null;
         if (beneficiaryId) {
-          const reqRes = await client.query(
-            `SELECT id, alumno, saldo, usuario, role, account_number, level
-             FROM cuentas
-             WHERE id = $1 OR usuario = $1 OR alumno = $1
-             LIMIT 1`,
-            [beneficiaryId]
-          );
+          const reqRes = authUser.role === 'teacher'
+            ? await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1 OR usuario = $1 OR alumno = $1
+                 LIMIT 1`,
+                [beneficiaryId]
+              )
+            : await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1
+                 LIMIT 1`,
+                [authUser.id]
+              );
           if (reqRes && reqRes.rows.length > 0) {
             requesterUser = reqRes.rows[0];
           }
         }
 
-        const isTeacher = requesterUser?.role === 'teacher' || 
-                          requesterUser?.usuario === 'pupdaniel' || 
-                          beneficiaryId === 'pupdaniel';
+        const isTeacher = authUser.role === 'teacher';
 
         const isAuthorized = isTeacher ||
-                             pn.beneficiaryId === beneficiaryId ||
-                             (requesterUser && (pn.beneficiaryId === requesterUser.id || 
-                                                (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === requesterUser.alumno.toLowerCase())));
+                             pn.beneficiaryId === authUser.id ||
+                             (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                             (requesterUser && String(requesterUser.id) === authUser.id && (
+                               pn.beneficiaryId === requesterUser.id ||
+                               (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === String(requesterUser.alumno).toLowerCase())
+                             ));
 
         if (!isAuthorized) {
           const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré (acreedor vendedor) puede solicitar el descuento bancario.');
@@ -33505,23 +35574,29 @@ app.post('/api/market/messages/discount-promissory-note', async (req, res) => {
         throw err;
       }
 
-      const beneficiary = (db.users || []).find(u => 
-        u.id === beneficiaryId || 
-        u.username === beneficiaryId || 
-        u.name === beneficiaryId ||
-        u.id === pn.beneficiaryId
-      );
-      const isTeacher = beneficiary?.role === 'teacher' || beneficiary?.username === 'pupdaniel' || beneficiaryId === 'pupdaniel';
-      const isAuthorized = isTeacher || 
-                           pn.beneficiaryId === beneficiaryId || 
-                           (beneficiary && pn.beneficiaryId === beneficiary.id) ||
-                           (beneficiary && pn.beneficiaryName && beneficiary.name && pn.beneficiaryName.toLowerCase() === beneficiary.name.toLowerCase());
+      const requester = authUser.role === 'teacher'
+        ? (db.users || []).find(u => u.id === beneficiaryId || u.username === beneficiaryId || u.name === beneficiaryId)
+        : (db.users || []).find(u => u.id === authUser.id);
+
+      const isTeacher = authUser.role === 'teacher';
+      const isAuthorized = isTeacher ||
+                           pn.beneficiaryId === authUser.id ||
+                           (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                           (requester && requester.id === authUser.id && (
+                             pn.beneficiaryId === requester.id ||
+                             (pn.beneficiaryName && requester.name && pn.beneficiaryName.toLowerCase() === requester.name.toLowerCase())
+                           ));
 
       if (!isAuthorized) {
         const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré (acreedor vendedor) puede solicitar el descuento bancario.');
         err.statusCode = 403;
         throw err;
       }
+
+      const beneficiary = (db.users || []).find(u =>
+        u.id === pn.beneficiaryId ||
+        (pn.beneficiaryName && u.name && pn.beneficiaryName.toLowerCase() === u.name.toLowerCase())
+      ) || requester;
 
       let payer = (db.users || []).find(u => u.id === pn.issuerId);
       if (!payer) {
@@ -33683,7 +35758,24 @@ app.post('/api/market/messages/discount-promissory-note', async (req, res) => {
 
 // Endpoint for beneficiary/vendor to place a promissory note in bank collection management (gestión de cobro)
 const handleCollectionManagementPromissoryNote = async (req: express.Request, res: express.Response) => {
-  const { messageId, beneficiaryId, noteNumber } = req.body;
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { messageId, beneficiaryId: rawBeneficiaryId, noteNumber } = req.body || {};
+  const requestedBeneficiaryId = rawBeneficiaryId !== undefined && rawBeneficiaryId !== null ? String(rawBeneficiaryId).trim() : '';
+
+  if (
+    authUser.role !== 'teacher' &&
+    requestedBeneficiaryId &&
+    requestedBeneficiaryId !== authUser.id &&
+    (!authUser.username || requestedBeneficiaryId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó enviar a gestión de cobro un pagaré en nombre de ${requestedBeneficiaryId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes gestionar pagarés en nombre de otro usuario.' });
+  }
+
+  const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }
@@ -33748,29 +35840,38 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
           throw err;
         }
 
-        // PASO 3: Autorización del solicitante
+        // PASO 3: Autorización del solicitante basada exclusivamente en req.authUser
         let requesterUser: any = null;
         if (beneficiaryId) {
-          const reqRes = await client.query(
-            `SELECT id, alumno, saldo, usuario, role, account_number, level
-             FROM cuentas
-             WHERE id = $1 OR usuario = $1 OR alumno = $1
-             LIMIT 1`,
-            [beneficiaryId]
-          );
+          const reqRes = authUser.role === 'teacher'
+            ? await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1 OR usuario = $1 OR alumno = $1
+                 LIMIT 1`,
+                [beneficiaryId]
+              )
+            : await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1
+                 LIMIT 1`,
+                [authUser.id]
+              );
           if (reqRes && reqRes.rows.length > 0) {
             requesterUser = reqRes.rows[0];
           }
         }
 
-        const isTeacher = requesterUser?.role === 'teacher' || 
-                          requesterUser?.usuario === 'pupdaniel' || 
-                          beneficiaryId === 'pupdaniel';
+        const isTeacher = authUser.role === 'teacher';
 
-        const isAuthorized = isTeacher || 
-                             pn.beneficiaryId === beneficiaryId || 
-                             (requesterUser && (pn.beneficiaryId === requesterUser.id || 
-                                                (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === requesterUser.alumno.toLowerCase())));
+        const isAuthorized = isTeacher ||
+                             pn.beneficiaryId === authUser.id ||
+                             (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                             (requesterUser && String(requesterUser.id) === authUser.id && (
+                               pn.beneficiaryId === requesterUser.id ||
+                               (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === String(requesterUser.alumno).toLowerCase())
+                             ));
 
         if (!isAuthorized) {
           const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré (acreedor vendedor) puede solicitar la gestión de cobro bancario.');
@@ -34033,23 +36134,28 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
         throw err;
       }
 
-      const beneficiary = (db.users || []).find(u => 
-        u.id === beneficiaryId || 
-        u.username === beneficiaryId || 
-        u.name === beneficiaryId ||
-        u.id === pn.beneficiaryId
-      );
-      const isTeacher = beneficiary?.role === 'teacher' || beneficiary?.username === 'pupdaniel' || beneficiaryId === 'pupdaniel';
-      const isAuthorized = isTeacher || 
-                           pn.beneficiaryId === beneficiaryId || 
-                           (beneficiary && pn.beneficiaryId === beneficiary.id) ||
-                           (beneficiary && pn.beneficiaryName && beneficiary.name && pn.beneficiaryName.toLowerCase() === beneficiary.name.toLowerCase());
+      const requester = authUser.role === 'teacher'
+        ? (db.users || []).find(u => u.id === beneficiaryId || u.username === beneficiaryId || u.name === beneficiaryId)
+        : (db.users || []).find(u => u.id === authUser.id);
+      const isTeacher = authUser.role === 'teacher';
+      const isAuthorized = isTeacher ||
+                           pn.beneficiaryId === authUser.id ||
+                           (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                           (requester && requester.id === authUser.id && (
+                             pn.beneficiaryId === requester.id ||
+                             (pn.beneficiaryName && requester.name && pn.beneficiaryName.toLowerCase() === requester.name.toLowerCase())
+                           ));
 
       if (!isAuthorized) {
         const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré (acreedor vendedor) puede solicitar la gestión de cobro bancario.');
         err.statusCode = 403;
         throw err;
       }
+
+      const beneficiary = (db.users || []).find(u =>
+        u.id === pn.beneficiaryId ||
+        (pn.beneficiaryName && u.name && pn.beneficiaryName.toLowerCase() === u.name.toLowerCase())
+      ) || requester;
 
       let payer = (db.users || []).find(u => u.id === pn.issuerId);
       if (!payer) {
@@ -34195,12 +36301,29 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
   }
 };
 
-app.post('/api/market/messages/collection-management-promissory-note', handleCollectionManagementPromissoryNote);
-app.post('/api/market/messages/request-promissory-note-collection', handleCollectionManagementPromissoryNote);
+app.post('/api/market/messages/collection-management-promissory-note', requireAuth, handleCollectionManagementPromissoryNote);
+app.post('/api/market/messages/request-promissory-note-collection', requireAuth, handleCollectionManagementPromissoryNote);
 
 // Endpoint for beneficiary/vendor to collect/cash a promissory note at bank on or after due date
-app.post('/api/market/messages/collect-promissory-note', async (req, res) => {
-  const { messageId, beneficiaryId, noteNumber } = req.body;
+app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { messageId, beneficiaryId: rawBeneficiaryId, noteNumber } = req.body || {};
+  const requestedBeneficiaryId = rawBeneficiaryId !== undefined && rawBeneficiaryId !== null ? String(rawBeneficiaryId).trim() : '';
+
+  if (
+    authUser.role !== 'teacher' &&
+    requestedBeneficiaryId &&
+    requestedBeneficiaryId !== authUser.id &&
+    (!authUser.username || requestedBeneficiaryId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó cobrar pagaré en nombre de ${requestedBeneficiaryId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes presentar al cobro pagarés en nombre de otro usuario.' });
+  }
+
+  const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }
@@ -34263,29 +36386,38 @@ app.post('/api/market/messages/collect-promissory-note', async (req, res) => {
           throw err;
         }
 
-        // PASO 3: Autorización del solicitante
+        // PASO 3: Autorización del solicitante basada exclusivamente en req.authUser
         let requesterUser: any = null;
         if (beneficiaryId) {
-          const reqRes = await client.query(
-            `SELECT id, alumno, saldo, usuario, role, account_number, level
-             FROM cuentas
-             WHERE id = $1 OR usuario = $1 OR alumno = $1
-             LIMIT 1`,
-            [beneficiaryId]
-          );
+          const reqRes = authUser.role === 'teacher'
+            ? await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1 OR usuario = $1 OR alumno = $1
+                 LIMIT 1`,
+                [beneficiaryId]
+              )
+            : await client.query(
+                `SELECT id, alumno, saldo, usuario, role, account_number, level
+                 FROM cuentas
+                 WHERE id = $1
+                 LIMIT 1`,
+                [authUser.id]
+              );
           if (reqRes && reqRes.rows.length > 0) {
             requesterUser = reqRes.rows[0];
           }
         }
 
-        const isTeacher = requesterUser?.role === 'teacher' || 
-                          requesterUser?.usuario === 'pupdaniel' || 
-                          beneficiaryId === 'pupdaniel';
+        const isTeacher = authUser.role === 'teacher';
 
-        const isAuthorized = isTeacher || 
-                             pn.beneficiaryId === beneficiaryId || 
-                             (requesterUser && (pn.beneficiaryId === requesterUser.id || 
-                                                (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === requesterUser.alumno.toLowerCase())));
+        const isAuthorized = isTeacher ||
+                             pn.beneficiaryId === authUser.id ||
+                             (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                             (requesterUser && String(requesterUser.id) === authUser.id && (
+                               pn.beneficiaryId === requesterUser.id ||
+                               (pn.beneficiaryName && requesterUser.alumno && pn.beneficiaryName.toLowerCase() === String(requesterUser.alumno).toLowerCase())
+                             ));
 
         if (!isAuthorized) {
           const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré puede presentar el pagaré al cobro.');
@@ -34706,23 +36838,28 @@ app.post('/api/market/messages/collect-promissory-note', async (req, res) => {
         throw err;
       }
 
-      const beneficiary = (db.users || []).find(u => 
-        u.id === beneficiaryId || 
-        u.username === beneficiaryId || 
-        u.name === beneficiaryId ||
-        u.id === pn.beneficiaryId
-      );
-      const isTeacher = beneficiary?.role === 'teacher' || beneficiary?.username === 'pupdaniel' || beneficiaryId === 'pupdaniel';
-      const isAuthorized = isTeacher || 
-                           pn.beneficiaryId === beneficiaryId || 
-                           (beneficiary && pn.beneficiaryId === beneficiary.id) ||
-                           (beneficiary && pn.beneficiaryName && beneficiary.name && pn.beneficiaryName.toLowerCase() === beneficiary.name.toLowerCase());
+      const requester = authUser.role === 'teacher'
+        ? (db.users || []).find(u => u.id === beneficiaryId || u.username === beneficiaryId || u.name === beneficiaryId)
+        : (db.users || []).find(u => u.id === authUser.id);
+      const isTeacher = authUser.role === 'teacher';
+      const isAuthorized = isTeacher ||
+                           pn.beneficiaryId === authUser.id ||
+                           (Boolean(authUser.username) && pn.beneficiaryId === authUser.username) ||
+                           (requester && requester.id === authUser.id && (
+                             pn.beneficiaryId === requester.id ||
+                             (pn.beneficiaryName && requester.name && pn.beneficiaryName.toLowerCase() === requester.name.toLowerCase())
+                           ));
 
       if (!isAuthorized) {
         const err: any = new Error('Solo la empresa tomadora/beneficiaria del pagaré puede presentar el pagaré al cobro.');
         err.statusCode = 403;
         throw err;
       }
+
+      const beneficiary = (db.users || []).find(u =>
+        u.id === pn.beneficiaryId ||
+        (pn.beneficiaryName && u.name && pn.beneficiaryName.toLowerCase() === u.name.toLowerCase())
+      ) || requester;
 
       const now = new Date();
       const todayUtc = now.toISOString().slice(0, 10);
@@ -34869,8 +37006,17 @@ app.post('/api/market/messages/collect-promissory-note', async (req, res) => {
   }
 });
 
-app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentId'], async (req, res) => {
-  const studentId = req.params.studentId || (req.query.studentId as string);
+app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentId'], requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.params.studentId || (req.query.studentId as string) || '').trim();
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar el inventario de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar el inventario de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId) {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
@@ -34934,8 +37080,18 @@ app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentI
   }
 });
 
-app.post('/api/raw-materials/rod-production-mode', async (req, res) => {
-  const { studentId, mode } = req.body;
+app.post('/api/raw-materials/rod-production-mode', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { studentId: rawStudentId, mode } = req.body || {};
+  const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó modificar el modo de producción de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes modificar el modo de producción de otro alumno.' });
+  }
+  const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
   if (!studentId || !mode) {
     return res.status(400).json({ error: 'studentId y mode son requeridos' });
   }
@@ -35010,39 +37166,83 @@ function addBusinessDays(startDate: Date, days: number): Date {
 }
 
 // Get all lawsuits for a user (or all if teacher/judge)
-app.get('/api/court/lawsuits', (req, res) => {
-  const { userId } = req.query;
+app.get('/api/court/lawsuits', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedUserId &&
+    requestedUserId !== authUser.id &&
+    (!authUser.username || requestedUserId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó consultar expedientes judiciales de ${requestedUserId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los procedimientos judiciales de otro usuario.' });
+  }
+
   const db = readDb();
   if (!db.courtLawsuits) db.courtLawsuits = [];
 
-  if (!userId) {
-    return res.json({ success: true, lawsuits: db.courtLawsuits });
-  }
+  if (authUser.role === 'teacher') {
+    if (!requestedUserId) {
+      return res.json({ success: true, lawsuits: db.courtLawsuits });
+    }
 
-  const user = db.users.find(u => u.id === userId);
-  if (!user) {
-    return res.status(404).json({ error: 'Usuario no encontrado' });
-  }
+    const user = db.users.find(u => u.id === requestedUserId);
+    const isJudgeTarget = user
+      ? (
+          user.role === 'teacher' ||
+          user.username?.toLowerCase() === 'pupdaniel' ||
+          user.id === 'pupdaniel' ||
+          user.id.toLowerCase().includes('pupdaniel')
+        )
+      : (
+          requestedUserId === authUser.id ||
+          requestedUserId === 'profesor-1' ||
+          requestedUserId === 'pupdaniel' ||
+          requestedUserId.toLowerCase().includes('pupdaniel')
+        );
 
-  const isJudge = user.role === 'teacher' || 
-                  user.username?.toLowerCase() === 'pupdaniel' || 
-                  user.id === 'pupdaniel' || 
-                  user.id.toLowerCase().includes('pupdaniel');
+    if (!user && !isJudgeTarget) {
+      return res.status(404).json({ error: 'Usuario no encontrado' });
+    }
 
-  if (isJudge) {
-    return res.json({ success: true, lawsuits: db.courtLawsuits });
+    if (isJudgeTarget) {
+      return res.json({ success: true, lawsuits: db.courtLawsuits });
+    }
+
+    const targetLawsuits = db.courtLawsuits.filter(
+      l => l.plaintiffId === requestedUserId || l.defendantId === requestedUserId
+    );
+    return res.json({ success: true, lawsuits: targetLawsuits });
   }
 
   const userLawsuits = db.courtLawsuits.filter(
-    l => l.plaintiffId === userId || l.defendantId === userId
+    l => l.plaintiffId === authUser.id || l.defendantId === authUser.id
   );
 
-  res.json({ success: true, lawsuits: userLawsuits });
+  return res.json({ success: true, lawsuits: userLawsuits });
 });
 
 // Get unpaid/overdue promissory notes for a user to make cambiario claim easy
-app.get('/api/court/unpaid-notes', (req, res) => {
-  const { userId } = req.query;
+app.get('/api/court/unpaid-notes', requireAuth, (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedUserId &&
+    requestedUserId !== authUser.id &&
+    (!authUser.username || requestedUserId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó consultar pagarés impagados de ${requestedUserId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los pagarés impagados de otro usuario.' });
+  }
+  const userId = authUser.role === 'teacher' ? requestedUserId : authUser.id;
   if (!userId) {
     return res.status(400).json({ error: 'userId es requerido' });
   }
@@ -35056,7 +37256,8 @@ app.get('/api/court/unpaid-notes', (req, res) => {
   db.marketMessages.forEach(msg => {
     if (msg.type === 'promissory_note' && msg.promissoryNoteData) {
       const pn = msg.promissoryNoteData;
-      if (pn.beneficiaryId === userId) {
+      const matchesUser = pn.beneficiaryId === userId || (authUser.role !== 'teacher' && Boolean(authUser.username) && pn.beneficiaryId === authUser.username);
+      if (matchesUser) {
         const isOverdue = (pn.dueDate || '').slice(0, 10) <= todayStr;
         if (pn.status === 'impagado' || (pn.status === 'pendiente' && isOverdue)) {
           eligibleNotes.push(pn);
@@ -35069,11 +37270,15 @@ app.get('/api/court/unpaid-notes', (req, res) => {
 });
 
 // File a new lawsuit (Demanda ordinaria o Cambiaria)
-app.post('/api/court/lawsuits', async (req, res) => {
+app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const {
     type,
     subtype,
-    plaintiffId,
+    plaintiffId: rawPlaintiffId,
     defendantId,
     claimedAmount,
     goodsDescription,
@@ -35086,7 +37291,20 @@ app.post('/api/court/lawsuits', async (req, res) => {
     relatedOrderId,
     promissoryNoteNumber,
     promissoryNoteId
-  } = req.body;
+  } = req.body || {};
+
+  const requestedPlaintiffId = rawPlaintiffId !== undefined && rawPlaintiffId !== null ? String(rawPlaintiffId).trim() : '';
+  if (
+    authUser.role !== 'teacher' &&
+    requestedPlaintiffId &&
+    requestedPlaintiffId !== authUser.id &&
+    (!authUser.username || requestedPlaintiffId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó interponer demanda judicial suplantando a ${requestedPlaintiffId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes presentar demandas judiciales suplantando la identidad de otro usuario.' });
+  }
+
+  const plaintiffId = authUser.role === 'teacher' ? (requestedPlaintiffId || authUser.id) : authUser.id;
 
   if (!type || !subtype || !plaintiffId || !defendantId || !claimedAmount || !facts || !goodsDescription) {
     return res.status(400).json({ error: 'Faltan campos obligatorios para formalizar el escrito de demanda.' });
@@ -35127,6 +37345,46 @@ app.post('/api/court/lawsuits', async (req, res) => {
   if (!plaintiff) return res.status(404).json({ error: 'Demandante no encontrado en el sistema.' });
   if (!defendant) return res.status(404).json({ error: 'Demandado no encontrado en el sistema.' });
 
+  if (plaintiff.id === defendant.id) {
+    return res.status(400).json({ error: 'No puedes interponer una demanda judicial contra tu propia empresa.' });
+  }
+
+  let promissoryNoteData: PromissoryNoteData | undefined;
+  if (type === 'cambiaria' && (promissoryNoteNumber || promissoryNoteId)) {
+    const noteMsg = db.marketMessages?.find(
+      m =>
+        m.type === 'promissory_note' &&
+        (
+          (promissoryNoteNumber && m.promissoryNoteData?.promissoryNoteNumber === promissoryNoteNumber) ||
+          (promissoryNoteId && (m.id === promissoryNoteId || m.promissoryNoteData?.id === promissoryNoteId))
+        )
+    );
+    if (noteMsg && noteMsg.promissoryNoteData) {
+      const pn = noteMsg.promissoryNoteData;
+      const isBeneficiary =
+        pn.beneficiaryId === plaintiff.id ||
+        (Boolean(plaintiff.username) && pn.beneficiaryId?.toLowerCase() === plaintiff.username.toLowerCase());
+      if (authUser.role !== 'teacher' && !isBeneficiary) {
+        console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pagaré ajeno ${pn.promissoryNoteNumber} en demanda`);
+        return res.status(403).json({ error: 'Acceso denegado: no puedes presentar una demanda cambiaria sobre un pagaré del que no eres beneficiario.' });
+      }
+      promissoryNoteData = pn;
+    }
+  }
+
+  if (relatedOrderId && Array.isArray(db.rawMaterialOrders)) {
+    const linkedOrder = db.rawMaterialOrders.find(o => o.id === relatedOrderId);
+    if (
+      linkedOrder &&
+      authUser.role !== 'teacher' &&
+      linkedOrder.studentId !== plaintiff.id &&
+      linkedOrder.sellerId !== plaintiff.id
+    ) {
+      console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pedido ajeno ${relatedOrderId} en demanda`);
+      return res.status(403).json({ error: 'Acceso denegado: no puedes vincular un pedido comercial en el que no participas.' });
+    }
+  }
+
   // Calculate interest and costs (30% in juicio cambiario per Art. 821 LEC, or standard legal interest 5% in ordinaria)
   const interestAndCostsAmount = type === 'cambiaria' 
     ? Number((numAmount * 0.30).toFixed(2)) 
@@ -35161,16 +37419,6 @@ app.post('/api/court/lawsuits', async (req, res) => {
         concept: feeConcept,
         timestamp: now.toISOString()
       };
-
-      let promissoryNoteData: PromissoryNoteData | undefined;
-      if (type === 'cambiaria' && promissoryNoteNumber) {
-        const noteMsg = db.marketMessages?.find(
-          m => m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === promissoryNoteNumber
-        );
-        if (noteMsg && noteMsg.promissoryNoteData) {
-          promissoryNoteData = noteMsg.promissoryNoteData;
-        }
-      }
 
       const lawsuit: CourtLawsuit = {
         id: generateId('dem'),
@@ -35321,9 +37569,13 @@ app.post('/api/court/lawsuits', async (req, res) => {
 });
 
 // Teacher / Judge: Auto de admisión a trámite o Inadmisión de Demanda
-app.post('/api/court/lawsuits/:id/judge-admission', async (req, res) => {
+app.post('/api/court/lawsuits/:id/judge-admission', requireTeacher, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || authUser.role !== 'teacher') {
+    return res.status(403).json({ error: 'Acceso denegado: solo el profesor o magistrado-juez puede admitir o inadmitir demandas.' });
+  }
   const { id } = req.params;
-  const { admission, notes, judgeId } = req.body;
+  const { admission, notes, judgeId } = req.body || {};
 
   if (!admission || (admission !== 'admitir' && admission !== 'rechazar')) {
     return res.status(400).json({ error: 'admission debe ser "admitir" o "rechazar"' });
@@ -35618,9 +37870,13 @@ app.post('/api/court/lawsuits/:id/judge-admission', async (req, res) => {
 });
 
 // Teacher / Judge: Embargo Preventivo Cautelar (Juicio Cambiario - Art. 821 LEC)
-app.post('/api/court/lawsuits/:id/preventative-embargo', async (req, res) => {
+app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || authUser.role !== 'teacher') {
+    return res.status(403).json({ error: 'Acceso denegado: solo el profesor o magistrado-juez puede decretar embargos preventivos.' });
+  }
   const { id } = req.params;
-  const { notes, judgeId } = req.body;
+  const { notes, judgeId } = req.body || {};
 
   const db = readDb();
   if (!db.courtLawsuits) db.courtLawsuits = [];
@@ -35759,10 +38015,26 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', async (req, res) => {
 });
 
 // Settle / Pay lawsuit voluntarily in court (Allanamiento procesal y consignación)
-app.post('/api/court/lawsuits/:id/pay-settle', async (req, res) => {
+app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { payerId } = req.body;
+  const { payerId: rawPayerId } = req.body || {};
+  const requestedPayerId = rawPayerId !== undefined && rawPayerId !== null ? String(rawPayerId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedPayerId &&
+    requestedPayerId !== authUser.id &&
+    (!authUser.username || requestedPayerId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.4] Usuario ${authUser.id} intentó allanar/pagar demanda ${id} en nombre de ${requestedPayerId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes consignar pagos judiciales en nombre de otro usuario.' });
+  }
+
+  const payerId = authUser.role === 'teacher' ? requestedPayerId : authUser.id;
   if (!payerId) {
     return res.status(400).json({ error: 'payerId es requerido' });
   }
@@ -35957,10 +38229,26 @@ app.post('/api/court/lawsuits/:id/pay-settle', async (req, res) => {
 });
 
 // Defendant response / contestación a la demanda (LEC)
-app.post('/api/court/lawsuits/:id/defendant-answer', async (req, res) => {
+app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
   const { id } = req.params;
-  const { defendantId, answerType, facts, attachments } = req.body;
+  const { defendantId: rawDefendantId, answerType, facts, attachments } = req.body || {};
+  const requestedDefendantId = rawDefendantId !== undefined && rawDefendantId !== null ? String(rawDefendantId).trim() : '';
 
+  if (
+    authUser.role !== 'teacher' &&
+    requestedDefendantId &&
+    requestedDefendantId !== authUser.id &&
+    (!authUser.username || requestedDefendantId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó contestar la demanda ${id} en nombre de ${requestedDefendantId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no puedes formular contestación o alegaciones procesales en nombre de otro usuario.' });
+  }
+
+  const defendantId = authUser.role === 'teacher' ? requestedDefendantId : authUser.id;
   if (!defendantId) {
     return res.status(400).json({ error: 'defendantId es requerido' });
   }
@@ -35970,22 +38258,7 @@ app.post('/api/court/lawsuits/:id/defendant-answer', async (req, res) => {
   }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `court_defendant_answer_${id}_${answerType}_${Math.floor(Date.now() / 4000)}`;
-
-  // Early check: si la operación ya se completó con esta clave de idempotencia, retornar la respuesta guardada
-  if (dbPool && rawIdemKey) {
-    try {
-      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [idemKey]);
-      if (existing && existing.rows && existing.rows.length > 0) {
-        const resp = existing.rows[0].respuesta;
-        if (resp && resp.__status !== 'pending') {
-          return res.status(200).json(resp);
-        }
-      }
-    } catch (e) {
-      // Continuar ejecución normal
-    }
-  }
+  const idemKey = rawIdemKey || `court_defendant_answer_${id}_${defendantId}_${answerType}_${Math.floor(Date.now() / 4000)}`;
 
   // Validate attachments: strictly PDF files only
   const validAttachments: CourtAttachment[] = [];
@@ -36080,6 +38353,21 @@ app.post('/api/court/lawsuits/:id/defendant-answer', async (req, res) => {
 
   if (lawsuit.defendantId !== defendantId) {
     return res.status(403).json({ error: 'Solo la parte demandada de estos autos puede formular contestación o alegaciones.' });
+  }
+
+  // Early check after ownership verification: si la operación ya se completó con esta clave de idempotencia, retornar la respuesta guardada
+  if (dbPool && rawIdemKey) {
+    try {
+      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [idemKey]);
+      if (existing && existing.rows && existing.rows.length > 0) {
+        const resp = existing.rows[0].respuesta;
+        if (resp && resp.__status !== 'pending') {
+          return res.status(200).json(resp);
+        }
+      }
+    } catch (e) {
+      // Continuar ejecución normal
+    }
   }
 
   const lawsuitStatusStr = lawsuit.status as string;
@@ -36724,9 +39012,13 @@ app.post('/api/court/lawsuits/:id/defendant-answer', async (req, res) => {
 });
 
 // Judge / Teacher ruling (Sentencia judicial o decreto de ejecución forzosa)
-app.post('/api/court/lawsuits/:id/judge-ruling', async (req, res) => {
+app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || authUser.role !== 'teacher') {
+    return res.status(403).json({ error: 'Acceso denegado: solo el profesor o magistrado-juez puede dictar sentencias judiciales.' });
+  }
   const { id } = req.params;
-  const { ruling, comments, judgeId } = req.body;
+  const { ruling, comments, judgeId } = req.body || {};
 
   if (!ruling || (ruling !== 'estimatoria' && ruling !== 'desestimatoria')) {
     return res.status(400).json({ error: 'ruling debe ser "estimatoria" o "desestimatoria"' });
@@ -37313,7 +39605,63 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // ---------------- VITE MIDDLEWARE / FRONTEND SERVING ----------------
 
+let periodicWorkersInterval: NodeJS.Timeout | null = null;
+let automatedWorkersStarted = false;
+let isPeriodicWorkerTickRunning = false;
+let serverStartupStarted = false;
+
+async function runAutomatedWorkersCycle(source: 'startup' | 'periodic') {
+  if (!isServerReady || isServerInitializing || serverInitError) {
+    return;
+  }
+  try {
+    const currentDb = readDb();
+    await checkAndProcessAutomatedPayrollAndTaxes(currentDb);
+    await checkAndProcessAutomatedElectricity(currentDb);
+    await checkAndProcessAutomatedTelecom(currentDb);
+    await processStudentAutomaticPayments(currentDb);
+  } catch (e) {
+    console.error(
+      `[${source === 'startup' ? 'Startup' : 'Periodic'} Automated Processing Error]`,
+      sanitizeDbErrorMessage(e)
+    );
+  }
+}
+
+function startAutomatedWorkersOnce() {
+  if (automatedWorkersStarted || periodicWorkersInterval !== null) {
+    return;
+  }
+  if (!isServerReady || isServerInitializing || serverInitError) {
+    return;
+  }
+  automatedWorkersStarted = true;
+
+  // Initial execution strictly after successful initialization and recovery
+  void runAutomatedWorkersCycle('startup');
+
+  // Periodic check every 15 minutes for automated bills and obligations
+  periodicWorkersInterval = setInterval(async () => {
+    if (isPeriodicWorkerTickRunning || !isServerReady || isServerInitializing || serverInitError) {
+      return;
+    }
+    isPeriodicWorkerTickRunning = true;
+    try {
+      await runAutomatedWorkersCycle('periodic');
+    } finally {
+      isPeriodicWorkerTickRunning = false;
+    }
+  }, 15 * 60 * 1000);
+}
+
 async function startServer() {
+  if (serverStartupStarted) {
+    return;
+  }
+  serverStartupStarted = true;
+  isServerReady = false;
+  isServerInitializing = true;
+
   // Serve static assets from public/ folder directly via Express
   const publicPath = path.join(process.cwd(), 'public');
   app.use('/images', express.static(path.join(publicPath, 'images')));
@@ -37335,59 +39683,42 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Banco Escolar] Servidor corriendo y listo para recibir peticiones en http://localhost:${PORT}`);
+    console.log(`[Banco Escolar] Servidor escuchando en http://localhost:${PORT} (esperando inicialización y recuperación desde Supabase; peticiones API bloqueadas con HTTP 503).`);
   });
 
-  // Background initialization of database tables and automatic payments
-  (async () => {
-    console.log('[Banco Escolar] Iniciando secuencia de arranque y restauración...');
-    try {
-      const tableInitRes = await initSupabaseTables();
-      if (!tableInitRes.success) {
-        console.error('[Supabase Table Init Warning/Error]:', tableInitRes.error);
-      }
-
-      console.log('[Banco Escolar] Restaurando datos desde Supabase antes de aceptar peticiones...');
-      const restoreRes = await restoreFromSupabase();
-      console.log(`[Banco Escolar] Restauración inicial completada con éxito. Cuentas: ${restoreRes.restoredUsers}, Movimientos: ${restoreRes.restoredMovements}`);
-      isServerReady = true;
-      console.log('[Banco Escolar] Base de datos restaurada y servidor 100% operativo para peticiones.');
-    } catch (err: any) {
-      const errorMsg = err?.message || String(err);
-      console.error('[Banco Escolar] Error crítico al inicializar/restaurar desde Supabase:', errorMsg);
-      serverInitError = errorMsg;
-      isServerReady = true;
+  // Sequential initialization of database tables and data recovery before opening normal API traffic or starting workers
+  console.log('[Banco Escolar] Iniciando secuencia de arranque y restauración...');
+  try {
+    if (!dbPool) {
+      throw new Error(serverInitError || 'El pool de PostgreSQL/Supabase no se ha podido inicializar.');
     }
 
-    try {
-      const startupDb = readDb();
-      await checkAndProcessAutomatedPayrollAndTaxes(startupDb);
-      await checkAndProcessAutomatedElectricity(startupDb);
-      await checkAndProcessAutomatedTelecom(startupDb);
-      await processStudentAutomaticPayments(startupDb);
-    } catch (e) {
-      console.error('[Startup Automated Payments Error]', e);
+    const tableInitRes = await initSupabaseTables();
+    if (!tableInitRes.success) {
+      throw new Error(sanitizeDbErrorMessage(tableInitRes.error || 'Error al verificar/crear tablas en Supabase.'));
     }
 
-    // Mark server as ready to process API requests
+    console.log('[Banco Escolar] Restaurando datos desde Supabase antes de aceptar peticiones...');
+    const restoreRes = await restoreFromSupabase();
+    console.log(`[Banco Escolar] Restauración inicial completada con éxito. Cuentas: ${restoreRes.restoredUsers}, Movimientos: ${restoreRes.restoredMovements}`);
+
+    if (serverInitError) {
+      throw new Error(serverInitError);
+    }
+
+    serverInitError = null;
+    isServerInitializing = false;
     isServerReady = true;
-    console.log('[Banco Escolar] Base de datos restaurada y servidor 100% operativo.');
-  })().catch(err => {
-    console.error('[Banco Escolar] Error en proceso de arranque en segundo plano:', err);
-  });
+    console.log('[Banco Escolar] Base de datos restaurada y servidor 100% operativo para peticiones.');
 
-  // Periodic check every 15 minutes for automated bills and obligations
-  setInterval(async () => {
-    try {
-      const periodicDb = readDb();
-      await checkAndProcessAutomatedPayrollAndTaxes(periodicDb);
-      await checkAndProcessAutomatedElectricity(periodicDb);
-      await checkAndProcessAutomatedTelecom(periodicDb);
-      await processStudentAutomaticPayments(periodicDb);
-    } catch (e) {
-      console.error('[Periodic Automated Processing Error]', e);
-    }
-  }, 15 * 60 * 1000);
+    startAutomatedWorkersOnce();
+  } catch (err: any) {
+    const errorMsg = sanitizeDbErrorMessage(err);
+    console.error('[Banco Escolar] Error crítico al inicializar/restaurar desde Supabase. El servidor permanecerá no disponible (HTTP 503):', errorMsg);
+    serverInitError = errorMsg;
+    isServerInitializing = false;
+    isServerReady = false;
+  }
 }
 
 startServer();

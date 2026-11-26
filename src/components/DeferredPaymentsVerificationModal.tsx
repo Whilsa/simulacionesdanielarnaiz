@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { User, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface DeferredPaymentsVerificationModalProps {
   currentUser: User;
@@ -34,7 +35,7 @@ export default function DeferredPaymentsVerificationModal({
   const fetchAuditReport = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/student/deferred-payments-audit?studentId=${currentUser.id}`);
+      const res = await authFetch(`/api/student/deferred-payments-audit?studentId=${currentUser.id}`, {}, currentUser.sessionToken);
       if (!res.ok) throw new Error('Error al obtener la auditoría de pagos');
       const data = await res.json();
       if (data.success && data.audit) {
@@ -51,11 +52,11 @@ export default function DeferredPaymentsVerificationModal({
     setVerifying(true);
     setFeedbackMessage(null);
     try {
-      const res = await fetch('/api/student/verify-payments', {
+      const res = await authFetch('/api/student/verify-payments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (data.success && data.audit) {
         setReport(data.audit);

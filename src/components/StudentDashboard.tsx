@@ -16,6 +16,7 @@ import StudentLoanSection from './StudentLoanSection.js';
 import UpcomingPaymentsSection from './UpcomingPaymentsSection.js';
 import DocumentViewerModal from './DocumentViewerModal.js';
 import Footer from './Footer.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface StudentDashboardProps {
   currentUser: User;
@@ -192,7 +193,7 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
 
     setIsChangingPass(true);
     try {
-      const res = await fetch('/api/student/change-password', {
+      const res = await authFetch('/api/student/change-password', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -242,7 +243,16 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     let isMounted = true;
     const fetchClassmatesFallback = async () => {
       try {
-        const usersRes = await fetch('/api/users?role=student');
+        const authHeaders: Record<string, string> = {};
+        if (currentUser.sessionToken) {
+          authHeaders['Authorization'] = `Bearer ${currentUser.sessionToken}`;
+          authHeaders['x-session-token'] = currentUser.sessionToken;
+        }
+        const usersRes = await fetch('/api/users?role=student', { headers: authHeaders });
+        if (usersRes.status === 401) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          return;
+        }
         if (usersRes.ok && usersRes.headers.get('content-type')?.includes('application/json')) {
           const usersData = await usersRes.json();
           if (isMounted && usersData && usersData.users) {
@@ -272,7 +282,7 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     setIsLoadingTransfers(true);
     setTransfersError('');
     try {
-      const res = await fetch(`/api/transfers?userId=${currentUser.id}`);
+      const res = await authFetch(`/api/transfers?userId=${currentUser.id}`, {}, currentUser.sessionToken);
       if (!res.ok) throw new Error('Error al actualizar el historial de movimientos.');
       const data = await res.json();
       if (data && data.transfers) {
@@ -295,11 +305,11 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     setIsProcessingLoanOffer(true);
     try {
       const targetStudentId = currentUser.id || currentUser.username;
-      const res = await fetch(`/api/loans/${loanId}/accept`, {
+      const res = await authFetch(`/api/loans/${loanId}/accept`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: targetStudentId })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error al formalizar el préstamo.');
 
@@ -321,11 +331,11 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     setIsProcessingLoanOffer(true);
     try {
       const targetStudentId = currentUser.id || currentUser.username;
-      const res = await fetch(`/api/loans/${loanId}/reject`, {
+      const res = await authFetch(`/api/loans/${loanId}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: targetStudentId })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error al rechazar el préstamo.');
 
@@ -363,7 +373,16 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     if (!match) {
       // On-demand lookup specifically for IBAN resolution if not in memory
       try {
-        const usersRes = await fetch('/api/users?role=student');
+        const authHeaders: Record<string, string> = {};
+        if (currentUser.sessionToken) {
+          authHeaders['Authorization'] = `Bearer ${currentUser.sessionToken}`;
+          authHeaders['x-session-token'] = currentUser.sessionToken;
+        }
+        const usersRes = await fetch('/api/users?role=student', { headers: authHeaders });
+        if (usersRes.status === 401) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          return;
+        }
         if (usersRes.ok && usersRes.headers.get('content-type')?.includes('application/json')) {
           const usersData = await usersRes.json();
           if (usersData && usersData.users) {
@@ -396,7 +415,7 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub, o
     setIsSubmitting(true);
 
     try {
-      const response = await fetch('/api/transfers', {
+      const response = await authFetch('/api/transfers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

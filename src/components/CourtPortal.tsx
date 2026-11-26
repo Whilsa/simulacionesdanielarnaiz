@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface CourtPortalProps {
   currentUser: User;
@@ -90,17 +91,17 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setIsLoading(true);
     try {
       // Mark court notifications as read
-      fetch('/api/court/notifications/mark-read', {
+      authFetch('/api/court/notifications/mark-read', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id, role: currentUser.role })
-      }).catch(() => {});
+      }, currentUser.sessionToken).catch(() => {});
 
       if (isJudge) {
         const [lawsuitsRes, usersRes, notesRes] = await Promise.all([
-          fetch(`/api/court/lawsuits?userId=${currentUser.id}`),
-          fetch('/api/users'),
-          fetch(`/api/court/unpaid-notes?userId=${currentUser.id}`)
+          authFetch(`/api/court/lawsuits?userId=${currentUser.id}`, {}, currentUser.sessionToken),
+          authFetch('/api/users', {}, currentUser.sessionToken),
+          authFetch(`/api/court/unpaid-notes?userId=${currentUser.id}`, {}, currentUser.sessionToken)
         ]);
 
         if (lawsuitsRes.ok) {
@@ -118,7 +119,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       } else {
         // Alumnos: demandas y compañeros provienen de sessionData; los pagarés impagados se consultan bajo demanda
         const promises: Promise<any>[] = [
-          fetch(`/api/court/unpaid-notes?userId=${currentUser.id}`)
+          authFetch(`/api/court/unpaid-notes?userId=${currentUser.id}`, {}, currentUser.sessionToken)
         ];
         if (syncSession) {
           promises.push(refreshSession());
@@ -325,7 +326,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setAnswerPdfError(null);
 
     try {
-      const res = await fetch(`/api/court/lawsuits/${answeringLawsuit.id}/defendant-answer`, {
+      const res = await authFetch(`/api/court/lawsuits/${answeringLawsuit.id}/defendant-answer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -386,7 +387,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setIsSubmitting(true);
     setFeedbackMsg(null);
     try {
-      const res = await fetch('/api/court/lawsuits', {
+      const res = await authFetch('/api/court/lawsuits', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -447,7 +448,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setIsSubmitting(true);
     setFeedbackMsg(null);
     try {
-      const res = await fetch(`/api/court/lawsuits/${lawsuit.id}/judge-admission`, {
+      const res = await authFetch(`/api/court/lawsuits/${lawsuit.id}/judge-admission`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -482,7 +483,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setIsSubmitting(true);
     setFeedbackMsg(null);
     try {
-      const res = await fetch(`/api/court/lawsuits/${lawsuit.id}/preventative-embargo`, {
+      const res = await authFetch(`/api/court/lawsuits/${lawsuit.id}/preventative-embargo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -516,7 +517,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     setIsSubmitting(true);
     setFeedbackMsg(null);
     try {
-      const res = await fetch(`/api/court/lawsuits/${lawsuit.id}/pay-settle`, {
+      const res = await authFetch(`/api/court/lawsuits/${lawsuit.id}/pay-settle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ payerId: currentUser.id })
@@ -554,7 +555,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
 
     setIsSubmitting(true);
     try {
-      const res = await fetch(`/api/court/lawsuits/${rulingLawsuit.id}/judge-ruling`, {
+      const res = await authFetch(`/api/court/lawsuits/${rulingLawsuit.id}/judge-ruling`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

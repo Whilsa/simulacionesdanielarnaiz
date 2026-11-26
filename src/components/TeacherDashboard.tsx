@@ -7,7 +7,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Users, Landmark, UserPlus, Coins, History, RotateCcw, 
-  Trash2, Search, ArrowUpRight, ArrowDownLeft, Eye, EyeOff, 
+  Trash2, Search, ArrowUpRight, ArrowDownLeft, 
   X, Plus, Minus, Settings, FileText, CheckCircle2, AlertTriangle, LogOut, KeyRound,
   Download, Upload, Database, RefreshCw, Edit, Edit3, Building2, Wrench, Package, Layers, Truck, Check, XCircle, ShieldCheck, Store
 } from 'lucide-react';
@@ -128,8 +128,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [resetSuccess, setResetSuccess] = useState('');
 
-  // Password viewing & change state
-  const [visiblePasswords, setVisiblePasswords] = useState<{ [key: string]: boolean }>({});
+  // Password change modal state
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
 
   // Delete user state
@@ -137,7 +136,6 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [deleteError, setDeleteError] = useState('');
 
   // Backup and restore state
-  const [showRestoreSuggestion, setShowRestoreSuggestion] = useState(false);
   const [backupSuccess, setBackupSuccess] = useState('');
   const [backupError, setBackupError] = useState('');
   const [isExportingBackup, setIsExportingBackup] = useState(false);
@@ -174,6 +172,18 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [supabaseMsg, setSupabaseMsg] = useState('');
   const [supabaseErr, setSupabaseErr] = useState('');
 
+  const getTeacherAuthHeaders = (includeJson = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (currentUser?.sessionToken) {
+      headers['Authorization'] = `Bearer ${currentUser.sessionToken}`;
+      headers['x-session-token'] = currentUser.sessionToken;
+    }
+    return headers;
+  };
+
   const handleConnectSupabase = async () => {
     if (!supabaseUrlInput.trim()) return;
     setIsConnectingSupabase(true);
@@ -182,7 +192,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const res = await fetch('/api/supabase-connect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({ url: supabaseUrlInput.trim() })
       });
       const data = await res.json();
@@ -204,7 +214,10 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     setSupabaseMsg('');
     setSupabaseErr('');
     try {
-      const res = await fetch('/api/supabase-sync', { method: 'POST' });
+      const res = await fetch('/api/supabase-sync', {
+        method: 'POST',
+        headers: getTeacherAuthHeaders()
+      });
       const data = await res.json();
       if (res.ok && data.success) {
         setSupabaseMsg(data.message || 'Sincronización completada.');
@@ -224,7 +237,10 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     setSupabaseMsg('');
     setSupabaseErr('');
     try {
-      const res = await fetch('/api/bank/reconcile', { method: 'POST' });
+      const res = await fetch('/api/bank/reconcile', {
+        method: 'POST',
+        headers: getTeacherAuthHeaders()
+      });
       const data = await res.json();
       if (res.ok && data.success) {
         setSupabaseMsg(data.message || 'Conciliación completada.');
@@ -248,14 +264,20 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
 
   const fetchData = async () => {
     try {
+      const authHeaders = getTeacherAuthHeaders();
       const [usersRes, transfersRes, logsRes, supabaseRes, annRes, ordRes] = await Promise.all([
-        fetch('/api/users?role=teacher'),
-        fetch('/api/transfers?role=teacher'),
-        fetch('/api/logs'),
-        fetch('/api/supabase-status').catch(() => null),
-        fetch('/api/raw-materials/announcements').catch(() => null),
-        fetch('/api/raw-materials/orders?studentId=profesor-1').catch(() => null)
+        fetch('/api/users?role=teacher', { headers: authHeaders }),
+        fetch('/api/transfers?role=teacher', { headers: authHeaders }),
+        fetch('/api/logs', { headers: authHeaders }),
+        fetch('/api/supabase-status', { headers: authHeaders }).catch(() => null),
+        fetch('/api/raw-materials/announcements', { headers: authHeaders }).catch(() => null),
+        fetch('/api/raw-materials/orders?studentId=profesor-1', { headers: authHeaders }).catch(() => null)
       ]);
+
+      if (usersRes.status === 401 || transfersRes.status === 401 || logsRes.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        return;
+      }
 
       let usersList: User[] = [];
       let transfersList: Transfer[] = [];
@@ -299,75 +321,8 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       setUsers(usersList);
       setTransfers(transfersList);
       setLogs(logsList);
-
-      // Save a browser-side copy of the database to local storage as a safety fallback
-      if (usersList.length > 0) {
-        const hasStudents = usersList.some(u => u.role === 'student');
-
-        if (hasStudents) {
-          try {
-            // Store compact backup (users, latest 50 transfers, latest 50 logs)
-            const backupObj = {
-              users: usersList,
-              transfers: transfersList.slice(0, 50),
-              systemLogs: logsList.slice(0, 50),
-              defaultInitialBalance: 1000
-            };
-            localStorage.setItem('egobey_db_backup', JSON.stringify(backupObj));
-            setShowRestoreSuggestion(false);
-          } catch (storageErr) {
-            // Quota exceeded or storage unavailable: try storing minimal users only
-            try {
-              const minimalBackup = {
-                users: usersList,
-                transfers: [],
-                systemLogs: [],
-                defaultInitialBalance: 1000
-              };
-              localStorage.setItem('egobey_db_backup', JSON.stringify(minimalBackup));
-              setShowRestoreSuggestion(false);
-            } catch (e) {
-              console.warn('[TeacherDashboard] LocalStorage backup quota exceeded or unavailable:', e);
-            }
-          }
-        } else {
-          try {
-            const savedBackupStr = localStorage.getItem('egobey_db_backup');
-            if (savedBackupStr) {
-              const savedBackup = JSON.parse(savedBackupStr);
-              if (savedBackup.users && savedBackup.users.some((u: any) => u.role === 'student')) {
-                setShowRestoreSuggestion(true);
-              }
-            }
-          } catch (e) {
-            console.error('Error reading local db backup:', e);
-          }
-        }
-      }
     } catch (err) {
       console.error('Error fetching dashboard data:', err);
-    }
-  };
-
-  const handleRestoreFromLocalStorage = async () => {
-    const savedBackupStr = localStorage.getItem('egobey_db_backup');
-    if (!savedBackupStr) return;
-    try {
-      const response = await fetch('/api/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: savedBackupStr
-      });
-      if (response.ok) {
-        setShowRestoreSuggestion(false);
-        fetchData();
-        alert('¡Sincronización completada con éxito! Todos los alumnos, saldos e historial de transferencias han sido restaurados desde tu copia local.');
-      } else {
-        const data = await response.json();
-        alert(data.error || 'Error al restaurar los datos.');
-      }
-    } catch (err: any) {
-      alert('Error de red al restaurar los datos: ' + err.message);
     }
   };
 
@@ -376,7 +331,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     setBackupSuccess('');
     setIsExportingBackup(true);
     try {
-      const response = await fetch('/api/backup');
+      const response = await fetch('/api/backup', {
+        headers: getTeacherAuthHeaders()
+      });
       if (!response.ok) {
         let errMsg = 'Error al generar la copia de seguridad desde Supabase.';
         try {
@@ -448,12 +405,16 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
 
         const inspectRes = await fetch('/api/backup/inspect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getTeacherAuthHeaders(true),
           body: JSON.stringify(json)
         });
         const summary = await inspectRes.json();
         setPendingRestoreSummary(summary);
-        if (summary?.valid) {
+        if (summary?.format === 'legacy_v1_partial') {
+          setBackupError(
+            'Las copias parciales antiguas (formato v1 / memoria) no pueden restaurarse porque borrarían las tablas completas de Supabase. Utiliza exclusivamente una copia completa de Supabase (v2.0).'
+          );
+        } else if (summary?.valid && summary?.format === 'v2_supabase_full') {
           setPendingRestorePayload(json);
         } else {
           setBackupError(
@@ -475,7 +436,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   };
 
   const handleConfirmRestore = async () => {
-    if (!pendingRestorePayload || !pendingRestoreSummary?.valid) return;
+    if (!pendingRestorePayload || !pendingRestoreSummary?.valid || pendingRestoreSummary?.format !== 'v2_supabase_full') return;
     setBackupError('');
     setBackupSuccess('');
     setIsRestoringBackup(true);
@@ -483,7 +444,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const response = await fetch('/api/restore', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify(pendingRestorePayload)
       });
       const data = await response.json();
@@ -514,7 +475,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const response = await fetch('/api/users', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({
           name: newUserName,
           username: newUserUsername,
@@ -568,7 +529,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const response = await fetch(`/api/users/${selectedUser.id}/adjust-balance`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({
           amount: Number(adjustAmount),
           actionType: adjustAction,
@@ -603,7 +564,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     setEditUserTarget(user);
     setEditName(user.name);
     setEditUsername(user.username);
-    setEditPassword(user.password || '');
+    setEditPassword('');
     setEditError('');
     setEditSuccess('');
   };
@@ -616,14 +577,18 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     setIsEditingUser(true);
 
     try {
+      const payload: Record<string, string> = {
+        name: editName,
+        username: editUsername
+      };
+      if (editPassword.trim()) {
+        payload.password = editPassword.trim();
+      }
+
       const res = await fetch(`/api/users/${editUserTarget.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: editName,
-          username: editUsername,
-          password: editPassword
-        })
+        headers: getTeacherAuthHeaders(true),
+        body: JSON.stringify(payload)
       });
 
       const data = await res.json();
@@ -648,7 +613,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const res = await fetch(`/api/teacher/students/${studentId}/level`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({ level })
       });
       if (res.ok) {
@@ -734,13 +699,13 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       if (editingAnnFullId) {
         res = await fetch(`/api/raw-materials/announcements/${editingAnnFullId}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getTeacherAuthHeaders(true),
           body: JSON.stringify(payload)
         });
       } else {
         res = await fetch('/api/raw-materials/announcements', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getTeacherAuthHeaders(true),
           body: JSON.stringify(payload)
         });
       }
@@ -767,7 +732,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       const res = await fetch(`/api/raw-materials/announcements/${deletingAnn.id}`, {
         method: 'DELETE',
         headers: {
-          'Content-Type': 'application/json',
+          ...getTeacherAuthHeaders(true),
           'x-user-id': currentUser.id,
           'x-username': currentUser.username || ''
         },
@@ -798,7 +763,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const res = await fetch(`/api/teacher/raw-materials/announcements/${annId}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({ pricePerUnit: p })
       });
       if (res.ok) {
@@ -815,7 +780,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const res = await fetch(`/api/raw-materials/orders/${orderId}/approve`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({ userId: 'profesor-1' })
       });
       if (res.ok) {
@@ -833,7 +798,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const res = await fetch(`/api/raw-materials/orders/${orderId}/reject`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({ userId: 'profesor-1', rejectionReason: 'Rechazado por el profesor' })
       });
       if (res.ok) {
@@ -851,6 +816,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const response = await fetch(`/api/users/${deleteTarget.id}`, {
         method: 'DELETE',
+        headers: getTeacherAuthHeaders(),
       });
 
       if (!response.ok) {
@@ -884,7 +850,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     try {
       const response = await fetch('/api/reset-simulation', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getTeacherAuthHeaders(true),
         body: JSON.stringify({
           keepUsers: resetKeepUsers,
           defaultBalance: Number(resetDefaultBalance) || 0
@@ -911,13 +877,6 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     } catch (err: any) {
       alert(err.message || 'Error de red.');
     }
-  };
-
-  const togglePasswordVisibility = (userId: string) => {
-    setVisiblePasswords(prev => ({
-      ...prev,
-      [userId]: !prev[userId]
-    }));
   };
 
   const filteredStudents = users
@@ -986,34 +945,6 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-
-        {showRestoreSuggestion && (
-          <div className="bg-amber-500 text-white rounded-2xl p-5 mb-6 shadow-md border-l-4 border-amber-600 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="flex items-start space-x-3">
-              <AlertTriangle className="w-6 h-6 shrink-0 text-white mt-0.5" />
-              <div>
-                <h4 className="text-base font-bold font-display">¿Se ha actualizado el servidor?</h4>
-                <p className="text-xs text-amber-50 mt-1 leading-relaxed">
-                  Hemos detectado que el servidor no tiene cuentas de alumnos registradas, pero tienes una copia de seguridad guardada en la memoria de este navegador. ¿Deseas restaurarla ahora mismo para no perder ningún dato de la práctica?
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center space-x-3 shrink-0">
-              <button
-                onClick={handleRestoreFromLocalStorage}
-                className="bg-white hover:bg-slate-100 text-amber-700 hover:text-amber-800 text-xs font-bold px-4 py-2 rounded-xl transition-all shadow cursor-pointer"
-              >
-                Sincronizar y recuperar alumnos
-              </button>
-              <button
-                onClick={() => setShowRestoreSuggestion(false)}
-                className="text-white hover:bg-amber-600/50 text-xs font-medium px-3 py-2 rounded-xl transition-all cursor-pointer"
-              >
-                Descartar
-              </button>
-            </div>
-          </div>
-        )}
         
         {/* Welcome Section */}
         <div className="mb-8 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
@@ -1257,19 +1188,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                                   <span className="font-semibold text-slate-400">Usuario:</span>{' '}
                                   <span className="font-mono bg-slate-100 px-1 rounded font-medium text-slate-800">{student.username}</span>
                                 </p>
-                                <div className="text-xs flex items-center space-x-1.5">
-                                  <span className="font-semibold text-slate-400">Clave:</span>{' '}
-                                  <span className="font-mono bg-slate-100 px-1 rounded font-medium text-slate-800">
-                                    {visiblePasswords[student.id] ? student.password : '••••••'}
-                                  </span>
-                                  <button
-                                    onClick={() => togglePasswordVisibility(student.id)}
-                                    className="p-0.5 text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
-                                    title="Mostrar/Ocultar contraseña"
-                                  >
-                                    {visiblePasswords[student.id] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                  </button>
-                                </div>
+                                <p className="text-[11px] text-slate-400">
+                                  Clave protegida (usa «Editar» para restablecer)
+                                </p>
                               </div>
                             </td>
                             <td className="py-4 px-2">
@@ -2088,7 +2009,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                         >
                           Cancelar
                         </button>
-                        {pendingRestoreSummary.valid && (
+                        {pendingRestoreSummary.valid && pendingRestoreSummary.format === 'v2_supabase_full' && (
                           <button
                             type="button"
                             disabled={isRestoringBackup}
@@ -2580,16 +2501,16 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Contraseña personalizada</label>
+                  <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Nueva contraseña (opcional)</label>
                   <input
-                    type="text"
-                    required
+                    type="password"
                     value={editPassword}
                     onChange={(e) => setEditPassword(e.target.value)}
+                    placeholder="Dejar en blanco para mantener la contraseña actual"
                     className="block w-full py-2.5 px-3 border border-slate-200 rounded-xl text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
                   />
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Esta contraseña quedará guardada de forma permanente y sincronizada en Supabase.
+                    Por seguridad no se muestra la clave actual. Rellena este campo solo si deseas asignar o restablecer una nueva contraseña.
                   </p>
                 </div>
 
@@ -2887,16 +2808,16 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Contraseña personalizada</label>
+                  <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Nueva contraseña (opcional)</label>
                   <input
-                    type="text"
-                    required
+                    type="password"
                     value={editPassword}
                     onChange={(e) => setEditPassword(e.target.value)}
+                    placeholder="Dejar en blanco para mantener la contraseña actual"
                     className="block w-full py-2.5 px-3 border border-slate-200 rounded-xl text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500"
                   />
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Esta contraseña quedará guardada de forma permanente y sincronizada en Supabase.
+                    Por seguridad no se muestra la clave actual. Rellena este campo solo si deseas asignar o restablecer una nueva contraseña.
                   </p>
                 </div>
 

@@ -14,6 +14,7 @@ import {
   Clock, FileText, Download, Building2, AlertCircle, RefreshCw
 } from 'lucide-react';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface TelecomPortalProps {
   currentUser: User;
@@ -63,9 +64,9 @@ export default function TelecomPortal({ currentUser, onBackToHub, onUserBalanceU
     setError(null);
     try {
       const [cRes, iRes, compRes] = await Promise.all([
-        fetch(`/api/telecom/contracts?studentId=${currentUser.id}`),
-        fetch(`/api/telecom/invoices?studentId=${currentUser.id}`),
-        fetch(`/api/company/${currentUser.id}`)
+        authFetch(`/api/telecom/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/telecom/invoices?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/company/${currentUser.id}`, {}, currentUser.sessionToken)
       ]);
 
       if (cRes.ok && cRes.headers.get('content-type')?.includes('application/json')) {
@@ -97,7 +98,7 @@ export default function TelecomPortal({ currentUser, onBackToHub, onUserBalanceU
 
     try {
       const selectedProp = acquisitions.find(a => a.id === selectedPropertyId || a.propertyId === selectedPropertyId);
-      const res = await fetch('/api/telecom/contract', {
+      const res = await authFetch('/api/telecom/contract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

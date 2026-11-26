@@ -13,6 +13,7 @@ import { resolveImageUrl, SVG_FALLBACK } from '../lib/imageAssets.js';
 import Footer from './Footer.js';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
+import { authFetch } from '../lib/authHeaders.js';
 
 interface MachineryPortalProps {
   currentUser: User;
@@ -78,7 +79,7 @@ export default function MachineryPortal({ currentUser, onBackToHub, onUserBalanc
   const fetchCatalog = async () => {
     setLoading(true);
     try {
-      const catRes = await fetch('/api/machinery/catalog');
+      const catRes = await authFetch('/api/machinery/catalog', {}, currentUser.sessionToken);
       if (catRes.ok) {
         const catData = await catRes.json();
         if (catData.catalog) setCatalog(catData.catalog);
@@ -227,7 +228,7 @@ export default function MachineryPortal({ currentUser, onBackToHub, onUserBalanc
 
     setIsSubmitting(true);
     try {
-      const res = await fetch('/api/machinery/buy', {
+      const res = await authFetch('/api/machinery/buy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

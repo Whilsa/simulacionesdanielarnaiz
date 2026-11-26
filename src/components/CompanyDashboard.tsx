@@ -87,6 +87,7 @@ import {
 import { OFFICE_STORE_CATALOG } from "../lib/officeStoreData.js";
 import { resolveImageUrl, SVG_FALLBACK } from "../lib/imageAssets.js";
 import { computeRentalInstallmentPeriod } from "../lib/rentalInvoicing.js";
+import { authFetch } from "../lib/authHeaders.js";
 
 interface CompanyDashboardProps {
   currentUser: User;
@@ -344,7 +345,7 @@ export default function CompanyDashboard({
     warehouseName?: string,
   ) => {
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/student/vehicles/${vehicleId}/assign-warehouse`,
         {
           method: "PUT",
@@ -455,7 +456,7 @@ export default function CompanyDashboard({
       setIsLoadingStudentsList(true);
       setStudentsListError(null);
       try {
-        const res = await fetch("/api/students-list");
+        const res = await authFetch("/api/students-list", {}, currentUser.sessionToken);
         const contentType = res.headers.get("content-type") || "";
         const data = contentType.includes("application/json")
           ? await res.json().catch(() => ({}))
@@ -492,7 +493,7 @@ export default function CompanyDashboard({
     try {
       setIsUpdatingRodMode(true);
       setInventoryRefreshError(null);
-      const res = await fetch('/api/raw-materials/rod-production-mode', {
+      const res = await authFetch('/api/raw-materials/rod-production-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ studentId: currentUser.id, mode }),
@@ -650,7 +651,7 @@ export default function CompanyDashboard({
           return;
         }
 
-        res = await fetch("/api/inventory/transfer-nave-stock", {
+        res = await authFetch("/api/inventory/transfer-nave-stock", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -661,7 +662,7 @@ export default function CompanyDashboard({
             quantity: qty,
             transportMethod: transferTransportMethod,
           }),
-        });
+        }, currentUser.sessionToken);
       } else {
         if (!transferRecipientId) {
           setTransferError("Por favor selecciona el alumno destinatario.");
@@ -669,7 +670,7 @@ export default function CompanyDashboard({
           return;
         }
 
-        res = await fetch("/api/inventory/transfer-stock", {
+        res = await authFetch("/api/inventory/transfer-stock", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -719,8 +720,8 @@ export default function CompanyDashboard({
     setInventoryRefreshError(null);
     try {
       const [res, ordersRes] = await Promise.all([
-        fetch(`/api/raw-materials/inventory?studentId=${encodeURIComponent(currentUser.id)}`),
-        fetch(`/api/raw-materials/orders?studentId=${encodeURIComponent(currentUser.id)}`),
+        authFetch(`/api/raw-materials/inventory?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken),
+        authFetch(`/api/raw-materials/orders?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken),
       ]);
       const invContentType = res.headers.get("content-type") || "";
       const json = invContentType.includes("application/json")
@@ -828,7 +829,7 @@ export default function CompanyDashboard({
     setRelocateSuccess(null);
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/student/machinery/${relocateModalMachinery.id}/relocate`,
         {
           method: "PUT",
@@ -877,9 +878,9 @@ export default function CompanyDashboard({
   const fetchTelecomAndOfficeData = async () => {
     try {
       const [tcRes, tiRes, ordRes] = await Promise.all([
-        fetch(`/api/telecom/contracts?studentId=${currentUser.id}`),
-        fetch(`/api/telecom/invoices?studentId=${currentUser.id}`),
-        fetch(`/api/office-store/orders?studentId=${currentUser.id}`),
+        authFetch(`/api/telecom/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/telecom/invoices?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/office-store/orders?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
       ]);
       if (
         tcRes.ok &&
@@ -910,9 +911,9 @@ export default function CompanyDashboard({
   const fetchElectricityData = async () => {
     try {
       const [cRes, bRes, fRes] = await Promise.all([
-        fetch(`/api/electricity/contracts?studentId=${currentUser.id}`),
-        fetch(`/api/electricity/bills?studentId=${currentUser.id}`),
-        fetch(`/api/electricity/floor-plans?studentId=${currentUser.id}`),
+        authFetch(`/api/electricity/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/electricity/bills?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/electricity/floor-plans?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
       ]);
       if (
         cRes.ok &&
@@ -949,9 +950,9 @@ export default function CompanyDashboard({
       setLoading(true);
     }
     try {
-      const res = await fetch(`/api/company/${currentUser.id}?fresh=true`, {
+      const res = await authFetch(`/api/company/${currentUser.id}?fresh=true`, {
         headers: { "x-bypass-cache": "true" },
-      });
+      }, currentUser.sessionToken);
       if (!res.ok)
         throw new Error("Error al cargar la información patrimonial");
       const contentType = res.headers.get("content-type");
@@ -1065,11 +1066,11 @@ export default function CompanyDashboard({
     setDismissModalLoading(true);
 
     try {
-      const res = await fetch(`/api/student/employees/${emp.id}/calculate-finiquito`, {
+      const res = await authFetch(`/api/student/employees/${emp.id}/calculate-finiquito`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentId: currentUser.id }),
-      });
+      }, currentUser.sessionToken);
       const json = await res.json();
       if (!res.ok) {
         throw new Error(json.error || "Error al calcular la liquidación del finiquito");
@@ -1088,7 +1089,7 @@ export default function CompanyDashboard({
     setDismissModalError(null);
 
     try {
-      const res = await fetch(`/api/student/employees/${dismissModalEmployee.id}/dismiss`, {
+      const res = await authFetch(`/api/student/employees/${dismissModalEmployee.id}/dismiss`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentId: currentUser.id }),
@@ -1120,11 +1121,11 @@ export default function CompanyDashboard({
   };
 
   const handleSaveFloorPlan = async (plan: Partial<NaveFloorPlan>) => {
-    const res = await fetch("/api/electricity/floor-plan", {
+    const res = await authFetch("/api/electricity/floor-plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...plan, studentId: currentUser.id }),
-    });
+    }, currentUser.sessionToken);
     if (res.ok) {
       if (sessionData && refreshSession) {
         await refreshSession();
@@ -1139,7 +1140,7 @@ export default function CompanyDashboard({
     propertyTitle: string,
     powerKw: number,
   ) => {
-    const res = await fetch("/api/electricity/contract", {
+    const res = await authFetch("/api/electricity/contract", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1600,14 +1601,14 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     setSuccessMsg(null);
 
     try {
-      const res = await fetch("/api/obligations/pay", {
+      const res = await authFetch("/api/obligations/pay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           obligationId,
           studentId: currentUser.id,
         }),
-      });
+      }, currentUser.sessionToken);
 
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Error al procesar el pago");
@@ -1631,7 +1632,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     setSuccessMsg(null);
 
     try {
-      const res = await fetch("/api/taxes/pay", {
+      const res = await authFetch("/api/taxes/pay", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1693,7 +1694,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     });
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/student/employees/${employeeId}/assign-machinery`,
         {
           method: "PUT",
@@ -1768,7 +1769,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     });
 
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/student/employees/${employeeId}/assign-vehicle`,
         {
           method: "PUT",
@@ -1841,11 +1842,11 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/student/employees/auto-assign-all", {
+      const res = await authFetch("/api/student/employees/auto-assign-all", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentId: currentUser.id }),
-      });
+      }, currentUser.sessionToken);
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Error al auto-asignar operarios");
       if (sessionData && refreshSession) {
@@ -1865,7 +1866,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/student/employees/unassign-all", {
+      const res = await authFetch("/api/student/employees/unassign-all", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentId: currentUser.id }),

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { resolveImageUrl, SVG_FALLBACK } from '../lib/imageAssets.js';
+import { authFetch } from '../lib/authHeaders.js';
 import { 
   User, 
   PurchasedVehicle, 
@@ -177,9 +178,9 @@ export default function VehicleDealershipPortal({
     setIsFallbackLoading(true);
     try {
       const [vRes, eRes, aRes] = await Promise.all([
-        fetch(`/api/student/vehicles?studentId=${currentUser.id}`),
-        fetch(`/api/student/employees?studentId=${currentUser.id}`),
-        fetch(`/api/acquisitions?studentId=${currentUser.id}`)
+        authFetch(`/api/student/vehicles?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/student/employees?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
+        authFetch(`/api/acquisitions?studentId=${currentUser.id}`, {}, currentUser.sessionToken)
       ]);
       const vData = await vRes.json();
       const eData = await eRes.json();
@@ -255,7 +256,7 @@ export default function VehicleDealershipPortal({
     }
 
     try {
-      const res = await fetch('/api/vehicles/buy-cart', {
+      const res = await authFetch('/api/vehicles/buy-cart', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -295,11 +296,11 @@ export default function VehicleDealershipPortal({
     warehouseName?: string
   ) => {
     try {
-      const res = await fetch(`/api/student/vehicles/${vehicleId}/assign-warehouse`, {
+      const res = await authFetch(`/api/student/vehicles/${vehicleId}/assign-warehouse`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ warehouseIndex, propertyId, propertyTitle, warehouseName })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         await refreshSession();
@@ -326,7 +327,7 @@ export default function VehicleDealershipPortal({
     }
 
     try {
-      const res = await fetch('/api/vehicles/buy', {
+      const res = await authFetch('/api/vehicles/buy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -721,21 +722,21 @@ export default function VehicleDealershipPortal({
                             try {
                               if (!newDriverId) {
                                 if (v.assignedDriverId) {
-                                  const res = await fetch(`/api/student/employees/${v.assignedDriverId}/assign-vehicle`, {
+                                  const res = await authFetch(`/api/student/employees/${v.assignedDriverId}/assign-vehicle`, {
                                     method: 'PUT',
                                     headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify({ vehicleId: '', studentId: currentUser.id })
-                                  });
+                                  }, currentUser.sessionToken);
                                   if (res.ok) {
                                     await refreshSession();
                                   }
                                 }
                               } else {
-                                const res = await fetch(`/api/student/employees/${newDriverId}/assign-vehicle`, {
+                                const res = await authFetch(`/api/student/employees/${newDriverId}/assign-vehicle`, {
                                   method: 'PUT',
                                   headers: { 'Content-Type': 'application/json' },
                                   body: JSON.stringify({ vehicleId: v.id, studentId: currentUser.id })
-                                });
+                                }, currentUser.sessionToken);
                                 if (res.ok) {
                                   await refreshSession();
                                 }
