@@ -5643,39 +5643,88 @@ async function calculateAndPersistStudentProductionPg(
   // 6. Post-commit local memory/db.json cache sync (only after PG commit succeeds)
   try {
     const db = readDb();
+    if (!db.users) db.users = [];
     if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-    const invIdx = db.rawMaterialInventories.findIndex(i => i.studentId === txResult.canonicalStudentId);
-    if (invIdx !== -1) {
-      db.rawMaterialInventories[invIdx] = txResult.inventory;
-    } else {
-      db.rawMaterialInventories.push(txResult.inventory);
-    }
+    if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+    if (!db.acquisitions) db.acquisitions = [];
+    if (!db.hiredEmployees) db.hiredEmployees = [];
+    if (!db.electricityContracts) db.electricityContracts = [];
+    if (!db.purchasedVehicles) db.purchasedVehicles = [];
 
-    db.machineryAcquisitions = [
-      ...(db.machineryAcquisitions || []).filter(m => m.studentId !== txResult.canonicalStudentId),
-      ...txResult.machinery
-    ];
-    db.acquisitions = [
-      ...(db.acquisitions || []).filter(a => a.studentId !== txResult.canonicalStudentId),
-      ...txResult.acquisitions
-    ];
-    db.hiredEmployees = [
-      ...(db.hiredEmployees || []).filter(e => e.studentId !== txResult.canonicalStudentId),
-      ...txResult.employees
-    ];
-    db.electricityContracts = [
-      ...(db.electricityContracts || []).filter(c => !(c.studentId === txResult.canonicalStudentId && c.status === 'active')),
-      ...txResult.electricityContracts
-    ];
-    db.purchasedVehicles = [
-      ...(db.purchasedVehicles || []).filter(v => v.studentId !== txResult.canonicalStudentId),
-      ...txResult.vehicles
-    ];
-    if (db.rawMaterialOrders) {
-      const ordMap = new Map(txResult.orders.map(o => [o.id, o]));
-      db.rawMaterialOrders = db.rawMaterialOrders.map(o => ordMap.get(o.id) || o);
+    const hasCanonicalUser = db.users.some(u => u.id === txResult.canonicalStudentId);
+    if (!hasCanonicalUser && db.users.length <= 1 && txResult.canonicalStudentId !== 'profesor-1') {
+      console.warn('[Production Cache Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+    } else {
+      let dbDirty = false;
+      const invIdx = db.rawMaterialInventories.findIndex(i => i.studentId === txResult.canonicalStudentId);
+      if (invIdx !== -1) {
+        if (JSON.stringify(db.rawMaterialInventories[invIdx]) !== JSON.stringify(txResult.inventory)) {
+          db.rawMaterialInventories[invIdx] = txResult.inventory;
+          dbDirty = true;
+        }
+      } else {
+        db.rawMaterialInventories.push(txResult.inventory);
+        dbDirty = true;
+      }
+
+      const nextMachinery = [
+        ...db.machineryAcquisitions.filter(m => m.studentId !== txResult.canonicalStudentId),
+        ...txResult.machinery
+      ];
+      if (JSON.stringify(db.machineryAcquisitions) !== JSON.stringify(nextMachinery)) {
+        db.machineryAcquisitions = nextMachinery;
+        dbDirty = true;
+      }
+
+      const nextAcquisitions = [
+        ...db.acquisitions.filter(a => a.studentId !== txResult.canonicalStudentId),
+        ...txResult.acquisitions
+      ];
+      if (JSON.stringify(db.acquisitions) !== JSON.stringify(nextAcquisitions)) {
+        db.acquisitions = nextAcquisitions;
+        dbDirty = true;
+      }
+
+      const nextEmployees = [
+        ...db.hiredEmployees.filter(e => e.studentId !== txResult.canonicalStudentId),
+        ...txResult.employees
+      ];
+      if (JSON.stringify(db.hiredEmployees) !== JSON.stringify(nextEmployees)) {
+        db.hiredEmployees = nextEmployees;
+        dbDirty = true;
+      }
+
+      const nextElecContracts = [
+        ...db.electricityContracts.filter(c => !(c.studentId === txResult.canonicalStudentId && c.status === 'active')),
+        ...txResult.electricityContracts
+      ];
+      if (JSON.stringify(db.electricityContracts) !== JSON.stringify(nextElecContracts)) {
+        db.electricityContracts = nextElecContracts;
+        dbDirty = true;
+      }
+
+      const nextVehicles = [
+        ...db.purchasedVehicles.filter(v => v.studentId !== txResult.canonicalStudentId),
+        ...txResult.vehicles
+      ];
+      if (JSON.stringify(db.purchasedVehicles) !== JSON.stringify(nextVehicles)) {
+        db.purchasedVehicles = nextVehicles;
+        dbDirty = true;
+      }
+
+      if (db.rawMaterialOrders) {
+        const ordMap = new Map(txResult.orders.map(o => [o.id, o]));
+        const nextOrders = db.rawMaterialOrders.map(o => ordMap.get(o.id) || o);
+        if (JSON.stringify(db.rawMaterialOrders) !== JSON.stringify(nextOrders)) {
+          db.rawMaterialOrders = nextOrders;
+          dbDirty = true;
+        }
+      }
+
+      if (dbDirty) {
+        writeDb(db);
+      }
     }
-    writeDb(db);
   } catch (cacheErr) {
     console.warn('[Production Cache Sync Warning]:', cacheErr);
   }
@@ -5843,8 +5892,9 @@ function calcGrossForStudentMonth(studentId: string, targetMonth: number, target
   return Math.round(totalGross * 100) / 100;
 }
 
-function normalizeAndFixTaxObligations(db: DatabaseSchema) {
-  if (!db.taxObligations) return;
+function normalizeAndFixTaxObligations(db: DatabaseSchema): boolean {
+  if (!db.taxObligations) return false;
+  let anyChanged = false;
   for (const tax of db.taxObligations) {
     if (tax.status !== 'pendiente') continue;
 
@@ -5946,6 +5996,7 @@ function normalizeAndFixTaxObligations(db: DatabaseSchema) {
     }
 
     if (changed) {
+      anyChanged = true;
       syncTaxObligationToSupabase(tax).catch(e => console.error(e));
     }
   }
@@ -5963,13 +6014,16 @@ function normalizeAndFixTaxObligations(db: DatabaseSchema) {
       const existing = pendingMap.get(key)!;
       existing.amount = Math.round((existing.amount + tax.amount) * 100) / 100;
       toRemoveIds.add(tax.id);
+      anyChanged = true;
       syncTaxObligationToSupabase(existing).catch(e => console.error(e));
     }
   }
 
   if (toRemoveIds.size > 0) {
     db.taxObligations = db.taxObligations.filter(t => !toRemoveIds.has(t.id));
+    anyChanged = true;
   }
+  return anyChanged;
 }
 
 function isEmployeePayrollPaid(
@@ -6034,14 +6088,7 @@ function isEmployeePayrollPaid(
   return inTransfers;
 }
 
-async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Promise<void> {
-  if (!db.hiredEmployees) db.hiredEmployees = [];
-  if (!db.payrollRecords) db.payrollRecords = [];
-  if (!db.taxObligations) db.taxObligations = [];
-  if (!db.jobListings) db.jobListings = [];
-
-  normalizeAndFixTaxObligations(db);
-
+async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Promise<void> {
   const now = new Date();
   const currentDay = now.getDate();
   const currentMonth = now.getMonth() + 1; // 1 - 12
@@ -6049,10 +6096,24 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
 
   // If PostgreSQL is available, execute with full ACID transactions and row locking
   if (dbPool) {
+    const initSnapshot = readDb();
+    const normChanged = normalizeAndFixTaxObligations(initSnapshot);
+    if (normChanged) {
+      try {
+        const freshForNorm = readDb();
+        if (normalizeAndFixTaxObligations(freshForNorm)) {
+          writeDb(freshForNorm);
+        }
+      } catch (normSyncErr) {
+        console.error('[Payroll Worker Tax Normalize Sync Warning]:', normSyncErr);
+      }
+    }
+
     // 1. Process Payroll on day 26 or later of the corresponding month
     if (currentDay >= 26) {
       // Find students who have hired active employees
-      let studentsWithEmployees = new Set((db.hiredEmployees || []).filter(e => e.status !== 'despedido').map(e => e.studentId));
+      const freshDiscovery = readDb();
+      let studentsWithEmployees = new Set((freshDiscovery.hiredEmployees || []).filter(e => e.status !== 'despedido').map(e => e.studentId));
       try {
         const empRes = await dbPool.query("SELECT DISTINCT alumno_id FROM empleados_contratados WHERE alumno_id IS NOT NULL AND (estado IS NULL OR estado != 'despedido')");
         if (empRes && empRes.rows) {
@@ -6097,7 +6158,7 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
                 status: r.estado || 'activo'
               }));
             } else {
-              myEmployees = (db.hiredEmployees || []).filter(e => e.studentId === studentId && e.status !== 'despedido');
+              myEmployees = (readDb().hiredEmployees || []).filter(e => e.studentId === studentId && e.status !== 'despedido');
             }
 
             if (myEmployees.length === 0) return;
@@ -6349,66 +6410,100 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
 
             postCommitData = () => {
               const currentDb = readDb();
-              const studentInMemory = (currentDb.users || []).find(u => u.id === studentRow.id);
-              if (studentInMemory) {
-                studentInMemory.balance = newBalance;
-              }
+              if (!currentDb.users) currentDb.users = [];
               if (!currentDb.transfers) currentDb.transfers = [];
-              transfersCreated.forEach(t => currentDb.transfers.unshift(t));
-
               if (!currentDb.payrollRecords) currentDb.payrollRecords = [];
-              const memoryPR: PayrollRecord = {
-                id: prId,
-                studentId: studentRow.id,
-                studentName: studentRow.alumno,
-                payrollDate: nowIso,
-                periodMonth: currentMonth,
-                periodYear: currentYear,
-                employeeCount: newlyPaidEmployeeIds.length,
-                totalGrossSalary: totalGross,
-                totalEmployeeSS: totalEmployeeSS,
-                totalEmployeeIRPF: totalEmployeeIRPF,
-                totalNetSalaryPaid: totalNetPaid,
-                totalCompanySS: totalCompanySS,
-                isProportional: isProportionalPayroll,
-                status: 'paid',
-                createdAt: nowIso,
-                paidEmployeeIds: newlyPaidEmployeeIds,
-                employeeBreakdown: employeeBreakdown
-              };
-              currentDb.payrollRecords.push(memoryPR);
-
               if (!currentDb.taxObligations) currentDb.taxObligations = [];
-              currentDb.taxObligations.push({
-                id: ssEmpId,
-                studentId: studentRow.id,
-                studentName: studentRow.alumno,
-                type: 'ss_employee',
-                concept: ssEmpConcept,
-                amount: totalEmployeeSS,
-                dueDate: ssDueDateObj.toISOString(),
-                status: 'pendiente',
-                payrollRecordId: prId
-              });
-              currentDb.taxObligations.push({
-                id: ssCompId,
-                studentId: studentRow.id,
-                studentName: studentRow.alumno,
-                type: 'ss_company',
-                concept: ssCompConcept,
-                amount: totalCompanySS,
-                dueDate: ssDueDateObj.toISOString(),
-                status: 'pendiente',
-                payrollRecordId: prId
-              });
+              if (!currentDb.systemLogs) currentDb.systemLogs = [];
+
+              const studentInMemory = currentDb.users.find(u => u.id === studentRow.id);
+              if (!studentInMemory && currentDb.users.length <= 1 && studentRow.id !== 'profesor-1') {
+                console.warn('[Payroll Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+                return;
+              }
+
+              let dbDirty = false;
+              const createdTxIds = new Set(transfersCreated.map(t => t.id));
+              const confirmedTimeMs = Date.parse(nowIso);
+              const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && currentDb.transfers.some(t =>
+                (t.senderId === studentRow.id || t.receiverId === studentRow.id) &&
+                !createdTxIds.has(t.id) &&
+                Date.parse(t.timestamp) > confirmedTimeMs
+              );
+              if (studentInMemory && !hasNewerTransfer && studentInMemory.balance !== newBalance) {
+                studentInMemory.balance = newBalance;
+                dbDirty = true;
+              }
+
+              for (const t of transfersCreated) {
+                if (!currentDb.transfers.some(existing => existing.id === t.id)) {
+                  currentDb.transfers.unshift(t);
+                  dbDirty = true;
+                }
+              }
+
+              if (!currentDb.payrollRecords.some(existing => existing.id === prId)) {
+                const memoryPR: PayrollRecord = {
+                  id: prId,
+                  studentId: studentRow.id,
+                  studentName: studentRow.alumno,
+                  payrollDate: nowIso,
+                  periodMonth: currentMonth,
+                  periodYear: currentYear,
+                  employeeCount: newlyPaidEmployeeIds.length,
+                  totalGrossSalary: totalGross,
+                  totalEmployeeSS: totalEmployeeSS,
+                  totalEmployeeIRPF: totalEmployeeIRPF,
+                  totalNetSalaryPaid: totalNetPaid,
+                  totalCompanySS: totalCompanySS,
+                  isProportional: isProportionalPayroll,
+                  status: 'paid',
+                  createdAt: nowIso,
+                  paidEmployeeIds: newlyPaidEmployeeIds,
+                  employeeBreakdown: employeeBreakdown
+                };
+                currentDb.payrollRecords.push(memoryPR);
+                dbDirty = true;
+              }
+
+              if (!currentDb.taxObligations.some(existing => existing.id === ssEmpId)) {
+                currentDb.taxObligations.push({
+                  id: ssEmpId,
+                  studentId: studentRow.id,
+                  studentName: studentRow.alumno,
+                  type: 'ss_employee',
+                  concept: ssEmpConcept,
+                  amount: totalEmployeeSS,
+                  dueDate: ssDueDateObj.toISOString(),
+                  status: 'pendiente',
+                  payrollRecordId: prId
+                });
+                dbDirty = true;
+              }
+              if (!currentDb.taxObligations.some(existing => existing.id === ssCompId)) {
+                currentDb.taxObligations.push({
+                  id: ssCompId,
+                  studentId: studentRow.id,
+                  studentName: studentRow.alumno,
+                  type: 'ss_company',
+                  concept: ssCompConcept,
+                  amount: totalCompanySS,
+                  dueDate: ssDueDateObj.toISOString(),
+                  status: 'pendiente',
+                  payrollRecordId: prId
+                });
+                dbDirty = true;
+              }
 
               if (isIrpfUpdated) {
                 const exIrpfMem = currentDb.taxObligations.find(t => t.id === irpfTaxId);
-                if (exIrpfMem) {
+                const irpfConcept = `Retenciones IRPF de nóminas (17%) Trimestre Q${qNum} ${currentYear}`;
+                if (exIrpfMem && (exIrpfMem.amount !== updatedIrpfAmt || exIrpfMem.concept !== irpfConcept)) {
                   exIrpfMem.amount = updatedIrpfAmt;
-                  exIrpfMem.concept = `Retenciones IRPF de nóminas (17%) Trimestre Q${qNum} ${currentYear}`;
+                  exIrpfMem.concept = irpfConcept;
+                  dbDirty = true;
                 }
-              } else {
+              } else if (!currentDb.taxObligations.some(existing => existing.id === irpfTaxId)) {
                 currentDb.taxObligations.push({
                   id: irpfTaxId,
                   studentId: studentRow.id,
@@ -6420,24 +6515,34 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
                   status: 'pendiente',
                   payrollRecordId: prId
                 });
+                dbDirty = true;
               }
 
-              if (!currentDb.systemLogs) currentDb.systemLogs = [];
-              currentDb.systemLogs.unshift({
-                id: generateId('log'),
-                action: 'PAYROLL_AUTOMATED',
-                details: `Nóminas pagadas transaccionalmente en PostgreSQL el día 26 para ${studentRow.alumno}: ${newlyPaidEmployeeIds.length} transferencias por importe neto total de ${totalNetPaid}€ (${unpaidEmployees.map(e => e.employeeName).join(', ')}). Obligaciones fiscales generadas con éxito.`,
-                timestamp: nowIso,
-                studentId: studentRow.id,
-                studentName: studentRow.alumno
-              });
+              const logId = `log_payroll_${prId}`;
+              if (!currentDb.systemLogs.some(l => l.id === logId)) {
+                currentDb.systemLogs.unshift({
+                  id: logId,
+                  action: 'PAYROLL_AUTOMATED',
+                  details: `Nóminas pagadas transaccionalmente en PostgreSQL el día 26 para ${studentRow.alumno}: ${newlyPaidEmployeeIds.length} transferencias por importe neto total de ${totalNetPaid}€ (${unpaidEmployees.map(e => e.employeeName).join(', ')}). Obligaciones fiscales generadas con éxito.`,
+                  timestamp: nowIso,
+                  studentId: studentRow.id,
+                  studentName: studentRow.alumno
+                });
+                dbDirty = true;
+              }
 
-              writeDb(currentDb);
+              if (dbDirty) {
+                writeDb(currentDb);
+              }
             };
           });
 
           if (postCommitData) {
-            postCommitData();
+            try {
+              postCommitData();
+            } catch (localSyncErr) {
+              console.error(`[Payroll Post-COMMIT db.json Sync Warning for Student ${studentId}]:`, localSyncErr);
+            }
           }
         } catch (err) {
           console.error(`[Payroll Worker PG Error for Student ${studentId}]:`, err);
@@ -6505,45 +6610,77 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
 
                 postCommitTax = () => {
                   const currentDb = readDb();
-                  const studentMem = (currentDb.users || []).find(u => u.id === lockedStudent.id);
-                  if (studentMem) studentMem.balance = newBalance;
+                  if (!currentDb.users) currentDb.users = [];
+                  if (!currentDb.taxObligations) currentDb.taxObligations = [];
+                  if (!currentDb.transfers) currentDb.transfers = [];
+                  if (!currentDb.systemLogs) currentDb.systemLogs = [];
 
-                  const taxMem = (currentDb.taxObligations || []).find(t => t.id === lockedTax.id);
-                  if (taxMem) {
-                    taxMem.status = 'pagado';
-                    taxMem.paidDate = nowIso;
+                  const studentMem = currentDb.users.find(u => u.id === lockedStudent.id);
+                  if (!studentMem && currentDb.users.length <= 1 && lockedStudent.id !== 'profesor-1') {
+                    console.warn('[Tax Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+                    return;
                   }
 
-                  if (!currentDb.transfers) currentDb.transfers = [];
-                  currentDb.transfers.unshift({
-                    id: txId,
-                    senderId: lockedStudent.id,
-                    senderName: lockedStudent.alumno,
-                    senderAccount: lockedStudent.account_number,
-                    receiverId: lockedTax.tipo === 'irpf' ? 'hacienda' : 'seguridad-social',
-                    receiverName,
-                    receiverAccount: 'ES000000000000000000',
-                    amount: taxAmount,
-                    concept,
-                    timestamp: nowIso
-                  });
+                  let dbDirty = false;
+                  const confirmedTimeMs = Date.parse(nowIso);
+                  const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && currentDb.transfers.some(t =>
+                    (t.senderId === lockedStudent.id || t.receiverId === lockedStudent.id) &&
+                    t.id !== txId &&
+                    Date.parse(t.timestamp) > confirmedTimeMs
+                  );
+                  if (studentMem && !hasNewerTransfer && studentMem.balance !== newBalance) {
+                    studentMem.balance = newBalance;
+                    dbDirty = true;
+                  }
 
-                  if (!currentDb.systemLogs) currentDb.systemLogs = [];
-                  currentDb.systemLogs.unshift({
-                    id: generateId('log'),
-                    action: 'TAX_AUTOMATED_PAYMENT',
-                    details: `Pago automático fiscal transaccional realizado por ${lockedStudent.alumno}: ${lockedTax.concepto} por importe de ${taxAmount}€`,
-                    timestamp: nowIso,
-                    studentId: lockedStudent.id,
-                    studentName: lockedStudent.alumno
-                  });
+                  const taxMem = currentDb.taxObligations.find(t => t.id === lockedTax.id);
+                  if (taxMem && (taxMem.status !== 'pagado' || taxMem.paidDate !== nowIso)) {
+                    taxMem.status = 'pagado';
+                    taxMem.paidDate = nowIso;
+                    dbDirty = true;
+                  }
 
-                  writeDb(currentDb);
+                  if (!currentDb.transfers.some(t => t.id === txId)) {
+                    currentDb.transfers.unshift({
+                      id: txId,
+                      senderId: lockedStudent.id,
+                      senderName: lockedStudent.alumno,
+                      senderAccount: lockedStudent.account_number,
+                      receiverId: lockedTax.tipo === 'irpf' ? 'hacienda' : 'seguridad-social',
+                      receiverName,
+                      receiverAccount: 'ES000000000000000000',
+                      amount: taxAmount,
+                      concept,
+                      timestamp: nowIso
+                    });
+                    dbDirty = true;
+                  }
+
+                  const logId = `log_tax_${lockedTax.id}`;
+                  if (!currentDb.systemLogs.some(l => l.id === logId)) {
+                    currentDb.systemLogs.unshift({
+                      id: logId,
+                      action: 'TAX_AUTOMATED_PAYMENT',
+                      details: `Pago automático fiscal transaccional realizado por ${lockedStudent.alumno}: ${lockedTax.concepto} por importe de ${taxAmount}€`,
+                      timestamp: nowIso,
+                      studentId: lockedStudent.id,
+                      studentName: lockedStudent.alumno
+                    });
+                    dbDirty = true;
+                  }
+
+                  if (dbDirty) {
+                    writeDb(currentDb);
+                  }
                 };
               }, idemKey);
 
               if (postCommitTax) {
-                postCommitTax();
+                try {
+                  postCommitTax();
+                } catch (localSyncErr) {
+                  console.error(`[Tax Post-COMMIT db.json Sync Warning on Tax ${taxRow.id}]:`, localSyncErr);
+                }
               }
             } catch (taxErr) {
               console.error(`[Tax Worker Error on Tax ${taxRow.id}]:`, taxErr);
@@ -6558,7 +6695,17 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
     return;
   }
 
-  // Fallback in-memory implementation when PostgreSQL is not configured
+  // Fallback in-memory implementation when PostgreSQL is not configured (lectura fresca y mutación síncrona sin awaits)
+  const db = readDb();
+  if (!db.hiredEmployees) db.hiredEmployees = [];
+  if (!db.payrollRecords) db.payrollRecords = [];
+  if (!db.taxObligations) db.taxObligations = [];
+  if (!db.jobListings) db.jobListings = [];
+  if (!db.transfers) db.transfers = [];
+  if (!db.systemLogs) db.systemLogs = [];
+
+  let localModified = normalizeAndFixTaxObligations(db);
+
   // 1. Process Payroll on day 26 or later of the corresponding month
   if (currentDay >= 26) {
     const studentsWithEmployees = new Set(db.hiredEmployees.filter(e => e.status !== 'despedido').map(e => e.studentId));
@@ -6790,6 +6937,7 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
         studentId: student.id,
         studentName: student.name
       });
+      localModified = true;
     }
   }
 
@@ -6828,10 +6976,13 @@ async function checkAndProcessAutomatedPayrollAndTaxes(db: DatabaseSchema): Prom
         studentId: student.id,
         studentName: student.name
       });
+      localModified = true;
     }
   }
 
+  if (localModified) {
     writeDb(db);
+  }
 }
 
 function calculateElectricityForStudent(studentId: string, month: number, year: number, db: DatabaseSchema): ElectricityBill | null {
@@ -7007,9 +7158,346 @@ function calculateElectricityForStudent(studentId: string, month: number, year: 
   };
 }
 
-async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<boolean> {
+async function checkAndProcessAutomatedElectricity(_db?: DatabaseSchema): Promise<boolean> {
+  const now = new Date();
+  const currentDay = now.getDate();
+  const currentMonth = now.getMonth() + 1;
+  const currentYear = now.getFullYear();
+
+  let prevMonth = currentMonth - 1;
+  let prevYear = currentYear;
+  if (prevMonth < 1) {
+    prevMonth = 12;
+    prevYear = currentYear - 1;
+  }
+
+  if (dbPool) {
+    let modified = false;
+
+    // 0. Standardize existing electricity bills due date to day 1 synchronously on fresh snapshot
+    try {
+      const freshForNormalize = readDb();
+      let normDirty = false;
+      for (const bill of freshForNormalize.electricityBills || []) {
+        if (bill.dueDate) {
+          const d = new Date(bill.dueDate);
+          if (d.getDate() !== 1) {
+            d.setDate(1);
+            bill.dueDate = d.toISOString();
+            normDirty = true;
+          }
+        }
+      }
+      if (normDirty) {
+        writeDb(freshForNormalize);
+        modified = true;
+      }
+    } catch (normErr) {
+      console.error('[Electricity Normalize Sync Warning]:', normErr);
+    }
+
+    // 0b. Filter out erroneous pre-contract bills, refunding paid ones atomically in PG first
+    const discoveryForRefunds = readDb();
+    const contractsForDiscovery = discoveryForRefunds.electricityContracts || [];
+    for (const bill of discoveryForRefunds.electricityBills || []) {
+      const contract = contractsForDiscovery.find(c => c.studentId === bill.studentId && c.status === 'active');
+      if (!contract) continue;
+      const cDate = new Date(contract.contractDate || Date.now());
+      const cYear = cDate.getFullYear();
+      const cMonth = cDate.getMonth() + 1;
+      if (bill.periodYear < cYear || (bill.periodYear === cYear && bill.periodMonth < cMonth)) {
+        let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
+        if (bill.status === 'pagado') {
+          const refundKey = `refund_elec_${bill.id}`;
+          try {
+            refundPostCommit = await withPostgresTransaction(async (client) => {
+              const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
+              if (checkIdem.rows.length > 0) return { refunded: false };
+
+              const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [bill.studentId]);
+              if (accRes.rows.length === 0) return { refunded: false };
+
+              const currentBalance = Number(accRes.rows[0].saldo);
+              const newBalance = Math.round((currentBalance + bill.totalAmount) * 100) / 100;
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, bill.studentId]);
+
+              const movId = generateId('mov-refund');
+              await client.query(
+                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                 VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'iberluz-comercializadora', 'IberLuz Suministro Eléctrico S.A.', 'ES00-IBER-LUZ-0000', $2, $5, $6)`,
+                [movId, bill.studentId, bill.totalAmount, `Abono por regularización factura eléctrica pre-contrato Mes ${bill.periodMonth}/${bill.periodYear}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
+              );
+
+              await client.query("UPDATE facturas_electricidad SET estado = 'anulada' WHERE id = $1", [bill.id]).catch(() => {});
+
+              await client.query(
+                "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
+                [refundKey, JSON.stringify({ refunded: true, amount: bill.totalAmount })]
+              );
+
+              return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
+            });
+          } catch (refundErr) {
+            console.error('[Electricity Refund Error]:', refundErr);
+            continue;
+          }
+        }
+
+        try {
+          const freshDb = readDb();
+          if (!freshDb.users) freshDb.users = [];
+          const studentIdx = freshDb.users.findIndex(u => u.id === bill.studentId);
+          if (studentIdx === -1 && freshDb.users.length <= 1 && bill.studentId !== 'profesor-1') {
+            console.warn('[Electricity Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+            continue;
+          }
+
+          let dbDirty = false;
+          if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
+            const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
+            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
+              (t.senderId === bill.studentId || t.receiverId === bill.studentId) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
+              freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
+              dbDirty = true;
+            }
+            if (freshDb.transfers) {
+              const prevLen = freshDb.transfers.length;
+              freshDb.transfers = freshDb.transfers.filter(t => !t.concept.includes(`factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear}`));
+              if (freshDb.transfers.length !== prevLen) dbDirty = true;
+            }
+          }
+          if (freshDb.electricityBills) {
+            const prevLen = freshDb.electricityBills.length;
+            freshDb.electricityBills = freshDb.electricityBills.filter(b => b.id !== bill.id);
+            if (freshDb.electricityBills.length !== prevLen) dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(freshDb);
+            modified = true;
+          }
+        } catch (localSyncErr) {
+          console.error('[Electricity Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
+        }
+      }
+    }
+
+    // 1. Generate bill for previous completed month if not existing
+    const genSnapshot = readDb();
+    for (const contract of (genSnapshot.electricityContracts || []).filter(c => c.status === 'active')) {
+      const existingBill = (genSnapshot.electricityBills || []).find(
+        b => b.studentId === contract.studentId && b.periodMonth === prevMonth && b.periodYear === prevYear
+      );
+      if (!existingBill) {
+        const newBill = calculateElectricityForStudent(contract.studentId, prevMonth, prevYear, genSnapshot);
+        if (newBill) {
+          await syncElectricityBillToSupabase(newBill);
+          try {
+            const freshDb = readDb();
+            if (!freshDb.electricityBills) freshDb.electricityBills = [];
+            const alreadyInFresh = freshDb.electricityBills.some(
+              b => b.id === newBill.id || (b.studentId === newBill.studentId && b.periodMonth === prevMonth && b.periodYear === prevYear)
+            );
+            if (!alreadyInFresh) {
+              freshDb.electricityBills.push(newBill);
+              writeDb(freshDb);
+            }
+            modified = true;
+          } catch (localSyncErr) {
+            console.error('[Electricity Bill Gen Post-Sync db.json Warning]:', localSyncErr);
+          }
+        }
+      }
+    }
+
+    // 2. Automated electricity payment on the 1st of each month (or any time past due date)
+    if (currentDay >= 1) {
+      const paySnapshot = readDb();
+      const pendingBills = (paySnapshot.electricityBills || []).filter(
+        b => b.status === 'pendiente' && new Date(b.dueDate) <= now
+      );
+
+      for (const bill of pendingBills) {
+        const student = (paySnapshot.users || []).find(u => u.id === bill.studentId && u.role === 'student');
+        if (!student) continue;
+
+        const txId = generateId('tx');
+        const nowIso = now.toISOString();
+        const concept = `Pago domiciliado de factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear} (Nº ${bill.billNumber})`;
+        const rawIdemKey = `electricity_payment_${bill.studentId}_${bill.id || bill.billNumber}`;
+
+        let txOutcome: any = null;
+        try {
+          txOutcome = await executeWithIdempotency(rawIdemKey, async (key) => {
+            return await withPostgresTransaction(async (client) => {
+              const accRes = await client.query(
+                'SELECT id, alumno, saldo, account_number, usuario, password, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
+                [bill.studentId]
+              );
+              if (accRes.rows.length === 0) {
+                return { status: 'no_account' as const };
+              }
+
+              const currentBal = Number(accRes.rows[0].saldo);
+              const studentDisplayName = accRes.rows[0].alumno || student.name;
+              if (currentBal < bill.totalAmount) {
+                return {
+                  status: 'insufficient_funds' as const,
+                  billId: bill.id,
+                  logEntry: {
+                    id: generateId('log'),
+                    action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
+                    details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${studentDisplayName}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${currentBal}€`,
+                    timestamp: nowIso,
+                    studentId: student.id,
+                    studentName: studentDisplayName
+                  }
+                };
+              }
+
+              const newBal = Math.round((currentBal - bill.totalAmount) * 100) / 100;
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, student.id]);
+
+              await client.query(
+                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [
+                  txId + '-out',
+                  student.id,
+                  bill.totalAmount,
+                  nowIso,
+                  concept,
+                  student.id,
+                  studentDisplayName,
+                  accRes.rows[0].account_number,
+                  'iberluz-comercializadora',
+                  'IberLuz Comercializadora S.A.',
+                  'ES210001000299887722'
+                ]
+              );
+
+              const paidBillCopy: ElectricityBill = {
+                ...bill,
+                status: 'pagado',
+                paidDate: nowIso
+              };
+              await syncElectricityBillToSupabase(paidBillCopy, client);
+
+              const transfer: Transfer = {
+                id: txId,
+                senderId: student.id,
+                senderName: studentDisplayName,
+                senderAccount: accRes.rows[0].account_number,
+                receiverId: 'iberluz-comercializadora',
+                receiverName: 'IberLuz Comercializadora S.A.',
+                receiverAccount: 'ES210001000299887722',
+                amount: bill.totalAmount,
+                concept,
+                timestamp: nowIso
+              };
+
+              const logEntry = {
+                id: `log_elec_${bill.id || bill.billNumber}`,
+                action: 'ELECTRICITY_AUTOMATED_PAYMENT',
+                details: `Pago automático de electricidad IberLuz realizado el día 1 para ${studentDisplayName}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
+                timestamp: nowIso,
+                studentId: student.id,
+                studentName: studentDisplayName
+              };
+
+              return {
+                status: 'paid' as const,
+                studentId: accRes.rows[0].id,
+                billId: bill.id,
+                paidDate: nowIso,
+                newBalance: newBal,
+                transfer,
+                logEntry,
+                committedAtIso: nowIso
+              };
+            }, key);
+          });
+        } catch (elecTxErr) {
+          console.error(`[Electricity Payment PG Error for Bill ${bill.billNumber}]:`, elecTxErr);
+          continue;
+        }
+
+        if (txOutcome && (txOutcome === true || txOutcome.status === 'paid')) {
+          try {
+            const freshDb = readDb();
+            if (!freshDb.users) freshDb.users = [];
+            if (!freshDb.electricityBills) freshDb.electricityBills = [];
+            if (!freshDb.transfers) freshDb.transfers = [];
+            if (!freshDb.systemLogs) freshDb.systemLogs = [];
+
+            const targetStudentId = txOutcome.studentId || bill.studentId;
+            const memStudent = freshDb.users.find(u => u.id === targetStudentId);
+            if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
+              console.warn('[Electricity Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+            } else {
+              let dbDirty = false;
+              const memBill = freshDb.electricityBills.find(b => b.id === (txOutcome.billId || bill.id));
+              const paidDateToSet = txOutcome.paidDate || nowIso;
+              if (memBill && (memBill.status !== 'pagado' || memBill.paidDate !== paidDateToSet)) {
+                memBill.status = 'pagado';
+                memBill.paidDate = paidDateToSet;
+                dbDirty = true;
+              }
+              if (txOutcome.newBalance !== undefined && memStudent) {
+                const confirmedTimeMs = Date.parse(txOutcome.committedAtIso || paidDateToSet);
+                const createdTxId = txOutcome.transfer?.id;
+                const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                  (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
+                  t.id !== createdTxId &&
+                  Date.parse(t.timestamp) > confirmedTimeMs
+                );
+                if (!hasNewerTransfer && memStudent.balance !== txOutcome.newBalance) {
+                  memStudent.balance = txOutcome.newBalance;
+                  dbDirty = true;
+                }
+              }
+              if (txOutcome.transfer && !freshDb.transfers.some(t => t.id === txOutcome.transfer.id)) {
+                freshDb.transfers.unshift(txOutcome.transfer);
+                dbDirty = true;
+              }
+              if (txOutcome.logEntry && !freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
+                freshDb.systemLogs.unshift(txOutcome.logEntry);
+                dbDirty = true;
+              }
+              if (dbDirty) {
+                writeDb(freshDb);
+              }
+            }
+          } catch (localSyncErr) {
+            console.error('[Electricity Post-COMMIT db.json Sync Warning]:', localSyncErr);
+          }
+          modified = true;
+        } else if (txOutcome && txOutcome.status === 'insufficient_funds' && txOutcome.logEntry) {
+          try {
+            const freshDb = readDb();
+            if (!freshDb.systemLogs) freshDb.systemLogs = [];
+            if (!freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
+              freshDb.systemLogs.unshift(txOutcome.logEntry);
+              writeDb(freshDb);
+            }
+          } catch (localSyncErr) {
+            console.error('[Electricity Insufficient Funds Log Sync Warning]:', localSyncErr);
+          }
+        }
+      }
+    }
+
+    return modified;
+  }
+
+  // Fallback in-memory when PostgreSQL is not configured (lectura fresca y mutación síncrona sin awaits)
+  const db = readDb();
   if (!db.electricityContracts) db.electricityContracts = [];
   if (!db.electricityBills) db.electricityBills = [];
+  if (!db.transfers) db.transfers = [];
+  if (!db.systemLogs) db.systemLogs = [];
 
   let modified = false;
 
@@ -7035,39 +7523,6 @@ async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<
       const cMonth = cDate.getMonth() + 1;
       if (bill.periodYear < cYear || (bill.periodYear === cYear && bill.periodMonth < cMonth)) {
         if (bill.status === 'pagado') {
-          const refundKey = `refund_elec_${bill.id}`;
-          if (dbPool) {
-            try {
-              await withPostgresTransaction(async (client) => {
-                const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
-                if (checkIdem.rows.length > 0) return;
-
-                const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [bill.studentId]);
-                if (accRes.rows.length === 0) return;
-
-                const currentBalance = Number(accRes.rows[0].saldo);
-                const newBalance = Math.round((currentBalance + bill.totalAmount) * 100) / 100;
-                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, bill.studentId]);
-
-                const movId = generateId('mov-refund');
-                await client.query(
-                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                   VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'iberluz-comercializadora', 'IberLuz Suministro Eléctrico S.A.', 'ES00-IBER-LUZ-0000', $2, $5, $6)`,
-                  [movId, bill.studentId, bill.totalAmount, `Abono por regularización factura eléctrica pre-contrato Mes ${bill.periodMonth}/${bill.periodYear}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
-                );
-
-                await client.query("UPDATE facturas_electricidad SET estado = 'anulada' WHERE id = $1", [bill.id]).catch(() => {});
-
-                await client.query(
-                  "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
-                  [refundKey, JSON.stringify({ refunded: true, amount: bill.totalAmount })]
-                );
-              });
-            } catch (refundErr) {
-              console.error('[Electricity Refund Error]:', refundErr);
-            }
-          }
-
           const student = db.users.find(u => u.id === bill.studentId);
           if (student) {
             student.balance = Math.round((student.balance + bill.totalAmount) * 100) / 100;
@@ -7075,26 +7530,14 @@ async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<
           if (db.transfers) {
             db.transfers = db.transfers.filter(t => !t.concept.includes(`factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear}`));
           }
-          modified = true;
         }
-        continue; // Skip invalid bill
+        modified = true;
+        continue;
       }
     }
     validBills.push(bill);
   }
   db.electricityBills = validBills;
-
-  const now = new Date();
-  const currentDay = now.getDate();
-  const currentMonth = now.getMonth() + 1;
-  const currentYear = now.getFullYear();
-
-  let prevMonth = currentMonth - 1;
-  let prevYear = currentYear;
-  if (prevMonth < 1) {
-    prevMonth = 12;
-    prevYear = currentYear - 1;
-  }
 
   // 1. Generate bill for previous completed month if not existing
   for (const contract of db.electricityContracts.filter(c => c.status === 'active')) {
@@ -7106,9 +7549,6 @@ async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<
       const newBill = calculateElectricityForStudent(contract.studentId, prevMonth, prevYear, db);
       if (newBill) {
         db.electricityBills.push(newBill);
-        if (dbPool) {
-          await syncElectricityBillToSupabase(newBill);
-        }
         modified = true;
       }
     }
@@ -7127,131 +7567,45 @@ async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<
       const txId = generateId('tx');
       const nowIso = now.toISOString();
       const concept = `Pago domiciliado de factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear} (Nº ${bill.billNumber})`;
-      const rawIdemKey = `electricity_payment_${bill.studentId}_${bill.id || bill.billNumber}`;
 
-      if (dbPool) {
-        const paidSuccessfully = await executeWithIdempotency(rawIdemKey, async (key) => {
-          return await withPostgresTransaction(async (client) => {
-            // 1. SELECT cuentas FOR UPDATE
-            const accRes = await client.query(
-              'SELECT id, alumno, saldo, account_number, usuario, password, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
-              [bill.studentId]
-            );
-            if (accRes.rows.length === 0) return false;
+      if (student.balance >= bill.totalAmount) {
+        student.balance = Math.round((student.balance - bill.totalAmount) * 100) / 100;
+        bill.status = 'pagado';
+        bill.paidDate = nowIso;
+        modified = true;
 
-            const currentBal = Number(accRes.rows[0].saldo);
-            if (currentBal < bill.totalAmount) {
-              // Insufficient funds: do not debit account
-              db.systemLogs.unshift({
-                id: generateId('log'),
-                action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
-                details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${student.name}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${currentBal}€`,
-                timestamp: nowIso,
-                studentId: student.id,
-                studentName: student.name
-              });
-              return false;
-            }
+        const transfer: Transfer = {
+          id: txId,
+          senderId: student.id,
+          senderName: student.name,
+          senderAccount: student.accountNumber,
+          receiverId: 'iberluz-comercializadora',
+          receiverName: 'IberLuz Comercializadora S.A.',
+          receiverAccount: 'ES210001000299887722',
+          amount: bill.totalAmount,
+          concept,
+          timestamp: nowIso
+        };
+        db.transfers.unshift(transfer);
 
-            const newBal = Math.round((currentBal - bill.totalAmount) * 100) / 100;
-            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, student.id]);
-
-            await client.query(
-              `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-               VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-              [
-                txId + '-out',
-                student.id,
-                bill.totalAmount,
-                nowIso,
-                concept,
-                student.id,
-                student.name,
-                accRes.rows[0].account_number,
-                'iberluz-comercializadora',
-                'IberLuz Comercializadora S.A.',
-                'ES210001000299887722'
-              ]
-            );
-
-            bill.status = 'pagado';
-            bill.paidDate = nowIso;
-            await syncElectricityBillToSupabase(bill, client);
-
-            // Post-commit local updates
-            student.balance = newBal;
-            const transfer: Transfer = {
-              id: txId,
-              senderId: student.id,
-              senderName: student.name,
-              senderAccount: accRes.rows[0].account_number,
-              receiverId: 'iberluz-comercializadora',
-              receiverName: 'IberLuz Comercializadora S.A.',
-              receiverAccount: 'ES210001000299887722',
-              amount: bill.totalAmount,
-              concept,
-              timestamp: nowIso
-            };
-            if (!db.transfers) db.transfers = [];
-            db.transfers.unshift(transfer);
-
-            db.systemLogs.unshift({
-              id: generateId('log'),
-              action: 'ELECTRICITY_AUTOMATED_PAYMENT',
-              details: `Pago automático de electricidad IberLuz realizado el día 1 para ${student.name}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
-              timestamp: nowIso,
-              studentId: student.id,
-              studentName: student.name
-            });
-
-            return true;
-          }, key);
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'ELECTRICITY_AUTOMATED_PAYMENT',
+          details: `Pago automático de electricidad IberLuz realizado el día 1 para ${student.name}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
+          timestamp: nowIso,
+          studentId: student.id,
+          studentName: student.name
         });
-
-        if (paidSuccessfully) {
-          modified = true;
-        }
       } else {
-        // Fallback if no PostgreSQL
-        if (student.balance >= bill.totalAmount) {
-          student.balance = Math.round((student.balance - bill.totalAmount) * 100) / 100;
-          bill.status = 'pagado';
-          bill.paidDate = nowIso;
-          modified = true;
-
-          const transfer: Transfer = {
-            id: txId,
-            senderId: student.id,
-            senderName: student.name,
-            senderAccount: student.accountNumber,
-            receiverId: 'iberluz-comercializadora',
-            receiverName: 'IberLuz Comercializadora S.A.',
-            receiverAccount: 'ES210001000299887722',
-            amount: bill.totalAmount,
-            concept,
-            timestamp: nowIso
-          };
-          if (!db.transfers) db.transfers = [];
-          db.transfers.unshift(transfer);
-
-          db.systemLogs.unshift({
-            id: generateId('log'),
-            action: 'ELECTRICITY_AUTOMATED_PAYMENT',
-            details: `Pago automático de electricidad IberLuz realizado el día 1 para ${student.name}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
-            timestamp: nowIso,
-            studentId: student.id,
-            studentName: student.name
-          });
-        } else {
-          db.systemLogs.unshift({
-            id: generateId('log'),
-            action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
-            details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${student.name}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${student.balance}€`,
-            timestamp: nowIso,
-            studentId: student.id,
-            studentName: student.name
-          });
-        }
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
+          details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${student.name}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${student.balance}€`,
+          timestamp: nowIso,
+          studentId: student.id,
+          studentName: student.name
+        });
+        modified = true;
       }
     }
   }
@@ -7263,12 +7617,366 @@ async function checkAndProcessAutomatedElectricity(db: DatabaseSchema): Promise<
   return modified;
 }
 
-async function checkAndProcessAutomatedTelecom(db: DatabaseSchema): Promise<boolean> {
+async function checkAndProcessAutomatedTelecom(_db?: DatabaseSchema): Promise<boolean> {
+  const now = new Date();
+  const nowYear = now.getFullYear();
+  const nowMonth = now.getMonth() + 1;
+
+  if (dbPool) {
+    let modified = false;
+    const discoverySnapshot = readDb();
+    const activeContracts = (discoverySnapshot.telecomContracts || []).filter(c => c.status === 'active');
+
+    for (const contract of activeContracts) {
+      const studentSnapshot = (discoverySnapshot.users || []).find(u => u.id === contract.studentId && u.role === 'student');
+      if (!studentSnapshot) continue;
+
+      const cDate = new Date(contract.contractDate);
+      const startYear = cDate.getFullYear();
+      const startMonth = cDate.getMonth() + 1; // 1-indexed
+
+      // 1. Clean up any premature invoices created on contract sign-up date before the 1st of the following month
+      const freshForCleanup = readDb();
+      const prematureInvoices = (freshForCleanup.telecomInvoices || []).filter(inv => {
+        if (inv.contractId !== contract.id) return false;
+        const invDate = new Date(inv.issueDate);
+        const firstDueOfContract = new Date(startYear, startMonth, 1, 0, 0, 0);
+        return invDate < firstDueOfContract;
+      });
+
+      for (const premInv of prematureInvoices) {
+        let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
+        if (premInv.status === 'pagado') {
+          const refundKey = `refund_tel_${premInv.id}`;
+          try {
+            refundPostCommit = await withPostgresTransaction(async (client) => {
+              const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
+              if (checkIdem.rows.length > 0) return { refunded: false };
+
+              const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [studentSnapshot.id]);
+              if (accRes.rows.length === 0) return { refunded: false };
+
+              const currentBalance = Number(accRes.rows[0].saldo);
+              const newBalance = Math.round((currentBalance + premInv.totalAmount) * 100) / 100;
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentSnapshot.id]);
+
+              const movId = generateId('mov-refund');
+              await client.query(
+                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                 VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'telecom-provider', 'Compañía Telecomunicaciones', 'ES00-TEL-0000-0000', $2, $5, $6)`,
+                [movId, studentSnapshot.id, premInv.totalAmount, `Abono por regularización factura telecom pre-contrato ${premInv.invoiceNumber}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
+              );
+
+              await client.query("UPDATE facturas_telecom SET estado = 'anulada' WHERE id = $1", [premInv.id]).catch(() => {});
+
+              await client.query(
+                "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
+                [refundKey, JSON.stringify({ refunded: true, amount: premInv.totalAmount })]
+              );
+
+              return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
+            });
+          } catch (refundErr) {
+            console.error('[Telecom Refund Error]:', refundErr);
+            continue;
+          }
+        }
+
+        try {
+          const freshDb = readDb();
+          if (!freshDb.users) freshDb.users = [];
+          const studentIdx = freshDb.users.findIndex(u => u.id === studentSnapshot.id);
+          if (studentIdx === -1 && freshDb.users.length <= 1 && studentSnapshot.id !== 'profesor-1') {
+            console.warn('[Telecom Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+            continue;
+          }
+
+          let dbDirty = false;
+          if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
+            const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
+            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
+              (t.senderId === studentSnapshot.id || t.receiverId === studentSnapshot.id) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
+              freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
+              dbDirty = true;
+            }
+            if (freshDb.transfers) {
+              const prevLen = freshDb.transfers.length;
+              freshDb.transfers = freshDb.transfers.filter(t => !(t.senderId === studentSnapshot.id && t.amount === premInv.totalAmount && t.concept.includes(premInv.invoiceNumber)));
+              if (freshDb.transfers.length !== prevLen) dbDirty = true;
+            }
+          }
+          if (freshDb.telecomInvoices) {
+            const prevLen = freshDb.telecomInvoices.length;
+            freshDb.telecomInvoices = freshDb.telecomInvoices.filter(i => i.id !== premInv.id);
+            if (freshDb.telecomInvoices.length !== prevLen) dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(freshDb);
+            modified = true;
+          }
+        } catch (localSyncErr) {
+          console.error('[Telecom Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
+        }
+      }
+
+      // 2. Process billing for any completed month where payment is due (due on 1st of month M+1)
+      let curY = startYear;
+      let curM = startMonth;
+
+      while (curY < nowYear || (curY === nowYear && curM <= nowMonth)) {
+        const paymentDueDate = new Date(curY, curM, 1, 9, 0, 0);
+
+        if (now >= paymentDueDate) {
+          const periodSnapshot = readDb();
+          const existingInvoice = (periodSnapshot.telecomInvoices || []).find(
+            inv => inv.contractId === contract.id && inv.periodMonth === curM && inv.periodYear === curY
+          );
+
+          if (!existingInvoice) {
+            const daysInMonth = new Date(curY, curM, 0).getDate();
+            let baseAmount = contract.monthlyPrice;
+            let isProrated = false;
+            let activeDays = daysInMonth;
+
+            if (curY === startYear && curM === startMonth) {
+              const startDay = cDate.getDate();
+              activeDays = Math.max(1, daysInMonth - startDay + 1);
+              baseAmount = Math.round((contract.monthlyPrice * (activeDays / daysInMonth)) * 100) / 100;
+              isProrated = true;
+            }
+
+            const ivaAmount = Math.round((baseAmount * 0.21) * 100) / 100;
+            const totalAmount = Math.round((baseAmount + ivaAmount) * 100) / 100;
+
+            const invoiceNumber = `TEL-${curY}-${String(curM).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
+            const invoiceConcept = isProrated
+              ? `Cuota proporcional de Servicio ${contract.planName} (${activeDays}/${daysInMonth} días del mes de alta ${curM}/${curY})`
+              : `Cuota Mensual de Servicio ${contract.planName} (Mes ${curM}/${curY})`;
+
+            const invoiceId = generateId('tel_inv');
+            const baseInvoice: TelecomInvoice = {
+              id: invoiceId,
+              invoiceNumber,
+              studentId: studentSnapshot.id,
+              studentName: studentSnapshot.name,
+              companyName: studentSnapshot.name,
+              nifCif: 'B-' + Math.floor(10000000 + Math.random() * 90000000),
+              contractId: contract.id,
+              planName: contract.planName,
+              provider: contract.provider,
+              periodMonth: curM,
+              periodYear: curY,
+              issueDate: paymentDueDate.toISOString(),
+              dueDate: paymentDueDate.toISOString(),
+              subtotal: baseAmount,
+              ivaRate: 21,
+              ivaAmount,
+              totalAmount,
+              status: 'pendiente',
+              items: [
+                {
+                  concept: invoiceConcept,
+                  amount: baseAmount
+                }
+              ],
+              paymentMethod: 'Adeudo directo automático en cuenta (1 de mes)'
+            };
+
+            const txId = generateId('tx');
+            const nowIso = now.toISOString();
+            const transferConcept = `Pago domiciliado cuota telecomunicaciones ${contract.planName} (${curM}/${curY})`;
+            const rawIdemKey = `telecom_payment_${contract.studentId}_${contract.id}_${curY}_${curM}`;
+
+            let txResult: any = null;
+            try {
+              txResult = await executeWithIdempotency(rawIdemKey, async (key) => {
+                return await withPostgresTransaction(async (client) => {
+                  const accRes = await client.query(
+                    'SELECT id, alumno, saldo, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
+                    [studentSnapshot.id]
+                  );
+                  if (accRes.rows.length === 0) {
+                    const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
+                    await syncTelecomInvoiceToSupabase(pendingInv, client);
+                    return { outcome: 'no_account' as const, invoice: pendingInv };
+                  }
+
+                  const currentBal = Number(accRes.rows[0].saldo);
+                  const studentDisplayName = accRes.rows[0].alumno || studentSnapshot.name;
+                  if (currentBal >= totalAmount) {
+                    const newBal = Math.round((currentBal - totalAmount) * 100) / 100;
+                    await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, studentSnapshot.id]);
+
+                    await client.query(
+                      `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                       VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                      [
+                        txId + '-out',
+                        studentSnapshot.id,
+                        totalAmount,
+                        nowIso,
+                        transferConcept,
+                        studentSnapshot.id,
+                        studentDisplayName,
+                        accRes.rows[0].account_number,
+                        'telecom-provider',
+                        contract.provider,
+                        'ES880004000199223344'
+                      ]
+                    );
+
+                    const paidInv: TelecomInvoice = {
+                      ...baseInvoice,
+                      status: 'pagado',
+                      paidDate: paymentDueDate.toISOString()
+                    };
+                    await syncTelecomInvoiceToSupabase(paidInv, client);
+
+                    const transfer: Transfer = {
+                      id: txId,
+                      senderId: studentSnapshot.id,
+                      senderName: studentDisplayName,
+                      senderAccount: accRes.rows[0].account_number,
+                      receiverId: 'telecom-provider',
+                      receiverName: contract.provider,
+                      receiverAccount: 'ES880004000199223344',
+                      amount: totalAmount,
+                      concept: transferConcept,
+                      timestamp: paymentDueDate.toISOString()
+                    };
+
+                    const logEntry = {
+                      id: `log_tel_${contract.id}_${curY}_${curM}`,
+                      action: 'TELECOM_AUTOMATED_PAYMENT',
+                      details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${studentDisplayName}: ${totalAmount}€ (IVA incl.)`,
+                      timestamp: paymentDueDate.toISOString(),
+                      studentId: studentSnapshot.id,
+                      studentName: studentDisplayName
+                    };
+
+                    return {
+                      outcome: 'paid' as const,
+                      studentId: accRes.rows[0].id,
+                      invoice: paidInv,
+                      newBalance: newBal,
+                      transfer,
+                      logEntry,
+                      committedAtIso: paymentDueDate.toISOString()
+                    };
+                  } else {
+                    const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
+                    await syncTelecomInvoiceToSupabase(pendingInv, client);
+
+                    const logEntry = {
+                      id: generateId('log'),
+                      action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
+                      details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${studentDisplayName}: ${totalAmount}€. Saldo actual: ${currentBal}€`,
+                      timestamp: nowIso,
+                      studentId: studentSnapshot.id,
+                      studentName: studentDisplayName
+                    };
+
+                    return {
+                      outcome: 'insufficient_funds' as const,
+                      studentId: accRes.rows[0].id,
+                      invoice: pendingInv,
+                      logEntry
+                    };
+                  }
+                }, key);
+              });
+            } catch (telTxErr) {
+              console.error(`[Telecom Billing PG Error for Contract ${contract.id} ${curM}/${curY}]:`, telTxErr);
+              curM++;
+              if (curM > 12) {
+                curM = 1;
+                curY++;
+              }
+              continue;
+            }
+
+            if (txResult && txResult.invoice) {
+              try {
+                const freshDb = readDb();
+                if (!freshDb.users) freshDb.users = [];
+                if (!freshDb.telecomInvoices) freshDb.telecomInvoices = [];
+                if (!freshDb.transfers) freshDb.transfers = [];
+                if (!freshDb.systemLogs) freshDb.systemLogs = [];
+
+                const targetStudentId = txResult.studentId || studentSnapshot.id;
+                const memStudent = freshDb.users.find(u => u.id === targetStudentId);
+                if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
+                  console.warn('[Telecom Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+                } else {
+                  let dbDirty = false;
+                  const invToSave: TelecomInvoice = txResult.invoice;
+                  const existingInvIdx = freshDb.telecomInvoices.findIndex(
+                    i => i.id === invToSave.id || (i.contractId === invToSave.contractId && i.periodMonth === invToSave.periodMonth && i.periodYear === invToSave.periodYear)
+                  );
+                  if (existingInvIdx === -1) {
+                    freshDb.telecomInvoices.unshift(invToSave);
+                    dbDirty = true;
+                  }
+
+                  if (txResult.outcome === 'paid') {
+                    if (txResult.newBalance !== undefined && memStudent) {
+                      const confirmedTimeMs = Date.parse(txResult.committedAtIso || invToSave.paidDate || nowIso);
+                      const createdTxId = txResult.transfer?.id;
+                      const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                        (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
+                        t.id !== createdTxId &&
+                        Date.parse(t.timestamp) > confirmedTimeMs
+                      );
+                      if (!hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
+                        memStudent.balance = txResult.newBalance;
+                        dbDirty = true;
+                      }
+                    }
+                    if (txResult.transfer && !freshDb.transfers.some(t => t.id === txResult.transfer.id)) {
+                      freshDb.transfers.unshift(txResult.transfer);
+                      dbDirty = true;
+                    }
+                  }
+
+                  if (txResult.logEntry && !freshDb.systemLogs.some(l => l.id === txResult.logEntry.id)) {
+                    freshDb.systemLogs.unshift(txResult.logEntry);
+                    dbDirty = true;
+                  }
+
+                  if (dbDirty) {
+                    writeDb(freshDb);
+                  }
+                }
+              } catch (localSyncErr) {
+                console.error('[Telecom Post-COMMIT db.json Sync Warning]:', localSyncErr);
+              }
+              modified = true;
+            }
+          }
+        }
+
+        curM++;
+        if (curM > 12) {
+          curM = 1;
+          curY++;
+        }
+      }
+    }
+
+    return modified;
+  }
+
+  // Fallback local mode (lectura fresca y mutación síncrona sin awaits)
+  const db = readDb();
   if (!db.telecomContracts) db.telecomContracts = [];
   if (!db.telecomInvoices) db.telecomInvoices = [];
+  if (!db.transfers) db.transfers = [];
+  if (!db.systemLogs) db.systemLogs = [];
 
   let modified = false;
-  const now = new Date();
   const activeContracts = db.telecomContracts.filter(c => c.status === 'active');
 
   for (const contract of activeContracts) {
@@ -7289,39 +7997,6 @@ async function checkAndProcessAutomatedTelecom(db: DatabaseSchema): Promise<bool
 
     for (const premInv of prematureInvoices) {
       if (premInv.status === 'pagado') {
-        const refundKey = `refund_tel_${premInv.id}`;
-        if (dbPool) {
-          try {
-            await withPostgresTransaction(async (client) => {
-              const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
-              if (checkIdem.rows.length > 0) return;
-
-              const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [student.id]);
-              if (accRes.rows.length === 0) return;
-
-              const currentBalance = Number(accRes.rows[0].saldo);
-              const newBalance = Math.round((currentBalance + premInv.totalAmount) * 100) / 100;
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, student.id]);
-
-              const movId = generateId('mov-refund');
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'telecom-provider', 'Compañía Telecomunicaciones', 'ES00-TEL-0000-0000', $2, $5, $6)`,
-                [movId, student.id, premInv.totalAmount, `Abono por regularización factura telecom pre-contrato ${premInv.invoiceNumber}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
-              );
-
-              await client.query("UPDATE facturas_telecom SET estado = 'anulada' WHERE id = $1", [premInv.id]).catch(() => {});
-
-              await client.query(
-                "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
-                [refundKey, JSON.stringify({ refunded: true, amount: premInv.totalAmount })]
-              );
-            });
-          } catch (refundErr) {
-            console.error('[Telecom Refund Error]:', refundErr);
-          }
-        }
-
         student.balance = Math.round((student.balance + premInv.totalAmount) * 100) / 100;
       }
       db.telecomInvoices = db.telecomInvoices.filter(i => i.id !== premInv.id);
@@ -7332,9 +8007,6 @@ async function checkAndProcessAutomatedTelecom(db: DatabaseSchema): Promise<bool
     }
 
     // 2. Process billing for any completed month where payment is due (due on 1st of month M+1)
-    const nowYear = now.getFullYear();
-    const nowMonth = now.getMonth() + 1;
-
     let curY = startYear;
     let curM = startMonth;
 
@@ -7399,129 +8071,44 @@ async function checkAndProcessAutomatedTelecom(db: DatabaseSchema): Promise<bool
           const txId = generateId('tx');
           const nowIso = now.toISOString();
           const transferConcept = `Pago domiciliado cuota telecomunicaciones ${contract.planName} (${curM}/${curY})`;
-          const rawIdemKey = `telecom_payment_${contract.studentId}_${contract.id}_${curY}_${curM}`;
 
-          if (dbPool) {
-            await executeWithIdempotency(rawIdemKey, async (key) => {
-              return await withPostgresTransaction(async (client) => {
-                const accRes = await client.query(
-                  'SELECT id, alumno, saldo, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
-                  [student.id]
-                );
-                if (accRes.rows.length === 0) {
-                  await syncTelecomInvoiceToSupabase(invoice, client);
-                  return;
-                }
+          if (student.balance >= totalAmount) {
+            student.balance = Math.round((student.balance - totalAmount) * 100) / 100;
+            invoice.status = 'pagado';
+            invoice.paidDate = paymentDueDate.toISOString();
 
-                const currentBal = Number(accRes.rows[0].saldo);
-                if (currentBal >= totalAmount) {
-                  // Sufficient funds: deduct and mark paid
-                  const newBal = Math.round((currentBal - totalAmount) * 100) / 100;
-                  await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, student.id]);
+            const transfer: Transfer = {
+              id: txId,
+              senderId: student.id,
+              senderName: student.name,
+              senderAccount: student.accountNumber,
+              receiverId: 'telecom-provider',
+              receiverName: contract.provider,
+              receiverAccount: 'ES880004000199223344',
+              amount: totalAmount,
+              concept: transferConcept,
+              timestamp: paymentDueDate.toISOString()
+            };
+            db.transfers.unshift(transfer);
 
-                  await client.query(
-                    `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                     VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                    [
-                      txId + '-out',
-                      student.id,
-                      totalAmount,
-                      nowIso,
-                      transferConcept,
-                      student.id,
-                      student.name,
-                      accRes.rows[0].account_number,
-                      'telecom-provider',
-                      contract.provider,
-                      'ES880004000199223344'
-                    ]
-                  );
-
-                  invoice.status = 'pagado';
-                  invoice.paidDate = paymentDueDate.toISOString();
-                  await syncTelecomInvoiceToSupabase(invoice, client);
-
-                  student.balance = newBal;
-                  const transfer: Transfer = {
-                    id: txId,
-                    senderId: student.id,
-                    senderName: student.name,
-                    senderAccount: accRes.rows[0].account_number,
-                    receiverId: 'telecom-provider',
-                    receiverName: contract.provider,
-                    receiverAccount: 'ES880004000199223344',
-                    amount: totalAmount,
-                    concept: transferConcept,
-                    timestamp: paymentDueDate.toISOString()
-                  };
-                  if (!db.transfers) db.transfers = [];
-                  db.transfers.unshift(transfer);
-
-                  db.systemLogs.unshift({
-                    id: generateId('log'),
-                    action: 'TELECOM_AUTOMATED_PAYMENT',
-                    details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${student.name}: ${totalAmount}€ (IVA incl.)`,
-                    timestamp: paymentDueDate.toISOString(),
-                    studentId: student.id,
-                    studentName: student.name
-                  });
-                } else {
-                  // Insufficient funds: invoice remains 'pendiente'
-                  invoice.status = 'pendiente';
-                  await syncTelecomInvoiceToSupabase(invoice, client);
-
-                  db.systemLogs.unshift({
-                    id: generateId('log'),
-                    action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
-                    details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${student.name}: ${totalAmount}€. Saldo actual: ${currentBal}€`,
-                    timestamp: nowIso,
-                    studentId: student.id,
-                    studentName: student.name
-                  });
-                }
-              }, key);
+            db.systemLogs.unshift({
+              id: generateId('log'),
+              action: 'TELECOM_AUTOMATED_PAYMENT',
+              details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${student.name}: ${totalAmount}€ (IVA incl.)`,
+              timestamp: paymentDueDate.toISOString(),
+              studentId: student.id,
+              studentName: student.name
             });
           } else {
-            // Local mode fallback
-            if (student.balance >= totalAmount) {
-              student.balance = Math.round((student.balance - totalAmount) * 100) / 100;
-              invoice.status = 'pagado';
-              invoice.paidDate = paymentDueDate.toISOString();
-
-              const transfer: Transfer = {
-                id: txId,
-                senderId: student.id,
-                senderName: student.name,
-                senderAccount: student.accountNumber,
-                receiverId: 'telecom-provider',
-                receiverName: contract.provider,
-                receiverAccount: 'ES880004000199223344',
-                amount: totalAmount,
-                concept: transferConcept,
-                timestamp: paymentDueDate.toISOString()
-              };
-              if (!db.transfers) db.transfers = [];
-              db.transfers.unshift(transfer);
-
-              db.systemLogs.unshift({
-                id: generateId('log'),
-                action: 'TELECOM_AUTOMATED_PAYMENT',
-                details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${student.name}: ${totalAmount}€ (IVA incl.)`,
-                timestamp: paymentDueDate.toISOString(),
-                studentId: student.id,
-                studentName: student.name
-              });
-            } else {
-              invoice.status = 'pendiente';
-              db.systemLogs.unshift({
-                id: generateId('log'),
-                action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
-                details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${student.name}: ${totalAmount}€. Saldo actual: ${student.balance}€`,
-                timestamp: nowIso,
-                studentId: student.id,
-                studentName: student.name
-              });
-            }
+            invoice.status = 'pendiente';
+            db.systemLogs.unshift({
+              id: generateId('log'),
+              action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
+              details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${student.name}: ${totalAmount}€. Saldo actual: ${student.balance}€`,
+              timestamp: nowIso,
+              studentId: student.id,
+              studentName: student.name
+            });
           }
 
           db.telecomInvoices.unshift(invoice);
@@ -8750,30 +9337,69 @@ const handleAdjustBalanceRoute = async (req: express.Request, res: express.Respo
           );
         }
 
-        // Update in-memory state
-        const db = readDb();
-        const userIndex = db.users.findIndex(u => u.id === id);
-        let updatedUser = null;
-        if (userIndex !== -1) {
-          db.users[userIndex].balance = newBalance;
-          updatedUser = db.users[userIndex];
-        }
-        if (forcedTransfer) {
-          db.transfers.unshift(forcedTransfer);
-        }
+        const nowIso = forcedTransfer?.timestamp || new Date().toISOString();
         const newLog: SystemLog = {
           id: generateId('log'),
           action: 'BALANCE_ADJUSTMENT',
           details: `Transacción forzada (${isAdd ? 'Ingreso' : 'Deducción'}) para ${userRow.alumno}. Concepto: "${defaultConcept}". Importe: ${transferAmount} €, Anterior: ${oldBalance} €, Nuevo: ${newBalance} €`,
-          timestamp: new Date().toISOString()
+          timestamp: nowIso
         };
-        db.systemLogs.unshift(newLog);
-        writeDb(db);
 
-        return { user: sanitizeUserRecord(updatedUser || userRow, true), updatedBalance: newBalance };
+        const publicUser = sanitizeUserRecord({ ...userRow, balance: newBalance }, true);
+        return {
+          user: publicUser,
+          updatedBalance: newBalance,
+          _postCommitData: {
+            targetUserId: id,
+            newBalance,
+            forcedTransfer,
+            newLog,
+            committedAtIso: nowIso
+          }
+        };
       });
 
-      return res.json(result);
+      if (result && (result as any)._postCommitData) {
+        try {
+          const pc = (result as any)._postCommitData;
+          const db = readDb();
+          if (!db.users) db.users = [];
+          if (!db.transfers) db.transfers = [];
+          if (!db.systemLogs) db.systemLogs = [];
+
+          const userIndex = db.users.findIndex(u => u.id === pc.targetUserId);
+          if (userIndex === -1 && db.users.length <= 1 && pc.targetUserId !== 'profesor-1') {
+            console.warn('[Adjust Balance Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el usuario; se omite writeDb para evitar pérdida de datos.');
+          } else {
+            let dbDirty = false;
+            const confirmedTimeMs = Date.parse(pc.committedAtIso);
+            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+              (t.senderId === pc.targetUserId || t.receiverId === pc.targetUserId) &&
+              (!pc.forcedTransfer || t.id !== pc.forcedTransfer.id) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (userIndex !== -1 && !hasNewerTransfer && db.users[userIndex].balance !== pc.newBalance) {
+              db.users[userIndex].balance = pc.newBalance;
+              dbDirty = true;
+            }
+            if (pc.forcedTransfer && !db.transfers.some(t => t.id === pc.forcedTransfer.id)) {
+              db.transfers.unshift(pc.forcedTransfer);
+              dbDirty = true;
+            }
+            if (pc.newLog && !db.systemLogs.some(l => l.id === pc.newLog.id)) {
+              db.systemLogs.unshift(pc.newLog);
+              dbDirty = true;
+            }
+            if (dbDirty) {
+              writeDb(db);
+            }
+          }
+        } catch (localSyncErr) {
+          console.error('[Adjust Balance Post-COMMIT db.json Sync Warning]:', localSyncErr);
+        }
+      }
+
+      return res.json({ user: result.user, updatedBalance: result.updatedBalance });
     } else {
       // Fallback in-memory
       const db = readDb();
@@ -9333,16 +9959,18 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
             ]
           );
 
-          // Update in-memory local state
-          const db = readDb();
-          const sIdx = db.users.findIndex(u => u.id === senderId);
-          if (sIdx !== -1) db.users[sIdx].balance = newSenderBalance;
-          const rIdx = db.users.findIndex(u => u.id === receiverId);
-          if (rIdx !== -1) db.users[rIdx].balance = newReceiverBalance;
-          db.transfers.unshift(newTransfer);
-          writeDb(db);
-
-          return { success: true, transfer: newTransfer, senderBalance: newSenderBalance };
+          return {
+            success: true,
+            transfer: newTransfer,
+            senderBalance: newSenderBalance,
+            _postCommitData: {
+              senderId,
+              receiverId,
+              newSenderBalance,
+              newReceiverBalance,
+              newTransfer
+            }
+          };
         }, key);
       } else {
         // Fallback in-memory
@@ -9389,7 +10017,61 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
       }
     });
 
-    res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      try {
+        const pc = (result as any)._postCommitData;
+        const db = readDb();
+        if (!db.users) db.users = [];
+        if (!db.transfers) db.transfers = [];
+
+        const sIdx = db.users.findIndex(u => u.id === pc.senderId);
+        const rIdx = db.users.findIndex(u => u.id === pc.receiverId);
+        if (sIdx === -1 && rIdx === -1 && db.users.length <= 1 && pc.senderId !== 'profesor-1' && pc.receiverId !== 'profesor-1') {
+          console.warn('[Transfer Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin los participantes; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(pc.newTransfer.timestamp);
+
+          if (sIdx !== -1) {
+            const hasNewerSenderTx = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+              (t.senderId === pc.senderId || t.receiverId === pc.senderId) &&
+              t.id !== pc.newTransfer.id &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (!hasNewerSenderTx && db.users[sIdx].balance !== pc.newSenderBalance) {
+              db.users[sIdx].balance = pc.newSenderBalance;
+              dbDirty = true;
+            }
+          }
+
+          if (rIdx !== -1) {
+            const hasNewerReceiverTx = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+              (t.senderId === pc.receiverId || t.receiverId === pc.receiverId) &&
+              t.id !== pc.newTransfer.id &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (!hasNewerReceiverTx && db.users[rIdx].balance !== pc.newReceiverBalance) {
+              db.users[rIdx].balance = pc.newReceiverBalance;
+              dbDirty = true;
+            }
+          }
+
+          if (!db.transfers.some(t => t.id === pc.newTransfer.id)) {
+            db.transfers.unshift(pc.newTransfer);
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Transfer Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    res.json(publicResult);
   } catch (err: any) {
     const isValidation = (err.statusCode && err.statusCode < 500) || (err.status && err.status < 500) || err.message?.includes('Saldo insuficiente') || err.message?.includes('no encontrado') || err.message?.includes('inválidos');
     if (isValidation) {
@@ -10396,12 +11078,6 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
               });
             }
 
-            // Sync in-memory DB snapshot
-            const db = readDb();
-            const sIdx = db.users.findIndex(u => u.id === studentId);
-            if (sIdx !== -1) db.users[sIdx].balance = newBalance;
-            const pIdx = db.properties.findIndex(p => p.id === propertyId);
-            if (pIdx !== -1) db.properties[pIdx].status = 'rented';
             const acquisition: PropertyAcquisition = {
               id: acquisitionId,
               propertyId: propertyRow.id,
@@ -10422,16 +11098,21 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
               monthlyRent: monthlyRentTotal,
               nextRentDueDate: nextDueDate.toISOString()
             };
-            db.acquisitions.unshift(acquisition);
-            db.paymentObligations.push(...generatedObligations);
-            db.transfers.unshift(newTransfer);
-            writeDb(db);
 
             return {
               success: true,
               message: `¡Contrato de alquiler formalizado con éxito! Se han deducido ${formatCurrency(initialPaymentTotal)} de fianza y primer mes de alquiler (IVA incl.).`,
               acquisition,
-              updatedBalance: newBalance
+              updatedBalance: newBalance,
+              _postCommitData: {
+                studentId,
+                propertyId,
+                propertyStatus: 'rented' as const,
+                newBalance,
+                acquisition,
+                generatedObligations,
+                newTransfer
+              }
             };
           }
 
@@ -10498,12 +11179,6 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
                 ]
               );
 
-              // Update in-memory
-              const db = readDb();
-              const sIdx = db.users.findIndex(u => u.id === studentId);
-              if (sIdx !== -1) db.users[sIdx].balance = newBalance;
-              const pIdx = db.properties.findIndex(p => p.id === propertyId);
-              if (pIdx !== -1) db.properties[pIdx].status = 'sold';
               const acquisition: PropertyAcquisition = {
                 id: acquisitionId,
                 propertyId: propertyRow.id,
@@ -10524,15 +11199,21 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
                 downPaymentPaid: totalPrice,
                 pendingBalance: 0
               };
-              db.acquisitions.unshift(acquisition);
-              db.transfers.unshift(newTransfer);
-              writeDb(db);
 
               return {
                 success: true,
                 message: `¡Compra al contado completada con éxito! Has adquirido la propiedad por ${formatCurrency(totalPrice)} (IVA 21% incl.).`,
                 acquisition,
-                updatedBalance: newBalance
+                updatedBalance: newBalance,
+                _postCommitData: {
+                  studentId,
+                  propertyId,
+                  propertyStatus: 'sold' as const,
+                  newBalance,
+                  acquisition,
+                  generatedObligations: [] as PaymentObligation[],
+                  newTransfer
+                }
               };
             } else {
               // Deferred purchase
@@ -10629,12 +11310,6 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
                 });
               }
 
-              // Update in-memory
-              const db = readDb();
-              const sIdx = db.users.findIndex(u => u.id === studentId);
-              if (sIdx !== -1) db.users[sIdx].balance = newBalance;
-              const pIdx = db.properties.findIndex(p => p.id === propertyId);
-              if (pIdx !== -1) db.properties[pIdx].status = 'sold';
               const acquisition: PropertyAcquisition = {
                 id: acquisitionId,
                 propertyId: propertyRow.id,
@@ -10655,17 +11330,22 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
                 downPaymentPaid: initialCashRequired,
                 pendingBalance: pendingBaseBalance
               };
-              db.acquisitions.unshift(acquisition);
-              db.paymentObligations.push(...generatedObligations);
-              db.transfers.unshift(newTransfer);
-              writeDb(db);
 
               const instrumentLabel = config.instrument === 'pagare' ? 'Pagaré' : config.instrument === 'letra_cambio' ? 'Letra de cambio' : 'Cuota Aplazada';
               return {
                 success: true,
                 message: `¡Compra aplazada formalizada! Se han abonado ${formatCurrency(initialCashRequired)} de entrada e IVA, y se han emitido ${count} ${instrumentLabel}s de ${formatNumber(installmentAmount)} €/mes.`,
                 acquisition,
-                updatedBalance: newBalance
+                updatedBalance: newBalance,
+                _postCommitData: {
+                  studentId,
+                  propertyId,
+                  propertyStatus: 'sold' as const,
+                  newBalance,
+                  acquisition,
+                  generatedObligations,
+                  newTransfer
+                }
               };
             }
           }
@@ -10721,7 +11401,69 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
       }
     });
 
-    return res.json(responseData);
+    if (dbPool && responseData && (responseData as any)._postCommitData) {
+      try {
+        const pc = (responseData as any)._postCommitData;
+        const db = readDb();
+        if (!db.users) db.users = [];
+        if (!db.properties) db.properties = [];
+        if (!db.acquisitions) db.acquisitions = [];
+        if (!db.paymentObligations) db.paymentObligations = [];
+        if (!db.transfers) db.transfers = [];
+
+        const sIdx = db.users.findIndex(u => u.id === pc.studentId);
+        if (sIdx === -1 && db.users.length <= 1 && pc.studentId !== 'profesor-1') {
+          console.warn('[Buy/Rent Property Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = pc.newTransfer?.timestamp ? Date.parse(pc.newTransfer.timestamp) : NaN;
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+            (t.senderId === pc.studentId || t.receiverId === pc.studentId) &&
+            (!pc.newTransfer || t.id !== pc.newTransfer.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+
+          if (sIdx !== -1 && !hasNewerTransfer && db.users[sIdx].balance !== pc.newBalance) {
+            db.users[sIdx].balance = pc.newBalance;
+            dbDirty = true;
+          }
+
+          const pIdx = db.properties.findIndex(p => p.id === pc.propertyId);
+          if (pIdx !== -1 && db.properties[pIdx].status !== pc.propertyStatus) {
+            db.properties[pIdx].status = pc.propertyStatus;
+            dbDirty = true;
+          }
+
+          if (pc.acquisition && !db.acquisitions.some(a => a.id === pc.acquisition.id)) {
+            db.acquisitions.unshift(pc.acquisition);
+            dbDirty = true;
+          }
+
+          if (Array.isArray(pc.generatedObligations) && pc.generatedObligations.length > 0) {
+            const existingOblIds = new Set(db.paymentObligations.map(o => o.id));
+            const newObls = pc.generatedObligations.filter((o: PaymentObligation) => !existingOblIds.has(o.id));
+            if (newObls.length > 0) {
+              db.paymentObligations.push(...newObls);
+              dbDirty = true;
+            }
+          }
+
+          if (pc.newTransfer && !db.transfers.some(t => t.id === pc.newTransfer.id)) {
+            db.transfers.unshift(pc.newTransfer);
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Buy/Rent Property Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData, ...publicResponse } = (responseData || {}) as any;
+    return res.json(publicResponse);
   } catch (err: any) {
     console.error('[Buy-Rent Concurrency Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar la operación inmobiliaria' });
@@ -12593,39 +13335,38 @@ app.post('/api/obligations/pay', requireAuth, async (req, res) => {
             }
           }
 
-          // Update in-memory DB snapshot
-          const db = readDb();
-          const sIdx = db.users.findIndex(u => u.id === studentId);
-          if (sIdx !== -1) db.users[sIdx].balance = newBalance;
-          const oIdx = db.paymentObligations.findIndex(o => o.id === obligationId);
-          let paidObligation = null;
-          if (oIdx !== -1) {
-            db.paymentObligations[oIdx].status = 'pagado';
-            db.paymentObligations[oIdx].paidDate = nowIso;
-            if (generatedRentalInvoice) {
-              db.paymentObligations[oIdx].rentalInvoice = generatedRentalInvoice;
-            }
-            paidObligation = db.paymentObligations[oIdx];
-          }
-          if (generatedRentalInvoice) {
-            if (!db.rentalInvoices) db.rentalInvoices = [];
-            const invIdx = db.rentalInvoices.findIndex(i => i.obligationId === generatedRentalInvoice!.obligationId);
-            if (invIdx !== -1) db.rentalInvoices[invIdx] = generatedRentalInvoice;
-            else db.rentalInvoices.unshift(generatedRentalInvoice);
-          }
-          const acq = db.acquisitions.find(a => a.id === oblRow.adquisicion_id);
-          if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
-            acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - oblAmount).toFixed(2)));
-          }
-          db.transfers.unshift(newTransfer);
-          writeDb(db);
+          const canonicalPaidObligation: PaymentObligation = {
+            id: String(oblRow.id),
+            acquisitionId: String(oblRow.adquisicion_id || ''),
+            studentId: String(oblRow.alumno_id),
+            studentName: String(oblRow.alumno_nombre || studentRow.alumno),
+            propertyTitle: String(oblRow.inmueble_titulo),
+            type: String(oblRow.tipo) as any,
+            amount: oblAmount,
+            dueDate: new Date(oblRow.fecha_vencimiento).toISOString(),
+            status: 'pagado',
+            paidDate: nowIso,
+            installmentNumber: Number(oblRow.numero_cuota || 1),
+            totalInstallments: Number(oblRow.total_cuotas || 1),
+            ...(generatedRentalInvoice ? { rentalInvoice: generatedRentalInvoice } : {})
+          };
 
           return {
             success: true,
             message: `¡Atención al vencimiento completada con éxito! Se han abonado ${formatCurrency(oblAmount)} correspondiente al ${instrumentName}.`,
             updatedBalance: newBalance,
-            paidObligation: paidObligation || { ...oblRow, status: 'pagado', paidDate: nowIso, rentalInvoice: generatedRentalInvoice },
+            paidObligation: canonicalPaidObligation,
             rentalInvoice: generatedRentalInvoice,
+            _postCommitData: {
+              studentId,
+              obligationId,
+              acquisitionId: oblRow.adquisicion_id || null,
+              oblAmount,
+              newBalance,
+              nowIso,
+              generatedRentalInvoice,
+              newTransfer
+            }
           };
         }, key);
       } else {
@@ -12673,7 +13414,82 @@ app.post('/api/obligations/pay', requireAuth, async (req, res) => {
       }
     });
 
-    res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      try {
+        const pc = (result as any)._postCommitData;
+        const db = readDb();
+        if (!db.users) db.users = [];
+        if (!db.paymentObligations) db.paymentObligations = [];
+        if (!db.acquisitions) db.acquisitions = [];
+        if (!db.transfers) db.transfers = [];
+
+        const sIdx = db.users.findIndex(u => u.id === pc.studentId);
+        if (sIdx === -1 && db.users.length <= 1 && pc.studentId !== 'profesor-1') {
+          console.warn('[Obligation Pay Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const alreadySyncedTransfer = pc.newTransfer ? db.transfers.some(t => t.id === pc.newTransfer.id) : true;
+          const confirmedTimeMs = pc.newTransfer?.timestamp ? Date.parse(pc.newTransfer.timestamp) : NaN;
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+            (t.senderId === pc.studentId || t.receiverId === pc.studentId) &&
+            (!pc.newTransfer || t.id !== pc.newTransfer.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+
+          if (sIdx !== -1 && !hasNewerTransfer && db.users[sIdx].balance !== pc.newBalance) {
+            db.users[sIdx].balance = pc.newBalance;
+            dbDirty = true;
+          }
+
+          const oIdx = db.paymentObligations.findIndex(o => o.id === pc.obligationId);
+          if (oIdx !== -1) {
+            if (db.paymentObligations[oIdx].status !== 'pagado') {
+              db.paymentObligations[oIdx].status = 'pagado';
+              db.paymentObligations[oIdx].paidDate = pc.nowIso;
+              dbDirty = true;
+            }
+            if (pc.generatedRentalInvoice && !db.paymentObligations[oIdx].rentalInvoice) {
+              db.paymentObligations[oIdx].rentalInvoice = pc.generatedRentalInvoice;
+              dbDirty = true;
+            }
+          }
+
+          if (pc.generatedRentalInvoice) {
+            if (!db.rentalInvoices) db.rentalInvoices = [];
+            const invIdx = db.rentalInvoices.findIndex(i => i.obligationId === pc.generatedRentalInvoice.obligationId);
+            if (invIdx === -1) {
+              db.rentalInvoices.unshift(pc.generatedRentalInvoice);
+              dbDirty = true;
+            } else if (db.rentalInvoices[invIdx].id !== pc.generatedRentalInvoice.id) {
+              db.rentalInvoices[invIdx] = pc.generatedRentalInvoice;
+              dbDirty = true;
+            }
+          }
+
+          if (!alreadySyncedTransfer && pc.acquisitionId) {
+            const acq = db.acquisitions.find(a => a.id === pc.acquisitionId);
+            if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
+              acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - pc.oblAmount).toFixed(2)));
+              dbDirty = true;
+            }
+          }
+
+          if (pc.newTransfer && !alreadySyncedTransfer) {
+            db.transfers.unshift(pc.newTransfer);
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Obligation Pay Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    res.json(publicResult);
   } catch (err: any) {
     console.error('[Obligation Pay Concurrency Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al abonar la obligación de pago' });
@@ -12795,26 +13611,31 @@ app.post('/api/taxes/pay', requireAuth, async (req, res) => {
             [txId + '-out', studentRow.id, taxAmount, nowIso, concept, studentRow.id, studentRow.alumno, studentRow.account_number, 'organismo-oficial', receiverName, receiverAccount]
           );
 
-          // Update in-memory DB snapshot
-          const db = readDb();
-          const sIdx = db.users.findIndex(u => u.id === studentId);
-          if (sIdx !== -1) db.users[sIdx].balance = newBalance;
-          if (!db.taxObligations) db.taxObligations = [];
-          const tIdx = db.taxObligations.findIndex(t => t.id === taxId);
-          let paidTax = null;
-          if (tIdx !== -1) {
-            db.taxObligations[tIdx].status = 'pagado';
-            db.taxObligations[tIdx].paidDate = nowIso;
-            paidTax = db.taxObligations[tIdx];
-          }
-          db.transfers.unshift(newTransfer);
-          writeDb(db);
+          const canonicalPaidTax: TaxObligation = {
+            id: String(taxRow.id),
+            studentId: String(taxRow.alumno_id),
+            studentName: String(taxRow.alumno_nombre || studentRow.alumno),
+            type: String(taxRow.tipo) as any,
+            concept: String(taxRow.concepto),
+            amount: taxAmount,
+            dueDate: taxRow.fecha_vencimiento ? new Date(taxRow.fecha_vencimiento).toISOString() : nowIso,
+            status: 'pagado',
+            paidDate: nowIso,
+            payrollRecordId: taxRow.nomina_id ? String(taxRow.nomina_id) : undefined
+          };
 
           return {
             success: true,
             message: `¡Liquidación tributaria completada con éxito! Se han abonado ${formatCurrency(taxAmount)} a ${receiverName}.`,
-            tax: paidTax || { ...taxRow, status: 'pagado', paidDate: nowIso },
-            updatedBalance: newBalance
+            tax: canonicalPaidTax,
+            updatedBalance: newBalance,
+            _postCommitData: {
+              studentId,
+              taxId,
+              newBalance,
+              nowIso,
+              newTransfer
+            }
           };
         }, key);
       } else {
@@ -12841,7 +13662,54 @@ app.post('/api/taxes/pay', requireAuth, async (req, res) => {
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      try {
+        const pc = (result as any)._postCommitData;
+        const db = readDb();
+        if (!db.users) db.users = [];
+        if (!db.taxObligations) db.taxObligations = [];
+        if (!db.transfers) db.transfers = [];
+
+        const sIdx = db.users.findIndex(u => u.id === pc.studentId);
+        if (sIdx === -1 && db.users.length <= 1 && pc.studentId !== 'profesor-1') {
+          console.warn('[Tax Pay Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = pc.newTransfer?.timestamp ? Date.parse(pc.newTransfer.timestamp) : NaN;
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && db.transfers.some(t =>
+            (t.senderId === pc.studentId || t.receiverId === pc.studentId) &&
+            (!pc.newTransfer || t.id !== pc.newTransfer.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+
+          if (sIdx !== -1 && !hasNewerTransfer && db.users[sIdx].balance !== pc.newBalance) {
+            db.users[sIdx].balance = pc.newBalance;
+            dbDirty = true;
+          }
+
+          const tIdx = db.taxObligations.findIndex(t => t.id === pc.taxId);
+          if (tIdx !== -1 && db.taxObligations[tIdx].status !== 'pagado') {
+            db.taxObligations[tIdx].status = 'pagado';
+            db.taxObligations[tIdx].paidDate = pc.nowIso;
+            dbDirty = true;
+          }
+
+          if (pc.newTransfer && !db.transfers.some(t => t.id === pc.newTransfer.id)) {
+            db.transfers.unshift(pc.newTransfer);
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Tax Pay Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Tax Pay Concurrency Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al liquidar la obligación fiscal' });
@@ -13655,6 +14523,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
 
           if (dbPool) {
             try {
+              let legacyPostCommitAction: (() => void) | null = null;
               await withPostgresTransaction(async (client) => {
                 // Lock payer and beneficiary accounts in alphabetical order to avoid deadlocks
                 const idsToLock = [payer.id, beneficiary.id].sort();
@@ -13725,38 +14594,6 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       [txId + '-out', payerRow.id, amount, nowIso, transferConcept, payer.id, payer.name, payer.accountNumber || pn.bankIban, 'corp-banco-central', 'Banco Central Mercantil (Liquidación de descuento)', 'ES210001000299887700']
                     );
 
-                    // Update memory and write to db.json
-                    const currentDb = readDb();
-                    const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
-                    if (targetMsg && targetMsg.promissoryNoteData) {
-                      targetMsg.promissoryNoteData.status = 'pagado';
-                      targetMsg.promissoryNoteData.maturityProcessed = true;
-                      targetMsg.promissoryNoteData.paidAt = nowIso;
-                      targetMsg.promissoryNoteData.paidTransferId = txId;
-                    }
-                    const pUser = (currentDb.users || []).find(u => u.id === payer.id);
-                    if (pUser) pUser.balance = newPayerBal;
-                    if (!currentDb.transfers) currentDb.transfers = [];
-                    currentDb.transfers.unshift(payTransfer);
-
-                    addNotification(
-                      currentDb,
-                      beneficiary.id,
-                      'Pagaré descontado atendido al vencimiento',
-                      `El deudor ${payer.name} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
-                      'transfer_received',
-                      txId
-                    );
-
-                    addNotification(
-                      currentDb,
-                      payer.id,
-                      'Cargo de pagaré al vencimiento',
-                      `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} emitido a favor de ${beneficiary.name}.`,
-                      'transfer_received',
-                      txId
-                    );
-
                     const successMaturityMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
@@ -13769,12 +14606,46 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       read: false,
                       type: 'text'
                     };
-                    currentDb.marketMessages.push(successMaturityMsg);
 
-                    writeDb(currentDb);
-                    syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
-                    syncMarketMessageToSupabase(successMaturityMsg).catch(e => console.error(e));
-                    modified = true;
+                    legacyPostCommitAction = () => {
+                      const currentDb = readDb();
+                      const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
+                      if (targetMsg && targetMsg.promissoryNoteData) {
+                        targetMsg.promissoryNoteData.status = 'pagado';
+                        targetMsg.promissoryNoteData.maturityProcessed = true;
+                        targetMsg.promissoryNoteData.paidAt = nowIso;
+                        targetMsg.promissoryNoteData.paidTransferId = txId;
+                      }
+                      const pUser = (currentDb.users || []).find(u => u.id === payer.id);
+                      if (pUser) pUser.balance = newPayerBal;
+                      if (!currentDb.transfers) currentDb.transfers = [];
+                      currentDb.transfers.unshift(payTransfer);
+
+                      addNotification(
+                        currentDb,
+                        beneficiary.id,
+                        'Pagaré descontado atendido al vencimiento',
+                        `El deudor ${payer.name} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      addNotification(
+                        currentDb,
+                        payer.id,
+                        'Cargo de pagaré al vencimiento',
+                        `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} emitido a favor de ${beneficiary.name}.`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      currentDb.marketMessages.push(successMaturityMsg);
+
+                      writeDb(currentDb);
+                      syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
+                      syncMarketMessageToSupabase(successMaturityMsg).catch(e => console.error(e));
+                      modified = true;
+                    };
                   } else if (isCollectionNote) {
                     const newBeneficiaryBal = Number((currentBeneficiaryBalance + amount).toFixed(2));
                     await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBeneficiaryBal, beneficiaryRow.id]);
@@ -13805,42 +14676,6 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       [txId + '-in', beneficiaryRow.id, amount, nowIso, transferConcept, payer.id, payer.name, payer.accountNumber || pn.bankIban, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000']
                     );
 
-                    // Update memory and write to db.json
-                    const currentDb = readDb();
-                    const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
-                    if (targetMsg && targetMsg.promissoryNoteData) {
-                      targetMsg.promissoryNoteData.status = 'pagado';
-                      targetMsg.promissoryNoteData.maturityProcessed = true;
-                      targetMsg.promissoryNoteData.paidAt = nowIso;
-                      targetMsg.promissoryNoteData.paidTransferId = txId;
-                      targetMsg.promissoryNoteData.collectionAutoCollectedAt = nowIso;
-                    }
-                    const pUser = (currentDb.users || []).find(u => u.id === payer.id);
-                    if (pUser) pUser.balance = newPayerBal;
-                    const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
-                    if (bUser) bUser.balance = newBeneficiaryBal;
-
-                    if (!currentDb.transfers) currentDb.transfers = [];
-                    currentDb.transfers.unshift(collectionPayTransfer);
-
-                    addNotification(
-                      currentDb,
-                      beneficiary.id,
-                      'Pagaré en gestión de cobro cobrado con éxito',
-                      `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${payer.name} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
-                      'transfer_received',
-                      txId
-                    );
-
-                    addNotification(
-                      currentDb,
-                      payer.id,
-                      'Cargo de pagaré al vencimiento (gestión de cobro)',
-                      `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} presentado en gestión de cobro por ${beneficiary.name}.`,
-                      'transfer_received',
-                      txId
-                    );
-
                     const successCollectionMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
@@ -13853,12 +14688,50 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       read: false,
                       type: 'text'
                     };
-                    currentDb.marketMessages.push(successCollectionMsg);
 
-                    writeDb(currentDb);
-                    syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
-                    syncMarketMessageToSupabase(successCollectionMsg).catch(e => console.error(e));
-                    modified = true;
+                    legacyPostCommitAction = () => {
+                      const currentDb = readDb();
+                      const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
+                      if (targetMsg && targetMsg.promissoryNoteData) {
+                        targetMsg.promissoryNoteData.status = 'pagado';
+                        targetMsg.promissoryNoteData.maturityProcessed = true;
+                        targetMsg.promissoryNoteData.paidAt = nowIso;
+                        targetMsg.promissoryNoteData.paidTransferId = txId;
+                        targetMsg.promissoryNoteData.collectionAutoCollectedAt = nowIso;
+                      }
+                      const pUser = (currentDb.users || []).find(u => u.id === payer.id);
+                      if (pUser) pUser.balance = newPayerBal;
+                      const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
+                      if (bUser) bUser.balance = newBeneficiaryBal;
+
+                      if (!currentDb.transfers) currentDb.transfers = [];
+                      currentDb.transfers.unshift(collectionPayTransfer);
+
+                      addNotification(
+                        currentDb,
+                        beneficiary.id,
+                        'Pagaré en gestión de cobro cobrado con éxito',
+                        `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${payer.name} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      addNotification(
+                        currentDb,
+                        payer.id,
+                        'Cargo de pagaré al vencimiento (gestión de cobro)',
+                        `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} presentado en gestión de cobro por ${beneficiary.name}.`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      currentDb.marketMessages.push(successCollectionMsg);
+
+                      writeDb(currentDb);
+                      syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
+                      syncMarketMessageToSupabase(successCollectionMsg).catch(e => console.error(e));
+                      modified = true;
+                    };
                   }
                 } else {
                   // Case B: Debtor does NOT have sufficient funds -> Return unpaid
@@ -13913,45 +14786,6 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       [txFeeId + '-out', beneficiaryRow.id, unpaidCommission, new Date(now.getTime() + 1000).toISOString(), feeReturnConcept, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Comisión de devolución de efectos)', 'ES210001000299887700']
                     );
 
-                    // Update memory and write to db.json
-                    const currentDb = readDb();
-                    const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
-                    if (targetMsg && targetMsg.promissoryNoteData) {
-                      targetMsg.promissoryNoteData.status = 'impagado';
-                      targetMsg.promissoryNoteData.maturityProcessed = true;
-                      targetMsg.promissoryNoteData.unpaidReturnedAt = nowIso;
-                      targetMsg.promissoryNoteData.unpaidFeeRate = 1;
-                      targetMsg.promissoryNoteData.unpaidFeeAmount = unpaidCommission;
-                      targetMsg.promissoryNoteData.unpaidNominalReimbursed = amount;
-                      targetMsg.promissoryNoteData.unpaidTotalDebited = totalDebitVendor;
-                      targetMsg.promissoryNoteData.unpaidReturnTransferId = txNominalId;
-                      targetMsg.promissoryNoteData.unpaidFeeTransferId = txFeeId;
-                    }
-                    const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
-                    if (bUser) bUser.balance = newBeneficiaryBal;
-
-                    if (!currentDb.transfers) currentDb.transfers = [];
-                    currentDb.transfers.unshift(feeReturnTransfer);
-                    currentDb.transfers.unshift(nominalReturnTransfer);
-
-                    addNotification(
-                      currentDb,
-                      beneficiary.id,
-                      'Pagaré descontado devuelto por impago (cargo de nominal + comisión)',
-                      `El deudor ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
-                      'transfer_received',
-                      txNominalId
-                    );
-
-                    addNotification(
-                      currentDb,
-                      payer.id,
-                      'Pagaré devuelto impagado al tenedor',
-                      `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${beneficiary.name}, quien podrá iniciar acciones ejecutivas judiciales.`,
-                      'transfer_received',
-                      txNominalId
-                    );
-
                     const protestMaturityMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
@@ -13964,12 +14798,53 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       read: false,
                       type: 'text'
                     };
-                    currentDb.marketMessages.push(protestMaturityMsg);
 
-                    writeDb(currentDb);
-                    syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
-                    syncMarketMessageToSupabase(protestMaturityMsg).catch(e => console.error(e));
-                    modified = true;
+                    legacyPostCommitAction = () => {
+                      const currentDb = readDb();
+                      const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
+                      if (targetMsg && targetMsg.promissoryNoteData) {
+                        targetMsg.promissoryNoteData.status = 'impagado';
+                        targetMsg.promissoryNoteData.maturityProcessed = true;
+                        targetMsg.promissoryNoteData.unpaidReturnedAt = nowIso;
+                        targetMsg.promissoryNoteData.unpaidFeeRate = 1;
+                        targetMsg.promissoryNoteData.unpaidFeeAmount = unpaidCommission;
+                        targetMsg.promissoryNoteData.unpaidNominalReimbursed = amount;
+                        targetMsg.promissoryNoteData.unpaidTotalDebited = totalDebitVendor;
+                        targetMsg.promissoryNoteData.unpaidReturnTransferId = txNominalId;
+                        targetMsg.promissoryNoteData.unpaidFeeTransferId = txFeeId;
+                      }
+                      const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
+                      if (bUser) bUser.balance = newBeneficiaryBal;
+
+                      if (!currentDb.transfers) currentDb.transfers = [];
+                      currentDb.transfers.unshift(feeReturnTransfer);
+                      currentDb.transfers.unshift(nominalReturnTransfer);
+
+                      addNotification(
+                        currentDb,
+                        beneficiary.id,
+                        'Pagaré descontado devuelto por impago (cargo de nominal + comisión)',
+                        `El deudor ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                        'transfer_received',
+                        txNominalId
+                      );
+
+                      addNotification(
+                        currentDb,
+                        payer.id,
+                        'Pagaré devuelto impagado al tenedor',
+                        `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${beneficiary.name}, quien podrá iniciar acciones ejecutivas judiciales.`,
+                        'transfer_received',
+                        txNominalId
+                      );
+
+                      currentDb.marketMessages.push(protestMaturityMsg);
+
+                      writeDb(currentDb);
+                      syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
+                      syncMarketMessageToSupabase(protestMaturityMsg).catch(e => console.error(e));
+                      modified = true;
+                    };
                   } else if (isCollectionNote) {
                     const unpaidCommission = 40.00;
                     const newBeneficiaryBal = Number((currentBeneficiaryBalance - unpaidCommission).toFixed(2));
@@ -13996,40 +14871,6 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       [txId + '-out', beneficiaryRow.id, unpaidCommission, nowIso, returnConcept, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Devolución de efectos en gestión de cobro)', 'ES210001000299887700']
                     );
 
-                    // Update memory and write to db.json
-                    const currentDb = readDb();
-                    const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
-                    if (targetMsg && targetMsg.promissoryNoteData) {
-                      targetMsg.promissoryNoteData.status = 'impagado';
-                      targetMsg.promissoryNoteData.maturityProcessed = true;
-                      targetMsg.promissoryNoteData.unpaidReturnedAt = nowIso;
-                      targetMsg.promissoryNoteData.collectionUnpaidFeeAmount = unpaidCommission;
-                      targetMsg.promissoryNoteData.unpaidReturnTransferId = txId;
-                    }
-                    const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
-                    if (bUser) bUser.balance = newBeneficiaryBal;
-
-                    if (!currentDb.transfers) currentDb.transfers = [];
-                    currentDb.transfers.unshift(returnTransfer);
-
-                    addNotification(
-                      currentDb,
-                      beneficiary.id,
-                      'Pagaré en gestión de cobro devuelto por impago',
-                      `El librador ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
-                      'transfer_received',
-                      txId
-                    );
-
-                    addNotification(
-                      currentDb,
-                      payer.id,
-                      'Pagaré Devuelto Impagado al Tenedor',
-                      `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${beneficiary.name}, quien podrá iniciar acciones ejecutivas en los Tribunales.`,
-                      'transfer_received',
-                      txId
-                    );
-
                     const protestCollectionMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
@@ -14042,15 +14883,54 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       read: false,
                       type: 'text'
                     };
-                    currentDb.marketMessages.push(protestCollectionMsg);
 
-                    writeDb(currentDb);
-                    syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
-                    syncMarketMessageToSupabase(protestCollectionMsg).catch(e => console.error(e));
-                    modified = true;
+                    legacyPostCommitAction = () => {
+                      const currentDb = readDb();
+                      const targetMsg = (currentDb.marketMessages || []).find(m => m.id === msg.id || (m.promissoryNoteData && m.promissoryNoteData.promissoryNoteNumber === pn.promissoryNoteNumber));
+                      if (targetMsg && targetMsg.promissoryNoteData) {
+                        targetMsg.promissoryNoteData.status = 'impagado';
+                        targetMsg.promissoryNoteData.maturityProcessed = true;
+                        targetMsg.promissoryNoteData.unpaidReturnedAt = nowIso;
+                        targetMsg.promissoryNoteData.collectionUnpaidFeeAmount = unpaidCommission;
+                        targetMsg.promissoryNoteData.unpaidReturnTransferId = txId;
+                      }
+                      const bUser = (currentDb.users || []).find(u => u.id === beneficiary.id);
+                      if (bUser) bUser.balance = newBeneficiaryBal;
+
+                      if (!currentDb.transfers) currentDb.transfers = [];
+                      currentDb.transfers.unshift(returnTransfer);
+
+                      addNotification(
+                        currentDb,
+                        beneficiary.id,
+                        'Pagaré en gestión de cobro devuelto por impago',
+                        `El librador ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      addNotification(
+                        currentDb,
+                        payer.id,
+                        'Pagaré Devuelto Impagado al Tenedor',
+                        `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${beneficiary.name}, quien podrá iniciar acciones ejecutivas en los Tribunales.`,
+                        'transfer_received',
+                        txId
+                      );
+
+                      currentDb.marketMessages.push(protestCollectionMsg);
+
+                      writeDb(currentDb);
+                      syncMarketMessageToSupabase(targetMsg || msg).catch(e => console.error(e));
+                      syncMarketMessageToSupabase(protestCollectionMsg).catch(e => console.error(e));
+                      modified = true;
+                    };
                   }
                 }
               });
+              if (legacyPostCommitAction) {
+                (legacyPostCommitAction as () => void)();
+              }
             } catch (err) {
               console.error(`[Promissory Maturity Concurrency Error] Error processing note ${pn.promissoryNoteNumber}:`, err);
             }
@@ -14383,33 +15263,38 @@ async function resolveCanonicalStudentAccount(
   return null;
 }
 
-async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudentId?: string): Promise<boolean> {
+async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStudentId?: string): Promise<boolean> {
   const now = new Date();
   let modified = false;
 
-  if (await processDiscountedPromissoryNotesMaturity(db, targetStudentId)) {
+  // 1. Vencimientos de pagarés (en PG usa postCommitAction propio con readDb fresco; en modo local persiste inmediatamente antes de continuar)
+  if (dbPool) {
+    if (await processDiscountedPromissoryNotesMaturity(readDb(), targetStudentId)) {
+      modified = true;
+    }
+  } else {
+    const promDb = readDb();
+    if (await processDiscountedPromissoryNotesMaturity(promDb, targetStudentId)) {
+      writeDb(promDb);
+      modified = true;
+    }
+  }
+
+  // 2. Electricidad automatizada (con await explícito para evitar ejecución concurrente sin esperar)
+  if (await checkAndProcessAutomatedElectricity()) {
     modified = true;
   }
 
-  // Check and process automated electricity payments on day 1
-  if (checkAndProcessAutomatedElectricity(db)) {
-    modified = true;
-  }
+  if (dbPool) {
+    const discoveryDb = readDb();
+    let canonicalTargetId = targetStudentId;
+    const students: User[] = [];
 
-  let canonicalTargetId = targetStudentId;
-  if (targetStudentId && dbPool) {
-    const canon = await resolveCanonicalStudentAccount(targetStudentId);
-    if (canon) {
-      canonicalTargetId = canon.id;
-      let memU = (db.users || []).find(u => u.id === canon.id || u.username === canon.usuario);
-      if (memU) {
-        memU.balance = canon.saldo;
-        memU.id = canon.id;
-        memU.username = canon.usuario;
-        memU.accountNumber = canon.account_number;
-      } else {
-        if (!db.users) db.users = [];
-        db.users.push({
+    if (targetStudentId) {
+      const canon = await resolveCanonicalStudentAccount(targetStudentId);
+      if (canon) {
+        canonicalTargetId = canon.id;
+        students.push({
           id: canon.id,
           name: canon.alumno,
           username: canon.usuario,
@@ -14420,48 +15305,36 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
         });
       }
     }
-  }
 
-  let students: User[] = [];
-  if (canonicalTargetId) {
-    const existing = (db.users || []).find(u => u.id === canonicalTargetId || u.username === canonicalTargetId);
-    if (existing) {
-      students = [existing];
-    } else if (dbPool) {
-      try {
-        const uRes = await dbPool.query('SELECT id, alumno, usuario, role, account_number, saldo FROM cuentas WHERE id = $1 OR usuario = $1', [canonicalTargetId]);
-        if (uRes.rows.length > 0) {
-          const r = uRes.rows[0];
-          const synUser: User = {
-            id: r.id,
-            name: r.alumno || r.id,
-            username: r.usuario || r.id,
-            role: (r.role as any) || 'student',
-            accountNumber: r.account_number || '',
-            balance: Number(r.saldo || 0),
-            level: 1
-          };
-          if (!db.users) db.users = [];
-          db.users.push(synUser);
-          students = [synUser];
+    if (students.length === 0) {
+      if (canonicalTargetId) {
+        const existing = (discoveryDb.users || []).find(u => u.id === canonicalTargetId || u.username === canonicalTargetId);
+        if (existing) {
+          students.push({ ...existing });
+        } else {
+          try {
+            const uRes = await dbPool.query('SELECT id, alumno, usuario, role, account_number, saldo FROM cuentas WHERE id = $1 OR usuario = $1', [canonicalTargetId]);
+            if (uRes.rows.length > 0) {
+              const r = uRes.rows[0];
+              students.push({
+                id: r.id,
+                name: r.alumno || r.id,
+                username: r.usuario || r.id,
+                role: (r.role as any) || 'student',
+                accountNumber: r.account_number || '',
+                balance: Number(r.saldo || 0),
+                level: 1
+              });
+            }
+          } catch (err) {
+            console.error('[processStudentAutomaticPayments] Error loading target student from PG:', err);
+          }
         }
-      } catch (err) {
-        console.error('[processStudentAutomaticPayments] Error loading target student from PG:', err);
-      }
-    }
-  } else {
-    // If no targetStudentId, refresh balances of all students from PostgreSQL so PG is ALWAYS source of truth!
-    if (dbPool) {
-      try {
-        const allCuentas = await dbPool.query('SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas WHERE role = $1', ['student']);
-        for (const cr of allCuentas.rows) {
-          const m = (db.users || []).find(u => u.id === cr.id || u.username === cr.usuario);
-          if (m) {
-            m.balance = Number(cr.saldo);
-            m.id = cr.id;
-          } else {
-            if (!db.users) db.users = [];
-            db.users.push({
+      } else {
+        try {
+          const allCuentas = await dbPool.query('SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas WHERE role = $1', ['student']);
+          for (const cr of allCuentas.rows) {
+            students.push({
               id: cr.id,
               name: cr.alumno,
               username: cr.usuario,
@@ -14471,26 +15344,25 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
               level: cr.level || 1
             });
           }
+        } catch (err) {
+          console.error('[processStudentAutomaticPayments] Error refreshing accounts from PG:', err);
+          for (const u of (discoveryDb.users || []).filter(u => u.role === 'student')) {
+            students.push({ ...u });
+          }
         }
-      } catch (err) {
-        console.error('[processStudentAutomaticPayments] Error refreshing accounts from PG:', err);
       }
     }
-    students = (db.users || []).filter(u => u.role === 'student');
-  }
 
-  interface CandidateLoan {
-    id: string;
-    studentId: string;
-    termMonths: number;
-    propertyTitle?: string;
-    schedule: AmortizationRow[];
-    loanRef?: BankLoan;
-    modalidad?: string;
-  }
+    interface CandidateLoanPG {
+      id: string;
+      studentId: string;
+      termMonths: number;
+      propertyTitle?: string;
+      schedule: AmortizationRow[];
+      modalidad?: string;
+    }
 
-  const candidateLoansByStudent = new Map<string, CandidateLoan[]>();
-  if (dbPool) {
+    const candidateLoansByStudent = new Map<string, CandidateLoanPG[]>();
     try {
       const q = canonicalTargetId
         ? `SELECT id, alumno_id, plazo_meses, garantia_inmueble_titulo, tabla_amortizacion, modalidad, cuota_periodica, cuota_mensual FROM prestamos WHERE (alumno_id = $1 OR alumno_id = $2) AND estado IN ('active', 'paid_off')`
@@ -14504,57 +15376,12 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
         } else if (Array.isArray(r.tabla_amortizacion)) {
           sched = r.tabla_amortizacion;
         }
-        let memRef = (db.loans || []).find(l => l.id === r.id);
-        if (memRef) {
-          memRef.schedule = sched;
-          memRef.status = (r.estado as any) || 'active';
-          memRef.amortizationFrequency = (r.modalidad as any) || 'monthly';
-          if (r.cuota_periodica) memRef.installmentPayment = Number(r.cuota_periodica);
-          if (r.garantia_inmueble_titulo) {
-            if (!memRef.collateral) memRef.collateral = {} as any;
-            memRef.collateral.propertyTitle = r.garantia_inmueble_titulo;
-          }
-          modified = true;
-        } else {
-          if (!db.loans) db.loans = [];
-          memRef = {
-            id: String(r.id),
-            studentId: String(r.alumno_id),
-            studentName: String(r.alumno_nombre || ''),
-            studentAccount: String(r.alumno_cuenta || ''),
-            requestedAmount: Number(r.importe_solicitado || 0),
-            offeredAmount: Number(r.importe_ofrecido || 0),
-            approvedAmount: r.importe_concedido ? Number(r.importe_concedido) : undefined,
-            termMonths: Number(r.plazo_meses || 180),
-            annualInterestRate: Number(r.tipo_interes || 4.5),
-            euriborRate: Number(r.euribor || 3.50),
-            spread: Number(r.diferencial || 1.00),
-            openingFee: Number(r.comision_apertura || 0),
-            monthlyPayment: Number(r.cuota_mensual || 0),
-            amortizationFrequency: (r.modalidad as any) || 'monthly',
-            installmentPayment: r.cuota_periodica ? Number(r.cuota_periodica) : Number(r.cuota_mensual || 0),
-            collateral: {
-              type: String(r.garantia_tipo || 'property') as any,
-              propertyId: r.garantia_inmueble_id,
-              propertyTitle: r.garantia_inmueble_titulo,
-              surfaceM2: Number(r.garantia_superficie_m2 || 0),
-              appraisalValue: Number(r.garantia_valor_tasacion || 0)
-            },
-            status: (String(r.estado) as any) || 'active',
-            requiresTeacherApproval: false,
-            createdAt: r.fecha_creacion ? new Date(r.fecha_creacion).toISOString() : new Date().toISOString(),
-            schedule: sched
-          };
-          db.loans.push(memRef);
-          modified = true;
-        }
-        const lObj: CandidateLoan = {
+        const lObj: CandidateLoanPG = {
           id: r.id,
           studentId: r.alumno_id,
           termMonths: Number(r.plazo_meses),
           propertyTitle: r.garantia_inmueble_titulo,
           schedule: sched,
-          loanRef: memRef,
           modalidad: r.modalidad || 'monthly'
         };
         const curList = candidateLoansByStudent.get(r.alumno_id) || [];
@@ -14564,10 +15391,960 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
     } catch (err) {
       console.error('[processStudentAutomaticPayments] Error loading candidate loans from PG:', err);
     }
+
+    const obligationsSnapshot = readDb().paymentObligations || [];
+    const acquisitionsSnapshot = readDb().acquisitions || [];
+    const localLoansSnapshot = readDb().loans || [];
+
+    for (const student of students) {
+      interface PendingItemPG {
+        id: string;
+        sourceType: 'obligation' | 'loan';
+        dueDate: Date;
+        principal: number;
+        penaltyInterest: number;
+        concept: string;
+        instrumentName?: string;
+        obligationRef?: PaymentObligation;
+        loanId?: string;
+        loanRowIndex?: number;
+        periodNum?: number;
+        isPrincipalPaid?: boolean;
+      }
+
+      const pendingItems: PendingItemPG[] = [];
+
+      // 1. Obligations (exclude peer-to-peer promissory notes)
+      for (const ob of obligationsSnapshot) {
+        if (ob.acquisitionId && ob.acquisitionId.startsWith('promissory_')) {
+          continue;
+        }
+        const isStudentMatch = (ob.studentId === student.id || ob.studentId === student.username);
+        if (!isStudentMatch) continue;
+
+        const isPendingOrOverdue = (ob.status === 'pendiente' || ob.status === 'vencido');
+        const hasPendingPenaltyOnly = (ob.status === 'pagado' && (ob.penaltyInterest || 0) > 0 && !ob.penaltyPaid);
+
+        if (isPendingOrOverdue) {
+          const dDate = new Date(ob.dueDate);
+          if (dDate <= now) {
+            const principal = ob.amount;
+            const penalty = calculateMonthlyPenaltyInterest(principal, dDate, now);
+            const isMachinery = ob.acquisitionId?.startsWith('mac-acq') ||
+                                ob.propertyTitle?.toLowerCase().includes('línea') ||
+                                ob.propertyTitle?.toLowerCase().includes('linea') ||
+                                ob.propertyTitle?.toLowerCase().includes('torno') ||
+                                ob.propertyTitle?.toLowerCase().includes('prensa') ||
+                                ob.propertyTitle?.toLowerCase().includes('inyectora') ||
+                                ob.propertyTitle?.toLowerCase().includes('máquina') ||
+                                ob.propertyTitle?.toLowerCase().includes('maquina');
+
+            const instrumentName = isMachinery
+              ? 'Pagaré de maquinaria'
+              : ob.type === 'pagare'
+                ? 'Pagaré comercial'
+                : ob.type === 'letra_cambio'
+                  ? 'Letra de cambio'
+                  : 'Cuota / Alquiler';
+
+            let concept = `Atención a vencimiento de ${instrumentName}: ${ob.propertyTitle}`;
+            if (isMachinery) {
+              concept = `Pago aplazado de maquinaria: ${ob.propertyTitle} (Pagaré ${ob.installmentNumber || 1}/${ob.totalInstallments || 24})`;
+            } else if (ob.type === 'alquiler' || ob.type === 'cuota_alquiler') {
+              concept = `Cuota de alquiler n.º ${ob.installmentNumber || 1} de ${ob.propertyTitle}`;
+            } else if (ob.type === 'compra' || ob.type === 'compra_inmueble' || ob.type === 'letra_cambio') {
+              concept = `Pago aplazado de compra de ${ob.propertyTitle} (Cuota ${ob.installmentNumber || 1}/${ob.totalInstallments || 12})`;
+            }
+
+            pendingItems.push({
+              id: ob.id,
+              sourceType: 'obligation',
+              dueDate: dDate,
+              principal,
+              penaltyInterest: penalty,
+              concept,
+              instrumentName,
+              obligationRef: ob,
+              isPrincipalPaid: false
+            });
+          }
+        } else if (hasPendingPenaltyOnly) {
+          const dDate = new Date(ob.dueDate);
+          const penalty = Number((ob.penaltyInterest || 0).toFixed(2));
+          const isMachinery = ob.acquisitionId?.startsWith('mac-acq') ||
+                              ob.propertyTitle?.toLowerCase().includes('línea') ||
+                              ob.propertyTitle?.toLowerCase().includes('linea') ||
+                              ob.propertyTitle?.toLowerCase().includes('torno') ||
+                              ob.propertyTitle?.toLowerCase().includes('prensa') ||
+                              ob.propertyTitle?.toLowerCase().includes('inyectora') ||
+                              ob.propertyTitle?.toLowerCase().includes('máquina') ||
+                              ob.propertyTitle?.toLowerCase().includes('maquina');
+
+          const instrumentName = isMachinery
+            ? 'Pagaré de maquinaria'
+            : ob.type === 'pagare'
+              ? 'Pagaré comercial'
+              : ob.type === 'letra_cambio'
+                ? 'Letra de cambio'
+                : 'Cuota / Alquiler';
+
+          const penaltyConcept = `Intereses de demora pendientes por retraso en pago (${instrumentName || 'Efecto comercial'} - ${ob.propertyTitle})`;
+
+          pendingItems.push({
+            id: `${ob.id}-penalty`,
+            sourceType: 'obligation',
+            dueDate: dDate,
+            principal: 0,
+            penaltyInterest: penalty,
+            concept: penaltyConcept,
+            instrumentName,
+            obligationRef: ob,
+            isPrincipalPaid: true
+          });
+        }
+      }
+
+      // 2. Loans
+      let candidateLoans = candidateLoansByStudent.get(student.id) || [];
+      if (candidateLoans.length === 0 && student.username && candidateLoansByStudent.get(student.username)) {
+        candidateLoans = candidateLoansByStudent.get(student.username) || [];
+      }
+      if (candidateLoans.length === 0) {
+        candidateLoans = localLoansSnapshot
+          .filter(l => (l.studentId === student.id || l.studentId === student.username) && (!l.status || l.status === 'active' || l.status === 'paid_off'))
+          .map(l => ({
+            id: l.id,
+            studentId: l.studentId,
+            termMonths: l.termMonths,
+            propertyTitle: l.collateral?.propertyTitle,
+            schedule: l.schedule || [],
+            modalidad: l.amortizationFrequency
+          }));
+      }
+
+      for (const loan of candidateLoans) {
+        (loan.schedule || []).forEach((row, idx) => {
+          const dDate = new Date(row.dueDate);
+          const periodNum = row.period || (row as any).installmentNumber || (idx + 1);
+          const isAnnual = loan.modalidad === 'annual';
+          const totalPeriods = isAnnual ? Math.max(1, Math.ceil(loan.termMonths / 12)) : loan.termMonths;
+
+          if (!row.paid) {
+            if (dDate <= now) {
+              const principal = row.payment;
+              const penalty = calculateMonthlyPenaltyInterest(principal, dDate, now);
+
+              pendingItems.push({
+                id: `${loan.id}-row-${periodNum}`,
+                sourceType: 'loan',
+                dueDate: dDate,
+                principal,
+                penaltyInterest: penalty,
+                concept: `Cuota ${isAnnual ? 'anual ' : ''}${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.propertyTitle || 'Garantía inmobiliaria'})`,
+                loanId: loan.id,
+                loanRowIndex: idx,
+                periodNum,
+                isPrincipalPaid: false
+              });
+            }
+          } else if (row.paid && (row.penaltyInterest || 0) > 0 && !row.penaltyPaid) {
+            const penalty = Number((row.penaltyInterest || 0).toFixed(2));
+            pendingItems.push({
+              id: `${loan.id}-row-${periodNum}-penalty`,
+              sourceType: 'loan',
+              dueDate: dDate,
+              principal: 0,
+              penaltyInterest: penalty,
+              concept: `Intereses de demora pendientes por retraso en cuota ${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.propertyTitle || 'Garantía inmobiliaria'})`,
+              loanId: loan.id,
+              loanRowIndex: idx,
+              periodNum,
+              isPrincipalPaid: true
+            });
+          }
+        });
+      }
+
+      pendingItems.sort((a, b) => a.dueDate.getTime() - b.dueDate.getTime());
+
+      for (const item of pendingItems) {
+        if (item.sourceType === 'loan') {
+          try {
+            const txResult: any = await withPostgresTransaction(async (client) => {
+              const loanLockRes = await client.query(
+                `SELECT id, alumno_id, alumno_nombre, alumno_cuenta, estado, tabla_amortizacion, plazo_meses, garantia_inmueble_titulo, modalidad, cuota_periodica
+                 FROM prestamos
+                 WHERE id = $1
+                 FOR UPDATE`,
+                [item.loanId]
+              );
+              if (!loanLockRes || loanLockRes.rows.length === 0) {
+                return { success: false, reason: 'loan_not_found' };
+              }
+
+              const loanRow = loanLockRes.rows[0];
+              if (loanRow.estado !== 'active' && loanRow.estado !== 'paid_off') {
+                return { success: false, reason: 'loan_not_active' };
+              }
+
+              let currentSchedule: AmortizationRow[] = [];
+              if (typeof loanRow.tabla_amortizacion === 'string') {
+                try { currentSchedule = JSON.parse(loanRow.tabla_amortizacion); } catch (e) { currentSchedule = []; }
+              } else if (Array.isArray(loanRow.tabla_amortizacion)) {
+                currentSchedule = loanRow.tabla_amortizacion;
+              }
+
+              const targetRow = currentSchedule.find(r => r.period === item.periodNum) ||
+                                (item.loanRowIndex !== undefined ? currentSchedule[item.loanRowIndex] : undefined);
+              if (!targetRow) {
+                return { success: false, reason: 'row_not_found' };
+              }
+
+              if (targetRow.paid && ((targetRow.penaltyInterest || 0) <= 0 || targetRow.penaltyPaid)) {
+                return { success: false, reason: 'already_paid', loanId: loanRow.id, currentSchedule };
+              }
+
+              const isPrincipalAlreadyPaid = Boolean(targetRow.paid);
+
+              const accountLockRes = await client.query(
+                `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+                 FROM cuentas
+                 WHERE id = $1 OR id = $2 OR usuario = $2 OR account_number = $3
+                 LIMIT 1
+                 FOR UPDATE`,
+                [loanRow.alumno_id, student.id, loanRow.alumno_cuenta]
+              );
+              if (!accountLockRes || accountLockRes.rows.length === 0) {
+                return { success: false, reason: 'account_not_found' };
+              }
+
+              const studentRow = accountLockRes.rows[0];
+              const currentBalance = Number(studentRow.saldo);
+              const isAnnual = loanRow.modalidad === 'annual';
+              const totalPeriods = isAnnual ? Math.max(1, Math.ceil(loanRow.plazo_meses / 12)) : loanRow.plazo_meses;
+              const senderAccount = studentRow.account_number || student.accountNumber || '';
+              const senderName = studentRow.alumno || student.name || '';
+              const nowIso = new Date().toISOString();
+
+              if (isPrincipalAlreadyPaid) {
+                const pendingPenalty = Number((targetRow.penaltyInterest || item.penaltyInterest || 0).toFixed(2));
+                if (currentBalance < pendingPenalty) {
+                  return { success: false, reason: 'insufficient_balance_penalty' };
+                }
+
+                const newBalance = Number((currentBalance - pendingPenalty).toFixed(2));
+                await client.query(`UPDATE cuentas SET saldo = $1 WHERE id = $2`, [newBalance, studentRow.id]);
+
+                const penaltyTxId = generateId('tx');
+                const penaltyConcept = item.concept || `Intereses de demora pendientes por retraso en cuota ${targetRow.period}/${totalPeriods} de préstamo hipotecario (${loanRow.garantia_inmueble_titulo || 'Garantía inmobiliaria'})`;
+
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                  [
+                    penaltyTxId + '-out',
+                    studentRow.id,
+                    pendingPenalty,
+                    nowIso,
+                    penaltyConcept,
+                    studentRow.id,
+                    senderName,
+                    senderAccount,
+                    'corp-banco-central',
+                    'Banco Central Hipotecario S.A.',
+                    'ES210001000299887700'
+                  ]
+                );
+
+                const penaltyTx: Transfer = {
+                  id: penaltyTxId,
+                  senderId: studentRow.id,
+                  senderName,
+                  senderAccount,
+                  receiverId: 'corp-banco-central',
+                  receiverName: 'Banco Central Hipotecario S.A.',
+                  receiverAccount: 'ES210001000299887700',
+                  amount: pendingPenalty,
+                  concept: penaltyConcept,
+                  timestamp: nowIso
+                };
+
+                targetRow.penaltyInterest = 0;
+                targetRow.penaltyPaid = true;
+                targetRow.penaltyPaidDate = nowIso;
+
+                const allPaid = currentSchedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid));
+                const nextStatus = allPaid ? 'paid_off' : loanRow.estado;
+
+                await client.query(
+                  `UPDATE prestamos
+                   SET tabla_amortizacion = $1, estado = $2
+                   WHERE id = $3`,
+                  [JSON.stringify(currentSchedule), nextStatus, loanRow.id]
+                );
+
+                return {
+                  success: true,
+                  reason: 'paid',
+                  loanId: loanRow.id,
+                  schedule: currentSchedule,
+                  nextStatus,
+                  studentId: studentRow.id,
+                  studentUsuario: studentRow.usuario,
+                  newBalance,
+                  transfers: [penaltyTx],
+                  committedAtIso: nowIso
+                };
+              }
+
+              const dDate = new Date(targetRow.dueDate);
+              if (dDate > now) {
+                return { success: false, reason: 'not_due_yet' };
+              }
+
+              const penalty = calculateMonthlyPenaltyInterest(targetRow.payment, dDate, now);
+              const principal = Number(targetRow.payment);
+              const totalRequired = penalty > 0 ? Number((principal + penalty).toFixed(2)) : principal;
+
+              if (currentBalance < principal) {
+                targetRow.isOverdue = true;
+                targetRow.penaltyInterest = penalty;
+                targetRow.penaltyPaid = false;
+
+                await client.query(
+                  `UPDATE prestamos
+                   SET tabla_amortizacion = $1
+                   WHERE id = $2`,
+                  [JSON.stringify(currentSchedule), loanRow.id]
+                );
+
+                return {
+                  success: false,
+                  reason: 'insufficient_balance',
+                  loanId: loanRow.id,
+                  period: targetRow.period,
+                  penalty
+                };
+              }
+
+              const txId = generateId('tx');
+              const canPayPenalty = penalty > 0 && currentBalance >= totalRequired;
+              const penaltyPaid = canPayPenalty ? penalty : 0;
+              const totalDeduction = Number((principal + penaltyPaid).toFixed(2));
+              const newBalance = Number((currentBalance - totalDeduction).toFixed(2));
+
+              await client.query(`UPDATE cuentas SET saldo = $1 WHERE id = $2`, [newBalance, studentRow.id]);
+
+              const concept = item.concept || `Cuota ${isAnnual ? 'anual ' : ''}${targetRow.period}/${totalPeriods} de préstamo hipotecario (${loanRow.garantia_inmueble_titulo || 'Garantía inmobiliaria'})`;
+
+              await client.query(
+                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [
+                  txId + '-out',
+                  studentRow.id,
+                  principal,
+                  nowIso,
+                  concept,
+                  studentRow.id,
+                  senderName,
+                  senderAccount,
+                  'corp-banco-central',
+                  'Banco Central Hipotecario S.A.',
+                  'ES210001000299887700'
+                ]
+              );
+
+              let penaltyTx: Transfer | null = null;
+              if (penaltyPaid > 0) {
+                const penaltyTxId = generateId('tx');
+                const penaltyConcept = `Intereses de demora por retraso en cuota ${targetRow.period}/${totalPeriods} de préstamo hipotecario`;
+                const penaltyIso = new Date(Date.now() + 100).toISOString();
+
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                  [
+                    penaltyTxId + '-out',
+                    studentRow.id,
+                    penaltyPaid,
+                    penaltyIso,
+                    penaltyConcept,
+                    studentRow.id,
+                    senderName,
+                    senderAccount,
+                    'corp-banco-central',
+                    'Banco Central Hipotecario S.A.',
+                    'ES210001000299887700'
+                  ]
+                );
+
+                penaltyTx = {
+                  id: penaltyTxId,
+                  senderId: studentRow.id,
+                  senderName,
+                  senderAccount,
+                  receiverId: 'corp-banco-central',
+                  receiverName: 'Banco Central Hipotecario S.A.',
+                  receiverAccount: 'ES210001000299887700',
+                  amount: penaltyPaid,
+                  concept: penaltyConcept,
+                  timestamp: penaltyIso
+                };
+              }
+
+              targetRow.paid = true;
+              targetRow.paidDate = nowIso;
+              targetRow.isOverdue = false;
+              if (canPayPenalty) {
+                targetRow.penaltyInterest = 0;
+                targetRow.penaltyPaid = true;
+                targetRow.penaltyPaidDate = nowIso;
+              } else {
+                targetRow.penaltyInterest = penalty;
+                targetRow.penaltyPaid = false;
+              }
+
+              const allPaid = currentSchedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid));
+              const nextStatus = allPaid ? 'paid_off' : 'active';
+
+              await client.query(
+                `UPDATE prestamos
+                 SET tabla_amortizacion = $1, estado = $2
+                 WHERE id = $3`,
+                [JSON.stringify(currentSchedule), nextStatus, loanRow.id]
+              );
+
+              const newTransfer: Transfer = {
+                id: txId,
+                senderId: studentRow.id,
+                senderName,
+                senderAccount,
+                receiverId: 'corp-banco-central',
+                receiverName: 'Banco Central Hipotecario S.A.',
+                receiverAccount: 'ES210001000299887700',
+                amount: principal,
+                concept,
+                timestamp: nowIso
+              };
+
+              return {
+                success: true,
+                reason: 'paid',
+                loanId: loanRow.id,
+                schedule: currentSchedule,
+                nextStatus,
+                studentId: studentRow.id,
+                studentUsuario: studentRow.usuario,
+                newBalance,
+                transfers: penaltyTx ? [newTransfer, penaltyTx] : [newTransfer],
+                committedAtIso: nowIso
+              };
+            });
+
+            if (txResult && txResult.success) {
+              try {
+                const freshDb = readDb();
+                if (!freshDb.users) freshDb.users = [];
+                if (!freshDb.loans) freshDb.loans = [];
+                if (!freshDb.transfers) freshDb.transfers = [];
+
+                const memStudent = freshDb.users.find(u => u.id === txResult.studentId || (txResult.studentUsuario && u.username === txResult.studentUsuario));
+                if (!memStudent && freshDb.users.length <= 1 && txResult.studentId !== 'profesor-1') {
+                  console.warn('[Loan Auto Payment Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+                } else {
+                  let dbDirty = false;
+                  const memLoan = freshDb.loans.find(l => l.id === txResult.loanId);
+                  if (memLoan) {
+                    memLoan.schedule = txResult.schedule;
+                    memLoan.status = txResult.nextStatus as any;
+                    dbDirty = true;
+                  }
+                  const createdIds = new Set<string>((txResult.transfers || []).map((t: Transfer) => t.id));
+                  const confirmedTimeMs = Date.parse(txResult.committedAtIso);
+                  const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                    (t.senderId === txResult.studentId || t.receiverId === txResult.studentId) &&
+                    !createdIds.has(t.id) &&
+                    Date.parse(t.timestamp) > confirmedTimeMs
+                  );
+                  if (memStudent && !hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
+                    memStudent.balance = txResult.newBalance;
+                    dbDirty = true;
+                  }
+                  for (const tr of (txResult.transfers || []) as Transfer[]) {
+                    if (!freshDb.transfers.some(t => t.id === tr.id)) {
+                      freshDb.transfers.unshift(tr);
+                      dbDirty = true;
+                    }
+                  }
+                  if (dbDirty) {
+                    writeDb(freshDb);
+                  }
+                }
+              } catch (localSyncErr) {
+                console.error('[Loan Auto Payment Post-COMMIT db.json Sync Warning]:', localSyncErr);
+              }
+              modified = true;
+            } else if (txResult && txResult.reason === 'insufficient_balance') {
+              try {
+                const freshDb = readDb();
+                const memLoan = (freshDb.loans || []).find(l => l.id === txResult.loanId);
+                if (memLoan && memLoan.schedule) {
+                  const memRow = memLoan.schedule.find(r => r.period === txResult.period);
+                  if (memRow) {
+                    memRow.isOverdue = true;
+                    memRow.penaltyInterest = txResult.penalty;
+                    memRow.penaltyPaid = false;
+                    writeDb(freshDb);
+                  }
+                }
+              } catch (localSyncErr) {
+                console.error('[Loan Overdue Post-COMMIT db.json Sync Warning]:', localSyncErr);
+              }
+              modified = true;
+              break;
+            } else if (txResult && txResult.reason === 'insufficient_balance_penalty') {
+              break;
+            } else if (txResult && txResult.reason === 'already_paid') {
+              try {
+                const freshDb = readDb();
+                const memLoan = (freshDb.loans || []).find(l => l.id === txResult.loanId);
+                if (memLoan && txResult.currentSchedule) {
+                  memLoan.schedule = txResult.currentSchedule;
+                  writeDb(freshDb);
+                }
+              } catch (localSyncErr) {
+                console.error('[Loan Already Paid Post-COMMIT db.json Sync Warning]:', localSyncErr);
+              }
+              continue;
+            }
+          } catch (err) {
+            console.error(`[Automatic Payment Concurrency Error] Error processing loan item ${item.id}:`, err);
+            break;
+          }
+        } else if (item.sourceType === 'obligation' && item.obligationRef) {
+          const obSnapshot = item.obligationRef;
+          try {
+            const txResult: any = await withPostgresTransaction(async (client) => {
+              const lockRes = await client.query(
+                `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+                 FROM cuentas
+                 WHERE id = $1 OR usuario = $1 OR account_number = $2
+                 LIMIT 1
+                 FOR UPDATE`,
+                [student.id, student.accountNumber]
+              );
+              if (!lockRes || lockRes.rows.length === 0) return { outcome: 'not_found' as const };
+
+              const studentRow = lockRes.rows[0];
+
+              const oblLockRes = await client.query(
+                `SELECT id, adquisicion_id, alumno_id, alumno_nombre, inmueble_titulo, tipo, importe, fecha_vencimiento, estado, fecha_pago, numero_cuota, total_cuotas, intereses_demora, intereses_demora_pagados
+                 FROM obligaciones_pago
+                 WHERE id = $1
+                 FOR UPDATE`,
+                [obSnapshot.id]
+              );
+              if (!oblLockRes || oblLockRes.rows.length === 0) return { outcome: 'not_found' as const };
+              const oblRow = oblLockRes.rows[0];
+
+              const currentBalance = Number(studentRow.saldo);
+              const isPenaltyOnly = item.isPrincipalPaid || obSnapshot.status === 'pagado' || oblRow.estado === 'pagado';
+              const nowIso = new Date().toISOString();
+
+              if (isPenaltyOnly) {
+                const dbPendingPenalty = Number((oblRow.intereses_demora ?? obSnapshot.penaltyInterest ?? item.penaltyInterest ?? 0).toFixed(2));
+                const dbPenaltyPaid = Boolean(oblRow.intereses_demora_pagados) || Boolean(obSnapshot.penaltyPaid);
+                if (dbPenaltyPaid || dbPendingPenalty <= 0) {
+                  return {
+                    outcome: 'already_paid_penalty' as const,
+                    obId: obSnapshot.id,
+                    paidDate: oblRow.fecha_pago ? new Date(oblRow.fecha_pago).toISOString() : undefined
+                  };
+                }
+
+                const pendingPenalty = dbPendingPenalty;
+                if (currentBalance < pendingPenalty) {
+                  return { outcome: 'insufficient_balance_penalty' as const };
+                }
+
+                const newBalance = Number((currentBalance - pendingPenalty).toFixed(2));
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentRow.id]);
+
+                await client.query(
+                  `UPDATE obligaciones_pago
+                   SET intereses_demora = 0, intereses_demora_pagados = TRUE
+                   WHERE id = $1`,
+                  [obSnapshot.id]
+                );
+
+                const penaltyTxId = generateId('tx');
+                const penaltyConcept = item.concept || `Intereses de demora pendientes por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${obSnapshot.propertyTitle})`;
+
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                  [penaltyTxId + '-out', studentRow.id, pendingPenalty, nowIso, penaltyConcept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
+                );
+
+                const penaltyTx: Transfer = {
+                  id: penaltyTxId,
+                  senderId: studentRow.id,
+                  senderName: studentRow.alumno,
+                  senderAccount: studentRow.account_number,
+                  receiverId: 'corp-tenedor-efectos',
+                  receiverName: 'Tenedor de Efectos Comerciales S.A.',
+                  receiverAccount: 'ES210001000299887755',
+                  amount: pendingPenalty,
+                  concept: penaltyConcept,
+                  timestamp: nowIso
+                };
+
+                return {
+                  outcome: 'paid_penalty' as const,
+                  obId: obSnapshot.id,
+                  studentId: studentRow.id,
+                  studentUsuario: studentRow.usuario,
+                  newBalance,
+                  transfer: penaltyTx,
+                  nowIso
+                };
+              }
+
+              if (currentBalance < item.principal) {
+                return { outcome: 'insufficient_balance' as const };
+              }
+
+              const totalRequired = item.penaltyInterest > 0 ? Number((item.principal + item.penaltyInterest).toFixed(2)) : item.principal;
+              const canPayPenalty = item.penaltyInterest > 0 && currentBalance >= totalRequired;
+              const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
+              const totalDeduction = Number((item.principal + penaltyPaid).toFixed(2));
+              const newBalance = Number((currentBalance - totalDeduction).toFixed(2));
+
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentRow.id]);
+
+              if (canPayPenalty) {
+                await client.query(
+                  `UPDATE obligaciones_pago
+                   SET estado = 'pagado', fecha_pago = $1, intereses_demora = 0, intereses_demora_pagados = TRUE
+                   WHERE id = $2`,
+                  [nowIso, obSnapshot.id]
+                );
+              } else {
+                await client.query(
+                  `UPDATE obligaciones_pago
+                   SET estado = 'pagado', fecha_pago = $1, intereses_demora = $2, intereses_demora_pagados = FALSE
+                   WHERE id = $3`,
+                  [nowIso, item.penaltyInterest, obSnapshot.id]
+                );
+              }
+
+              const acqId = (obSnapshot as any).adquisicion_id || obSnapshot.acquisitionId || oblRow.adquisicion_id;
+              if (acqId) {
+                await client.query(
+                  'UPDATE adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
+                  [obSnapshot.amount, acqId]
+                );
+              }
+
+              const txId = generateId('tx');
+              const newTransfer: Transfer = {
+                id: txId,
+                senderId: studentRow.id,
+                senderName: studentRow.alumno,
+                senderAccount: studentRow.account_number,
+                receiverId: 'corp-tenedor-efectos',
+                receiverName: 'Tenedor de Efectos Comerciales S.A.',
+                receiverAccount: 'ES210001000299887755',
+                amount: item.principal,
+                concept: item.concept,
+                timestamp: nowIso
+              };
+
+              await client.query(
+                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [txId + '-out', studentRow.id, item.principal, nowIso, item.concept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
+              );
+
+              let penaltyTx: Transfer | null = null;
+              if (penaltyPaid > 0) {
+                const penaltyTxId = generateId('tx');
+                const penaltyConcept = `Intereses de demora por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${obSnapshot.propertyTitle})`;
+                penaltyTx = {
+                  id: penaltyTxId,
+                  senderId: studentRow.id,
+                  senderName: studentRow.alumno,
+                  senderAccount: studentRow.account_number,
+                  receiverId: 'corp-tenedor-efectos',
+                  receiverName: 'Tenedor de Efectos Comerciales S.A.',
+                  receiverAccount: 'ES210001000299887755',
+                  amount: penaltyPaid,
+                  concept: penaltyConcept,
+                  timestamp: new Date(Date.now() + 100).toISOString()
+                };
+
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                  [penaltyTxId + '-out', studentRow.id, penaltyPaid, penaltyTx.timestamp, penaltyConcept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
+                );
+              }
+
+              let generatedRentalInvoice: RentalInstallmentInvoice | undefined;
+              if (isRentalObligationType(oblRow.tipo || obSnapshot.type)) {
+                let acqInfo: Pick<PropertyAcquisition, 'id' | 'propertyId' | 'propertyTitle' | 'location' | 'basePrice' | 'ivaAmount' | 'totalPrice' | 'monthlyRent' | 'purchaseDate'> | null = null;
+                let landlordId: string | undefined;
+                let landlordName: string | undefined;
+
+                if (acqId) {
+                  const acqRes = await client.query(
+                    'SELECT id, inmueble_id, inmueble_titulo, ubicacion, precio_base, importe_iva, precio_total, alquiler_mensual, fecha_compra FROM adquisiciones WHERE id = $1 LIMIT 1',
+                    [acqId]
+                  );
+                  if (acqRes && acqRes.rows.length > 0) {
+                    const ar = acqRes.rows[0];
+                    acqInfo = {
+                      id: String(ar.id),
+                      propertyId: String(ar.inmueble_id),
+                      propertyTitle: String(ar.inmueble_titulo || oblRow.inmueble_titulo || obSnapshot.propertyTitle),
+                      location: String(ar.ubicacion || ''),
+                      basePrice: Number(ar.precio_base || 0),
+                      ivaAmount: Number(ar.importe_iva || 0),
+                      totalPrice: Number(ar.precio_total || item.principal),
+                      monthlyRent: ar.alquiler_mensual ? Number(ar.alquiler_mensual) : item.principal,
+                      purchaseDate: ar.fecha_compra ? new Date(ar.fecha_compra).toISOString() : nowIso,
+                    };
+                    if (ar.inmueble_id) {
+                      const propRes = await client.query(
+                        'SELECT propietario_id, propietario_nombre FROM inmuebles WHERE id = $1 LIMIT 1',
+                        [ar.inmueble_id]
+                      );
+                      if (propRes && propRes.rows.length > 0) {
+                        landlordId = propRes.rows[0].propietario_id ? String(propRes.rows[0].propietario_id) : undefined;
+                        landlordName = propRes.rows[0].propietario_nombre ? String(propRes.rows[0].propietario_nombre) : undefined;
+                      }
+                    }
+                  }
+                } else {
+                  const memAcq = acquisitionsSnapshot.find(a => a.id === obSnapshot.acquisitionId);
+                  if (memAcq) acqInfo = memAcq;
+                }
+
+                const invResult = await createRentalInstallmentInvoicePg(client, {
+                  obligation: {
+                    id: String(oblRow.id),
+                    acquisitionId: String(oblRow.adquisicion_id || obSnapshot.acquisitionId || ''),
+                    studentId: String(oblRow.alumno_id || studentRow.id),
+                    studentName: String(oblRow.alumno_nombre || studentRow.alumno || obSnapshot.studentName),
+                    propertyTitle: String(oblRow.inmueble_titulo || obSnapshot.propertyTitle),
+                    type: String(oblRow.tipo || obSnapshot.type),
+                    amount: Number(oblRow.importe || obSnapshot.amount),
+                    dueDate: new Date(oblRow.fecha_vencimiento || obSnapshot.dueDate).toISOString(),
+                    status: 'pagado',
+                    paidDate: nowIso,
+                    installmentNumber: Number(oblRow.numero_cuota || obSnapshot.installmentNumber || 2),
+                    totalInstallments: Number(oblRow.total_cuotas || obSnapshot.totalInstallments || 12),
+                  },
+                  acquisition: acqInfo,
+                  landlordId,
+                  landlordName,
+                  transferId: txId,
+                  issueDateIso: nowIso,
+                  paidDateIso: nowIso,
+                  paymentMethod: 'Domiciliación bancaria automática',
+                });
+
+                if (invResult) {
+                  generatedRentalInvoice = invResult.invoice;
+                }
+              }
+
+              return {
+                outcome: 'paid_principal' as const,
+                obId: obSnapshot.id,
+                acquisitionId: obSnapshot.acquisitionId || acqId,
+                obAmount: obSnapshot.amount,
+                studentId: studentRow.id,
+                studentUsuario: studentRow.usuario,
+                newBalance,
+                transfers: penaltyTx ? [newTransfer, penaltyTx] : [newTransfer],
+                nowIso,
+                canPayPenalty,
+                penaltyInterest: item.penaltyInterest,
+                rentalInvoice: generatedRentalInvoice
+              };
+            });
+
+            if (txResult.outcome === 'paid_principal' || txResult.outcome === 'paid_penalty' || txResult.outcome === 'already_paid_penalty') {
+              let postCommitAcqToSync: PropertyAcquisition | undefined;
+              let postCommitMachToSync: MachineryAcquisition | undefined;
+
+              try {
+                const freshDb = readDb();
+                if (!freshDb.users) freshDb.users = [];
+                if (!freshDb.paymentObligations) freshDb.paymentObligations = [];
+                if (!freshDb.transfers) freshDb.transfers = [];
+
+                const memStudent = txResult.studentId
+                  ? freshDb.users.find(u => u.id === txResult.studentId || (txResult.studentUsuario && u.username === txResult.studentUsuario))
+                  : undefined;
+
+                if (txResult.studentId && !memStudent && freshDb.users.length <= 1 && txResult.studentId !== 'profesor-1') {
+                  console.warn('[Obligation Auto Payment Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+                } else {
+                  let dbDirty = false;
+                  const ob = freshDb.paymentObligations.find(o => o.id === txResult.obId);
+
+                  if (txResult.outcome === 'already_paid_penalty') {
+                    if (ob && ob.status !== 'pagado') {
+                      ob.status = 'pagado';
+                      if (txResult.paidDate) ob.paidDate = txResult.paidDate;
+                      dbDirty = true;
+                    }
+                  } else if (txResult.outcome === 'paid_penalty') {
+                    if (ob) {
+                      ob.penaltyInterest = 0;
+                      ob.totalOverdueAmount = 0;
+                      ob.penaltyPaid = true;
+                      ob.penaltyPaidDate = txResult.nowIso;
+                      dbDirty = true;
+                    }
+                    const confirmedTimeMs = Date.parse(txResult.nowIso);
+                    const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                      (t.senderId === txResult.studentId || t.receiverId === txResult.studentId) &&
+                      t.id !== txResult.transfer?.id &&
+                      Date.parse(t.timestamp) > confirmedTimeMs
+                    );
+                    if (memStudent && !hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
+                      memStudent.balance = txResult.newBalance;
+                      dbDirty = true;
+                    }
+                    if (txResult.transfer && !freshDb.transfers.some(t => t.id === txResult.transfer.id)) {
+                      freshDb.transfers.unshift(txResult.transfer);
+                      dbDirty = true;
+                    }
+                  } else if (txResult.outcome === 'paid_principal') {
+                    if (ob) {
+                      ob.status = 'pagado';
+                      ob.paidDate = txResult.nowIso;
+                      if (txResult.rentalInvoice) {
+                        ob.rentalInvoice = txResult.rentalInvoice;
+                      }
+                      if (txResult.canPayPenalty) {
+                        ob.penaltyInterest = 0;
+                        ob.totalOverdueAmount = 0;
+                        ob.penaltyPaid = true;
+                        ob.penaltyPaidDate = txResult.nowIso;
+                      } else {
+                        ob.penaltyInterest = txResult.penaltyInterest;
+                        ob.totalOverdueAmount = txResult.penaltyInterest;
+                        ob.penaltyPaid = false;
+                      }
+                      dbDirty = true;
+                    }
+                    if (txResult.rentalInvoice) {
+                      if (!freshDb.rentalInvoices) freshDb.rentalInvoices = [];
+                      const invIdx = freshDb.rentalInvoices.findIndex(i => i.obligationId === txResult.rentalInvoice.obligationId);
+                      if (invIdx !== -1) freshDb.rentalInvoices[invIdx] = txResult.rentalInvoice;
+                      else freshDb.rentalInvoices.unshift(txResult.rentalInvoice);
+                      dbDirty = true;
+                    }
+                    const acq = freshDb.acquisitions?.find(a => a.id === txResult.acquisitionId);
+                    if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
+                      acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - txResult.obAmount).toFixed(2)));
+                      postCommitAcqToSync = { ...acq };
+                      dbDirty = true;
+                    }
+                    const machAcq = (freshDb.machineryAcquisitions || []).find(m => m.id === txResult.acquisitionId);
+                    if (machAcq && machAcq.pendingBalance && machAcq.pendingBalance > 0) {
+                      machAcq.pendingBalance = Math.max(0, Number((machAcq.pendingBalance - txResult.obAmount).toFixed(2)));
+                      postCommitMachToSync = { ...machAcq };
+                      dbDirty = true;
+                    }
+                    const createdIds = new Set<string>((txResult.transfers || []).map((t: Transfer) => t.id));
+                    const confirmedTimeMs = Date.parse(txResult.nowIso);
+                    const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                      (t.senderId === txResult.studentId || t.receiverId === txResult.studentId) &&
+                      !createdIds.has(t.id) &&
+                      Date.parse(t.timestamp) > confirmedTimeMs
+                    );
+                    if (memStudent && !hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
+                      memStudent.balance = txResult.newBalance;
+                      dbDirty = true;
+                    }
+                    for (const tr of (txResult.transfers || []) as Transfer[]) {
+                      if (!freshDb.transfers.some(t => t.id === tr.id)) {
+                        freshDb.transfers.unshift(tr);
+                        dbDirty = true;
+                      }
+                    }
+                  }
+
+                  if (dbDirty) {
+                    writeDb(freshDb);
+                  }
+                }
+              } catch (localSyncErr) {
+                console.error('[Obligation Auto Payment Post-COMMIT db.json Sync Warning]:', localSyncErr);
+              }
+
+              if (postCommitAcqToSync) {
+                syncAcquisitionToSupabase(postCommitAcqToSync).catch(e => console.error(e));
+              }
+              if (postCommitMachToSync) {
+                syncMachineryToSupabase(postCommitMachToSync).catch(e => console.error(e));
+              }
+              modified = true;
+            } else if (txResult.outcome === 'insufficient_balance' || txResult.outcome === 'insufficient_balance_penalty' || txResult.outcome === 'not_found') {
+              if (!item.isPrincipalPaid) {
+                const newPenalty = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
+                const newTotalOverdue = Number((item.principal + newPenalty).toFixed(2));
+                syncObligationToSupabase({
+                  ...obSnapshot,
+                  status: 'vencido',
+                  penaltyInterest: newPenalty,
+                  totalOverdueAmount: newTotalOverdue,
+                  penaltyPaid: false
+                }).catch(() => {});
+
+                try {
+                  const freshDb = readDb();
+                  const memOb = (freshDb.paymentObligations || []).find(o => o.id === obSnapshot.id);
+                  if (memOb) {
+                    memOb.status = 'vencido';
+                    memOb.penaltyInterest = newPenalty;
+                    memOb.totalOverdueAmount = newTotalOverdue;
+                    memOb.penaltyPaid = false;
+                    writeDb(freshDb);
+                  }
+                } catch (localSyncErr) {
+                  console.error('[Obligation Overdue db.json Sync Warning]:', localSyncErr);
+                }
+                modified = true;
+              }
+              break;
+            }
+          } catch (err) {
+            console.error(`[Automatic Payment Concurrency Error] Error processing obligation ${item.id}:`, err);
+            break;
+          }
+        }
+      }
+    }
+
+    return modified;
   }
 
+  // Fallback local mode (lectura fresca y mutación síncrona sin awaits)
+  const db = readDb();
+  let localModified = false;
+  const students = targetStudentId
+    ? (db.users || []).filter(u => u.id === targetStudentId || u.username === targetStudentId)
+    : (db.users || []).filter(u => u.role === 'student');
+
   for (const student of students) {
-    interface PendingItem {
+    interface PendingItemLocal {
       id: string;
       sourceType: 'obligation' | 'loan';
       dueDate: Date;
@@ -14583,13 +16360,12 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
       isPrincipalPaid?: boolean;
     }
 
-    const pendingItems: PendingItem[] = [];
+    const pendingItems: PendingItemLocal[] = [];
 
-    // 1. Obligations (Include machinery deferred pagarés and property obligations; exclude peer-to-peer promissory notes)
     if (db.paymentObligations) {
       for (const ob of db.paymentObligations) {
         if (ob.acquisitionId && ob.acquisitionId.startsWith('promissory_')) {
-          continue; // Peer-to-peer marketplace promissory notes are transferred manually
+          continue;
         }
         const isStudentMatch = (ob.studentId === student.id || ob.studentId === student.username);
         if (!isStudentMatch) continue;
@@ -14677,28 +16453,15 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
       }
     }
 
-    // 2. Loans: source candidate active loans from batch or fallback to db.loans
-    let candidateLoans = candidateLoansByStudent.get(student.id) || [];
-    if (candidateLoans.length === 0 && student.username && candidateLoansByStudent.get(student.username)) {
-      candidateLoans = candidateLoansByStudent.get(student.username) || [];
-    }
-
-    if (candidateLoans.length === 0 && db.loans) {
-      candidateLoans = (db.loans || []).filter(l => (l.studentId === student.id || l.studentId === student.username) && (!l.status || l.status === 'active' || l.status === 'paid_off')).map(l => ({
-        id: l.id,
-        studentId: l.studentId,
-        termMonths: l.termMonths,
-        propertyTitle: l.collateral?.propertyTitle,
-        schedule: l.schedule || [],
-        loanRef: l
-      }));
-    }
+    const candidateLoans = (db.loans || []).filter(
+      l => (l.studentId === student.id || l.studentId === student.username) && (!l.status || l.status === 'active' || l.status === 'paid_off')
+    );
 
     for (const loan of candidateLoans) {
       (loan.schedule || []).forEach((row, idx) => {
         const dDate = new Date(row.dueDate);
         const periodNum = row.period || (row as any).installmentNumber || (idx + 1);
-        const isAnnual = (loan.modalidad || loan.loanRef?.amortizationFrequency) === 'annual';
+        const isAnnual = loan.amortizationFrequency === 'annual';
         const totalPeriods = isAnnual ? Math.max(1, Math.ceil(loan.termMonths / 12)) : loan.termMonths;
 
         if (!row.paid) {
@@ -14712,16 +16475,15 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
               dueDate: dDate,
               principal,
               penaltyInterest: penalty,
-              concept: `Cuota ${isAnnual ? 'anual ' : ''}${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.propertyTitle || 'Garantía inmobiliaria'})`,
+              concept: `Cuota ${isAnnual ? 'anual ' : ''}${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.collateral?.propertyTitle || 'Garantía inmobiliaria'})`,
               loanId: loan.id,
-              loanRef: loan.loanRef,
+              loanRef: loan,
               loanRowIndex: idx,
               periodNum,
               isPrincipalPaid: false
             });
           }
         } else if (row.paid && (row.penaltyInterest || 0) > 0 && !row.penaltyPaid) {
-          // Principal already paid, default interest pending (frozen per Rule D)
           const penalty = Number((row.penaltyInterest || 0).toFixed(2));
           pendingItems.push({
             id: `${loan.id}-row-${periodNum}-penalty`,
@@ -14729,9 +16491,9 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
             dueDate: dDate,
             principal: 0,
             penaltyInterest: penalty,
-            concept: `Intereses de demora pendientes por retraso en cuota ${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.propertyTitle || 'Garantía inmobiliaria'})`,
+            concept: `Intereses de demora pendientes por retraso en cuota ${periodNum}/${totalPeriods} de préstamo hipotecario (${loan.collateral?.propertyTitle || 'Garantía inmobiliaria'})`,
             loanId: loan.id,
-            loanRef: loan.loanRef,
+            loanRef: loan,
             loanRowIndex: idx,
             periodNum,
             isPrincipalPaid: true
@@ -14740,370 +16502,69 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
       });
     }
 
-    // Sort items chronologically
     pendingItems.sort((a, b) => a.dueDate.getTime() - b.dueDate.getTime());
 
     for (const item of pendingItems) {
       if (item.sourceType === 'loan') {
-        if (dbPool) {
-          try {
-            let postCommitLoanUpdate: (() => void) | null = null;
-
-            const txResult = await withPostgresTransaction(async (client) => {
-              // 1. LOCK 1: Exclusive lock on the loan row in prestamos
-              const loanLockRes = await client.query(
-                `SELECT id, alumno_id, alumno_nombre, alumno_cuenta, estado, tabla_amortizacion, plazo_meses, garantia_inmueble_titulo, modalidad, cuota_periodica
-                 FROM prestamos
-                 WHERE id = $1
-                 FOR UPDATE`,
-                [item.loanId || item.loanRef?.id]
-              );
-
-              if (!loanLockRes || loanLockRes.rows.length === 0) {
-                return { success: false, reason: 'loan_not_found' };
-              }
-
-              const loanRow = loanLockRes.rows[0];
-
-              // Verify loan status
-              if (loanRow.estado !== 'active' && loanRow.estado !== 'paid_off') {
-                return { success: false, reason: 'loan_not_active' };
-              }
-
-              // Parse tabla_amortizacion under lock
-              let currentSchedule: AmortizationRow[] = [];
-              if (typeof loanRow.tabla_amortizacion === 'string') {
-                try {
-                  currentSchedule = JSON.parse(loanRow.tabla_amortizacion);
-                } catch (e) {
-                  currentSchedule = [];
-                }
-              } else if (Array.isArray(loanRow.tabla_amortizacion)) {
-                currentSchedule = loanRow.tabla_amortizacion;
-              }
-
-              // Locate target installment row by periodNum
-              const targetRow = currentSchedule.find(r => r.period === item.periodNum) ||
-                                (item.loanRowIndex !== undefined ? currentSchedule[item.loanRowIndex] : undefined);
-              if (!targetRow) {
-                return { success: false, reason: 'row_not_found' };
-              }
-
-              // IDEMPOTENCY BARRIER: If already paid and no pending penalty, abort immediately without any debit or movement
-              if (targetRow.paid && ((targetRow.penaltyInterest || 0) <= 0 || targetRow.penaltyPaid)) {
-                return { success: false, reason: 'already_paid', currentSchedule };
-              }
-
-              const isPrincipalAlreadyPaid = Boolean(targetRow.paid);
-
-              // 2. LOCK 2: Exclusive lock on student account in cuentas (Order: prestamos -> cuentas)
-              const accountLockRes = await client.query(
-                `SELECT id, alumno, saldo, usuario, password, account_number, role, level
-                 FROM cuentas
-                 WHERE id = $1 OR id = $2 OR usuario = $2 OR account_number = $3
-                 LIMIT 1
-                 FOR UPDATE`,
-                [loanRow.alumno_id, student.id, loanRow.alumno_cuenta]
-              );
-
-              if (!accountLockRes || accountLockRes.rows.length === 0) {
-                return { success: false, reason: 'account_not_found' };
-              }
-
-              const studentRow = accountLockRes.rows[0];
-              const currentBalance = Number(studentRow.saldo);
-              const isAnnual = loanRow.modalidad === 'annual';
-              const totalPeriods = isAnnual ? Math.max(1, Math.ceil(loanRow.plazo_meses / 12)) : loanRow.plazo_meses;
-              const senderAccount = studentRow.account_number || student.accountNumber || '';
-              const senderName = studentRow.alumno || student.name || '';
-              const nowIso = new Date().toISOString();
-
-              if (isPrincipalAlreadyPaid) {
-                // Paying ONLY the accrued default interest which was previously left pending (Rule D: frozen)
-                const pendingPenalty = Number((targetRow.penaltyInterest || item.penaltyInterest || 0).toFixed(2));
-                if (currentBalance < pendingPenalty) {
-                  return { success: false, reason: 'insufficient_balance' };
-                }
-
-                const newBalance = Number((currentBalance - pendingPenalty).toFixed(2));
-                await client.query(
-                  `UPDATE cuentas SET saldo = $1 WHERE id = $2`,
-                  [newBalance, studentRow.id]
-                );
-
-                const penaltyTxId = generateId('tx');
-                const penaltyConcept = item.concept || `Intereses de demora pendientes por retraso en cuota ${targetRow.period}/${totalPeriods} de préstamo hipotecario (${loanRow.garantia_inmueble_titulo || 'Garantía inmobiliaria'})`;
-
-                await client.query(
-                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                  [
-                    penaltyTxId + '-out',
-                    studentRow.id,
-                    pendingPenalty,
-                    nowIso,
-                    penaltyConcept,
-                    studentRow.id,
-                    senderName,
-                    senderAccount,
-                    'corp-banco-central',
-                    'Banco Central Hipotecario S.A.',
-                    'ES210001000299887700'
-                  ]
-                );
-
+        const memLoan = item.loanRef || (db.loans || []).find(l => l.id === item.loanId);
+        if (memLoan && memLoan.schedule) {
+          const row = memLoan.schedule.find(r => r.period === item.periodNum) ||
+                      (item.loanRowIndex !== undefined ? memLoan.schedule[item.loanRowIndex] : undefined);
+          if (row) {
+            if (item.isPrincipalPaid) {
+              if (student.balance >= item.penaltyInterest) {
+                student.balance = Number((student.balance - item.penaltyInterest).toFixed(2));
                 const penaltyTx: Transfer = {
-                  id: penaltyTxId,
-                  senderId: studentRow.id,
-                  senderName,
-                  senderAccount,
+                  id: generateId('tx'),
+                  senderId: student.id,
+                  senderName: student.name,
+                  senderAccount: student.accountNumber,
                   receiverId: 'corp-banco-central',
                   receiverName: 'Banco Central Hipotecario S.A.',
                   receiverAccount: 'ES210001000299887700',
-                  amount: pendingPenalty,
-                  concept: penaltyConcept,
-                  timestamp: nowIso
+                  amount: item.penaltyInterest,
+                  concept: item.concept,
+                  timestamp: new Date().toISOString()
                 };
-
-                targetRow.penaltyInterest = 0;
-                targetRow.penaltyPaid = true;
-                targetRow.penaltyPaidDate = nowIso;
-
-                const allPaid = currentSchedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid));
-                const nextStatus = allPaid ? 'paid_off' : loanRow.estado;
-
-                await client.query(
-                  `UPDATE prestamos
-                   SET tabla_amortizacion = $1, estado = $2
-                   WHERE id = $3`,
-                  [JSON.stringify(currentSchedule), nextStatus, loanRow.id]
-                );
-
-                postCommitLoanUpdate = () => {
-                  const memLoan = (db.loans || []).find(l => l.id === loanRow.id);
-                  if (memLoan) {
-                    memLoan.schedule = currentSchedule;
-                    memLoan.status = nextStatus as any;
-                  }
-                  const memStudent = (db.users || []).find(u => u.id === studentRow.id || u.username === studentRow.usuario);
-                  if (memStudent) {
-                    memStudent.balance = newBalance;
-                  }
-                  student.balance = newBalance;
-                  if (!db.transfers) db.transfers = [];
-                  db.transfers.unshift(penaltyTx);
-                  modified = true;
-                };
-
-                return { success: true, newBalance };
-              }
-
-              // Principal not yet paid
-              const dDate = new Date(targetRow.dueDate);
-              if (dDate > now) {
-                return { success: false, reason: 'not_due_yet' };
-              }
-
-              const penalty = calculateMonthlyPenaltyInterest(targetRow.payment, dDate, now);
-              const principal = Number(targetRow.payment);
-              const totalRequired = penalty > 0 ? Number((principal + penalty).toFixed(2)) : principal;
-
-              // Check balance sufficiency from PostgreSQL under FOR UPDATE lock
-              if (currentBalance < principal) {
-                // Really insufficient: cannot even pay principal
-                targetRow.isOverdue = true;
-                targetRow.penaltyInterest = penalty;
-                targetRow.penaltyPaid = false;
-
-                await client.query(
-                  `UPDATE prestamos
-                   SET tabla_amortizacion = $1
-                   WHERE id = $2`,
-                  [JSON.stringify(currentSchedule), loanRow.id]
-                );
-
-                postCommitLoanUpdate = () => {
-                  const memLoan = (db.loans || []).find(l => l.id === loanRow.id);
-                  if (memLoan && memLoan.schedule) {
-                    const memRow = memLoan.schedule.find(r => r.period === targetRow.period);
-                    if (memRow) {
-                      memRow.isOverdue = true;
-                      memRow.penaltyInterest = penalty;
-                      memRow.penaltyPaid = false;
-                    }
-                  }
-                  modified = true;
-                };
-
-                return { success: false, reason: 'insufficient_balance' };
-              }
-
-              // Balance is sufficient: process atomic debit + movements + schedule update
-              const txId = generateId('tx');
-
-              const canPayPenalty = penalty > 0 && currentBalance >= totalRequired;
-              const penaltyPaid = canPayPenalty ? penalty : 0;
-              const totalDeduction = Number((principal + penaltyPaid).toFixed(2));
-              const newBalance = Number((currentBalance - totalDeduction).toFixed(2));
-
-              // A. Update student account balance in cuentas using canonical row ID
-              await client.query(
-                `UPDATE cuentas
-                 SET saldo = $1
-                 WHERE id = $2`,
-                [newBalance, studentRow.id]
-              );
-
-              const concept = item.concept || `Cuota ${isAnnual ? 'anual ' : ''}${targetRow.period}/${totalPeriods} de préstamo hipotecario (${loanRow.garantia_inmueble_titulo || 'Garantía inmobiliaria'})`;
-
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [
-                  txId + '-out',
-                  studentRow.id,
-                  principal,
-                  nowIso,
-                  concept,
-                  studentRow.id,
-                  senderName,
-                  senderAccount,
-                  'corp-banco-central',
-                  'Banco Central Hipotecario S.A.',
-                  'ES210001000299887700'
-                ]
-              );
-
-              let penaltyTx: Transfer | null = null;
-              if (penaltyPaid > 0) {
-                const penaltyTxId = generateId('tx');
-                const penaltyConcept = `Intereses de demora por retraso en cuota ${targetRow.period}/${totalPeriods} de préstamo hipotecario`;
-                const penaltyIso = new Date(Date.now() + 100).toISOString();
-
-                await client.query(
-                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                  [
-                    penaltyTxId + '-out',
-                    studentRow.id,
-                    penaltyPaid,
-                    penaltyIso,
-                    penaltyConcept,
-                    studentRow.id,
-                    senderName,
-                    senderAccount,
-                    'corp-banco-central',
-                    'Banco Central Hipotecario S.A.',
-                    'ES210001000299887700'
-                  ]
-                );
-
-                penaltyTx = {
-                  id: penaltyTxId,
-                  senderId: studentRow.id,
-                  senderName,
-                  senderAccount,
-                  receiverId: 'corp-banco-central',
-                  receiverName: 'Banco Central Hipotecario S.A.',
-                  receiverAccount: 'ES210001000299887700',
-                  amount: penaltyPaid,
-                  concept: penaltyConcept,
-                  timestamp: penaltyIso
-                };
-              }
-
-              // C. Update the target row in schedule
-              targetRow.paid = true;
-              targetRow.paidDate = nowIso;
-              targetRow.isOverdue = false;
-              if (canPayPenalty) {
-                targetRow.penaltyInterest = 0;
-                targetRow.penaltyPaid = true;
-                targetRow.penaltyPaidDate = nowIso;
+                if (!db.transfers) db.transfers = [];
+                db.transfers.unshift(penaltyTx);
+                row.penaltyInterest = 0;
+                row.penaltyPaid = true;
+                row.penaltyPaidDate = new Date().toISOString();
+                if (memLoan.schedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid))) {
+                  memLoan.status = 'paid_off';
+                }
+                localModified = true;
               } else {
-                // PRESERVED! FROZEN per Rule D: principal is satisfied, penalty stays pending
-                targetRow.penaltyInterest = penalty;
-                targetRow.penaltyPaid = false;
+                break;
               }
+            } else {
+              if (student.balance >= item.principal) {
+                const canPayPenalty = item.penaltyInterest > 0 && student.balance >= Number((item.principal + item.penaltyInterest).toFixed(2));
+                const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
+                student.balance = Number((student.balance - (item.principal + penaltyPaid)).toFixed(2));
+                localModified = true;
 
-              const allPaid = currentSchedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid));
-              const nextStatus = allPaid ? 'paid_off' : 'active';
-
-              // D. Update prestamos in PostgreSQL within the same transaction
-              await client.query(
-                `UPDATE prestamos
-                 SET tabla_amortizacion = $1, estado = $2
-                 WHERE id = $3`,
-                [JSON.stringify(currentSchedule), nextStatus, loanRow.id]
-              );
-
-              const newTransfer: Transfer = {
-                id: txId,
-                senderId: studentRow.id,
-                senderName,
-                senderAccount,
-                receiverId: 'corp-banco-central',
-                receiverName: 'Banco Central Hipotecario S.A.',
-                receiverAccount: 'ES210001000299887700',
-                amount: principal,
-                concept,
-                timestamp: nowIso
-              };
-
-              // Prepare post-commit memory updater (zero filesystem I/O inside transaction)
-              postCommitLoanUpdate = () => {
-                const memLoan = (db.loans || []).find(l => l.id === loanRow.id);
-                if (memLoan) {
-                  memLoan.schedule = currentSchedule;
-                  memLoan.status = nextStatus as any;
-                }
-                const memStudent = (db.users || []).find(u => u.id === studentRow.id || u.username === studentRow.usuario);
-                if (memStudent) {
-                  memStudent.balance = newBalance;
-                }
-                student.balance = newBalance;
+                const newTransfer: Transfer = {
+                  id: generateId('tx'),
+                  senderId: student.id,
+                  senderName: student.name,
+                  senderAccount: student.accountNumber,
+                  receiverId: 'corp-banco-central',
+                  receiverName: 'Banco Central Hipotecario S.A.',
+                  receiverAccount: 'ES210001000299887700',
+                  amount: item.principal,
+                  concept: item.concept,
+                  timestamp: new Date().toISOString()
+                };
                 if (!db.transfers) db.transfers = [];
                 db.transfers.unshift(newTransfer);
-                if (penaltyTx) db.transfers.unshift(penaltyTx);
-                modified = true;
-              };
 
-              return { success: true, newBalance };
-            });
+                row.paid = true;
+                row.paidDate = new Date().toISOString();
+                row.isOverdue = false;
 
-            if (txResult.success) {
-              if (postCommitLoanUpdate) {
-                postCommitLoanUpdate();
-              }
-            } else if (txResult.reason === 'insufficient_balance') {
-              if (postCommitLoanUpdate) {
-                postCommitLoanUpdate();
-              }
-              break; // Stop further deductions for this student
-            } else if (txResult.reason === 'already_paid') {
-              const memLoan = item.loanRef || (db.loans || []).find(l => l.id === item.loanId);
-              const sched = (txResult as any).currentSchedule;
-              if (memLoan && sched) {
-                memLoan.schedule = sched;
-                modified = true;
-              }
-              continue;
-            }
-          } catch (err) {
-            console.error(`[Automatic Payment Concurrency Error] Error processing loan item ${item.id}:`, err);
-            break;
-          }
-        } else {
-          // Fallback in-memory for loans
-          const memLoan = item.loanRef || (db.loans || []).find(l => l.id === item.loanId);
-          if (memLoan && memLoan.schedule) {
-            const row = memLoan.schedule.find(r => r.period === item.periodNum) ||
-                        (item.loanRowIndex !== undefined ? memLoan.schedule[item.loanRowIndex] : undefined);
-            if (row) {
-              if (item.isPrincipalPaid) {
-                // Paying pending penalty only
-                if (student.balance >= item.penaltyInterest) {
-                  student.balance = Number((student.balance - item.penaltyInterest).toFixed(2));
+                if (canPayPenalty) {
                   const penaltyTx: Transfer = {
                     id: generateId('tx'),
                     senderId: student.id,
@@ -15112,399 +16573,87 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
                     receiverId: 'corp-banco-central',
                     receiverName: 'Banco Central Hipotecario S.A.',
                     receiverAccount: 'ES210001000299887700',
-                    amount: item.penaltyInterest,
-                    concept: item.concept,
-                    timestamp: new Date().toISOString()
+                    amount: penaltyPaid,
+                    concept: `Intereses de demora por retraso en cuota ${item.periodNum || 1}/${memLoan.termMonths} de préstamo hipotecario`,
+                    timestamp: new Date(Date.now() + 100).toISOString()
                   };
-                  if (!db.transfers) db.transfers = [];
                   db.transfers.unshift(penaltyTx);
                   row.penaltyInterest = 0;
                   row.penaltyPaid = true;
                   row.penaltyPaidDate = new Date().toISOString();
-                  if (memLoan.schedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid))) {
-                    memLoan.status = 'paid_off';
-                  }
-                  modified = true;
                 } else {
-                  break;
+                  row.penaltyInterest = item.penaltyInterest;
+                  row.penaltyPaid = false;
+                }
+
+                if (memLoan.schedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid))) {
+                  memLoan.status = 'paid_off';
                 }
               } else {
-                // Paying principal
-                if (student.balance >= item.principal) {
-                  const canPayPenalty = item.penaltyInterest > 0 && student.balance >= Number((item.principal + item.penaltyInterest).toFixed(2));
-                  const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
-                  student.balance = Number((student.balance - (item.principal + penaltyPaid)).toFixed(2));
-                  modified = true;
-
-                  const newTransfer: Transfer = {
-                    id: generateId('tx'),
-                    senderId: student.id,
-                    senderName: student.name,
-                    senderAccount: student.accountNumber,
-                    receiverId: 'corp-banco-central',
-                    receiverName: 'Banco Central Hipotecario S.A.',
-                    receiverAccount: 'ES210001000299887700',
-                    amount: item.principal,
-                    concept: item.concept,
-                    timestamp: new Date().toISOString()
-                  };
-                  if (!db.transfers) db.transfers = [];
-                  db.transfers.unshift(newTransfer);
-
-                  row.paid = true;
-                  row.paidDate = new Date().toISOString();
-                  row.isOverdue = false;
-
-                  if (canPayPenalty) {
-                    const penaltyTx: Transfer = {
-                      id: generateId('tx'),
-                      senderId: student.id,
-                      senderName: student.name,
-                      senderAccount: student.accountNumber,
-                      receiverId: 'corp-banco-central',
-                      receiverName: 'Banco Central Hipotecario S.A.',
-                      receiverAccount: 'ES210001000299887700',
-                      amount: penaltyPaid,
-                      concept: `Intereses de demora por retraso en cuota ${item.periodNum || 1}/${memLoan.termMonths} de préstamo hipotecario`,
-                      timestamp: new Date(Date.now() + 100).toISOString()
-                    };
-                    db.transfers.unshift(penaltyTx);
-                    row.penaltyInterest = 0;
-                    row.penaltyPaid = true;
-                    row.penaltyPaidDate = new Date().toISOString();
-                  } else {
-                    row.penaltyInterest = item.penaltyInterest;
-                    row.penaltyPaid = false;
-                  }
-
-                  if (memLoan.schedule.every(r => r.paid && ((r.penaltyInterest || 0) <= 0 || r.penaltyPaid))) {
-                    memLoan.status = 'paid_off';
-                  }
-                } else {
-                  row.isOverdue = true;
-                  row.penaltyInterest = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
-                  row.penaltyPaid = false;
-                  modified = true;
-                  break;
-                }
+                row.isOverdue = true;
+                row.penaltyInterest = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
+                row.penaltyPaid = false;
+                localModified = true;
+                break;
               }
             }
           }
         }
       } else if (item.sourceType === 'obligation' && item.obligationRef) {
-        if (dbPool) {
-          try {
-            const itemProcessed = await withPostgresTransaction(async (client) => {
-              // Lock student account in PostgreSQL
-              const lockRes = await client.query(
-                `SELECT id, alumno, saldo, usuario, password, account_number, role, level
-                 FROM cuentas
-                 WHERE id = $1 OR usuario = $1 OR account_number = $2
-                 LIMIT 1
-                 FOR UPDATE`,
-                [student.id, student.accountNumber]
-              );
-              if (!lockRes || lockRes.rows.length === 0) return false;
-
-              const studentRow = lockRes.rows[0];
-              const ob = item.obligationRef!;
-
-              // Lock the obligation row atomically to prevent concurrent double payments or duplicate rental invoices
-              const oblLockRes = await client.query(
-                `SELECT id, adquisicion_id, alumno_id, alumno_nombre, inmueble_titulo, tipo, importe, fecha_vencimiento, estado, fecha_pago, numero_cuota, total_cuotas, intereses_demora, intereses_demora_pagados
-                 FROM obligaciones_pago
-                 WHERE id = $1
-                 FOR UPDATE`,
-                [ob.id]
-              );
-              if (!oblLockRes || oblLockRes.rows.length === 0) return false;
-              const oblRow = oblLockRes.rows[0];
-
-              const currentBalance = Number(studentRow.saldo);
-              const isPenaltyOnly = item.isPrincipalPaid || ob.status === 'pagado' || oblRow.estado === 'pagado';
-              const nowIso = new Date().toISOString();
-
-              if (isPenaltyOnly) {
-                const dbPendingPenalty = Number((oblRow.intereses_demora ?? ob.penaltyInterest ?? item.penaltyInterest ?? 0).toFixed(2));
-                const dbPenaltyPaid = Boolean(oblRow.intereses_demora_pagados) || Boolean(ob.penaltyPaid);
-                if (dbPenaltyPaid || dbPendingPenalty <= 0) {
-                  ob.status = 'pagado';
-                  if (oblRow.fecha_pago) ob.paidDate = new Date(oblRow.fecha_pago).toISOString();
-                  return true; // Already paid (no duplicate charge, no duplicate invoice)
-                }
-
-                const pendingPenalty = dbPendingPenalty;
-                if (currentBalance < pendingPenalty) {
-                  return false; // Insufficient balance, penalty stays pending
-                }
-
-                const newBalance = Number((currentBalance - pendingPenalty).toFixed(2));
-                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentRow.id]);
-
-                await client.query(
-                  `UPDATE obligaciones_pago
-                   SET intereses_demora = 0, intereses_demora_pagados = TRUE
-                   WHERE id = $1`,
-                  [ob.id]
-                );
-
-                const penaltyTxId = generateId('tx');
-                const penaltyConcept = item.concept || `Intereses de demora pendientes por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${ob.propertyTitle})`;
-
-                await client.query(
-                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                  [penaltyTxId + '-out', studentRow.id, pendingPenalty, nowIso, penaltyConcept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
-                );
-
-                const penaltyTx: Transfer = {
-                  id: penaltyTxId,
-                  senderId: studentRow.id,
-                  senderName: studentRow.alumno,
-                  senderAccount: studentRow.account_number,
-                  receiverId: 'corp-tenedor-efectos',
-                  receiverName: 'Tenedor de Efectos Comerciales S.A.',
-                  receiverAccount: 'ES210001000299887755',
-                  amount: pendingPenalty,
-                  concept: penaltyConcept,
-                  timestamp: nowIso
-                };
-
-                ob.penaltyInterest = 0;
-                ob.totalOverdueAmount = 0;
-                ob.penaltyPaid = true;
-                ob.penaltyPaidDate = nowIso;
-
-                if (!db.transfers) db.transfers = [];
-                db.transfers.unshift(penaltyTx);
-
-                student.balance = newBalance;
-                const memStudent = (db.users || []).find(u => u.id === studentRow.id || u.username === studentRow.usuario);
-                if (memStudent) memStudent.balance = newBalance;
-
-                modified = true;
-                return true;
-              }
-
-              if (currentBalance < item.principal) {
-                return false;
-              }
-
-              const totalRequired = item.penaltyInterest > 0 ? Number((item.principal + item.penaltyInterest).toFixed(2)) : item.principal;
-              const canPayPenalty = item.penaltyInterest > 0 && currentBalance >= totalRequired;
-              const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
-              const totalDeduction = Number((item.principal + penaltyPaid).toFixed(2));
-              const newBalance = Number((currentBalance - totalDeduction).toFixed(2));
-
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentRow.id]);
-
-              if (canPayPenalty) {
-                await client.query(
-                  `UPDATE obligaciones_pago
-                   SET estado = 'pagado', fecha_pago = $1, intereses_demora = 0, intereses_demora_pagados = TRUE
-                   WHERE id = $2`,
-                  [nowIso, ob.id]
-                );
-              } else {
-                await client.query(
-                  `UPDATE obligaciones_pago
-                   SET estado = 'pagado', fecha_pago = $1, intereses_demora = $2, intereses_demora_pagados = FALSE
-                   WHERE id = $3`,
-                  [nowIso, item.penaltyInterest, ob.id]
-                );
-              }
-
-              const acqId = (ob as any).adquisicion_id || (ob as any).acquisitionId || oblRow.adquisicion_id;
-              if (acqId) {
-                await client.query(
-                  'UPDATE adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
-                  [ob.amount, acqId]
-                );
-              }
-
-              const txId = generateId('tx');
-              const newTransfer: Transfer = {
-                id: txId,
-                senderId: studentRow.id,
-                senderName: studentRow.alumno,
-                senderAccount: studentRow.account_number,
-                receiverId: 'corp-tenedor-efectos',
-                receiverName: 'Tenedor de Efectos Comerciales S.A.',
-                receiverAccount: 'ES210001000299887755',
-                amount: item.principal,
-                concept: item.concept,
-                timestamp: nowIso
-              };
-
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txId + '-out', studentRow.id, item.principal, nowIso, item.concept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
-              );
-
-              let penaltyTx: Transfer | null = null;
-              if (penaltyPaid > 0) {
-                const penaltyTxId = generateId('tx');
-                const penaltyConcept = `Intereses de demora por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${ob.propertyTitle})`;
-                penaltyTx = {
-                  id: penaltyTxId,
-                  senderId: studentRow.id,
-                  senderName: studentRow.alumno,
-                  senderAccount: studentRow.account_number,
-                  receiverId: 'corp-tenedor-efectos',
-                  receiverName: 'Tenedor de Efectos Comerciales S.A.',
-                  receiverAccount: 'ES210001000299887755',
-                  amount: penaltyPaid,
-                  concept: penaltyConcept,
-                  timestamp: new Date(Date.now() + 100).toISOString()
-                };
-
-                await client.query(
-                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                  [penaltyTxId + '-out', studentRow.id, penaltyPaid, penaltyTx.timestamp, penaltyConcept, studentRow.id, studentRow.alumno, studentRow.account_number, 'corp-tenedor-efectos', 'Tenedor de Efectos Comerciales S.A.', 'ES210001000299887755']
-                );
-              }
-
-              // Si la obligación es de alquiler mensual, generar su factura independiente atómicamente dentro de la misma transacción
-              let generatedRentalInvoice: RentalInstallmentInvoice | undefined;
-              if (isRentalObligationType(oblRow.tipo || ob.type)) {
-                let acqInfo: Pick<PropertyAcquisition, 'id' | 'propertyId' | 'propertyTitle' | 'location' | 'basePrice' | 'ivaAmount' | 'totalPrice' | 'monthlyRent' | 'purchaseDate'> | null = null;
-                let landlordId: string | undefined;
-                let landlordName: string | undefined;
-
-                if (acqId) {
-                  const acqRes = await client.query(
-                    'SELECT id, inmueble_id, inmueble_titulo, ubicacion, precio_base, importe_iva, precio_total, alquiler_mensual, fecha_compra FROM adquisiciones WHERE id = $1 LIMIT 1',
-                    [acqId]
-                  );
-                  if (acqRes && acqRes.rows.length > 0) {
-                    const ar = acqRes.rows[0];
-                    acqInfo = {
-                      id: String(ar.id),
-                      propertyId: String(ar.inmueble_id),
-                      propertyTitle: String(ar.inmueble_titulo || oblRow.inmueble_titulo || ob.propertyTitle),
-                      location: String(ar.ubicacion || ''),
-                      basePrice: Number(ar.precio_base || 0),
-                      ivaAmount: Number(ar.importe_iva || 0),
-                      totalPrice: Number(ar.precio_total || item.principal),
-                      monthlyRent: ar.alquiler_mensual ? Number(ar.alquiler_mensual) : item.principal,
-                      purchaseDate: ar.fecha_compra ? new Date(ar.fecha_compra).toISOString() : nowIso,
-                    };
-                    if (ar.inmueble_id) {
-                      const propRes = await client.query(
-                        'SELECT propietario_id, propietario_nombre FROM inmuebles WHERE id = $1 LIMIT 1',
-                        [ar.inmueble_id]
-                      );
-                      if (propRes && propRes.rows.length > 0) {
-                        landlordId = propRes.rows[0].propietario_id ? String(propRes.rows[0].propietario_id) : undefined;
-                        landlordName = propRes.rows[0].propietario_nombre ? String(propRes.rows[0].propietario_nombre) : undefined;
-                      }
-                    }
-                  }
-                } else {
-                  const memAcq = db.acquisitions?.find(a => a.id === ob.acquisitionId);
-                  if (memAcq) acqInfo = memAcq;
-                }
-
-                const invResult = await createRentalInstallmentInvoicePg(client, {
-                  obligation: {
-                    id: String(oblRow.id),
-                    acquisitionId: String(oblRow.adquisicion_id || ob.acquisitionId || ''),
-                    studentId: String(oblRow.alumno_id || studentRow.id),
-                    studentName: String(oblRow.alumno_nombre || studentRow.alumno || ob.studentName),
-                    propertyTitle: String(oblRow.inmueble_titulo || ob.propertyTitle),
-                    type: String(oblRow.tipo || ob.type),
-                    amount: Number(oblRow.importe || ob.amount),
-                    dueDate: new Date(oblRow.fecha_vencimiento || ob.dueDate).toISOString(),
-                    status: 'pagado',
-                    paidDate: nowIso,
-                    installmentNumber: Number(oblRow.numero_cuota || ob.installmentNumber || 2),
-                    totalInstallments: Number(oblRow.total_cuotas || ob.totalInstallments || 12),
-                  },
-                  acquisition: acqInfo,
-                  landlordId,
-                  landlordName,
-                  transferId: txId,
-                  issueDateIso: nowIso,
-                  paidDateIso: nowIso,
-                  paymentMethod: 'Domiciliación bancaria automática',
-                });
-
-                if (invResult) {
-                  generatedRentalInvoice = invResult.invoice;
-                }
-              }
-
-              // Update in-memory after all SQL mutations within the transaction succeeded
-              ob.status = 'pagado';
-              ob.paidDate = nowIso;
-              if (generatedRentalInvoice) {
-                ob.rentalInvoice = generatedRentalInvoice;
-                if (!db.rentalInvoices) db.rentalInvoices = [];
-                const invIdx = db.rentalInvoices.findIndex(i => i.obligationId === generatedRentalInvoice!.obligationId);
-                if (invIdx !== -1) db.rentalInvoices[invIdx] = generatedRentalInvoice;
-                else db.rentalInvoices.unshift(generatedRentalInvoice);
-              }
-              if (canPayPenalty) {
-                ob.penaltyInterest = 0;
-                ob.totalOverdueAmount = 0;
-                ob.penaltyPaid = true;
-                ob.penaltyPaidDate = nowIso;
-              } else {
-                // PRESERVED! FROZEN per Rule D: principal is satisfied, penalty stays pending
-                ob.penaltyInterest = item.penaltyInterest;
-                ob.totalOverdueAmount = item.penaltyInterest;
-                ob.penaltyPaid = false;
-              }
-
-              const acq = db.acquisitions?.find(a => a.id === ob.acquisitionId);
-              if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
-                acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - ob.amount).toFixed(2)));
-                syncAcquisitionToSupabase(acq).catch(e => console.error(e));
-              }
-
-              const machAcq = (db.machineryAcquisitions || []).find(m => m.id === ob.acquisitionId);
-              if (machAcq && machAcq.pendingBalance && machAcq.pendingBalance > 0) {
-                machAcq.pendingBalance = Math.max(0, Number((machAcq.pendingBalance - ob.amount).toFixed(2)));
-                syncMachineryToSupabase(machAcq).catch(e => console.error(e));
-              }
-
-              if (!db.transfers) db.transfers = [];
-              db.transfers.unshift(newTransfer);
-              if (penaltyTx) db.transfers.unshift(penaltyTx);
-
-              // Sync student in-memory balance to match DB
-              student.balance = newBalance;
-              const memStudent = (db.users || []).find(u => u.id === studentRow.id || u.username === studentRow.usuario);
-              if (memStudent) memStudent.balance = newBalance;
-
-              modified = true;
-              return true;
-            });
-
-            if (!itemProcessed) {
-              if (!item.isPrincipalPaid) {
-                item.obligationRef.status = 'vencido';
-                item.obligationRef.penaltyInterest = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
-                item.obligationRef.totalOverdueAmount = Number((item.principal + (item.obligationRef.penaltyInterest || 0)).toFixed(2));
-                item.obligationRef.penaltyPaid = false;
-                syncObligationToSupabase(item.obligationRef).catch(() => {});
-              }
-              modified = true;
-              break;
-            }
-          } catch (err) {
-            console.error(`[Automatic Payment Concurrency Error] Error processing obligation ${item.id}:`, err);
+        const ob = item.obligationRef;
+        if (item.isPrincipalPaid) {
+          if (student.balance >= item.penaltyInterest) {
+            student.balance = Number((student.balance - item.penaltyInterest).toFixed(2));
+            const penaltyTx: Transfer = {
+              id: generateId('tx'),
+              senderId: student.id,
+              senderName: student.name,
+              senderAccount: student.accountNumber,
+              receiverId: 'corp-tenedor-efectos',
+              receiverName: 'Tenedor de Efectos Comerciales S.A.',
+              receiverAccount: 'ES210001000299887755',
+              amount: item.penaltyInterest,
+              concept: item.concept,
+              timestamp: new Date().toISOString()
+            };
+            if (!db.transfers) db.transfers = [];
+            db.transfers.unshift(penaltyTx);
+            ob.penaltyInterest = 0;
+            ob.totalOverdueAmount = 0;
+            ob.penaltyPaid = true;
+            ob.penaltyPaidDate = new Date().toISOString();
+            localModified = true;
+          } else {
             break;
           }
         } else {
-          // Fallback in-memory for obligations
-          const ob = item.obligationRef;
-          if (item.isPrincipalPaid) {
-            // Paying pending penalty only
-            if (student.balance >= item.penaltyInterest) {
-              student.balance = Number((student.balance - item.penaltyInterest).toFixed(2));
+          if (student.balance >= item.principal) {
+            const nowIso = new Date().toISOString();
+            const canPayPenalty = item.penaltyInterest > 0 && student.balance >= Number((item.principal + item.penaltyInterest).toFixed(2));
+            const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
+            student.balance = Number((student.balance - (item.principal + penaltyPaid)).toFixed(2));
+            localModified = true;
+
+            const txId = generateId('tx');
+            const newTransfer: Transfer = {
+              id: txId,
+              senderId: student.id,
+              senderName: student.name,
+              senderAccount: student.accountNumber,
+              receiverId: 'corp-tenedor-efectos',
+              receiverName: 'Tenedor de Efectos Comerciales S.A.',
+              receiverAccount: 'ES210001000299887755',
+              amount: item.principal,
+              concept: item.concept,
+              timestamp: nowIso
+            };
+            if (!db.transfers) db.transfers = [];
+            db.transfers.unshift(newTransfer);
+
+            ob.status = 'pagado';
+            ob.paidDate = nowIso;
+
+            if (canPayPenalty) {
               const penaltyTx: Transfer = {
                 id: generateId('tx'),
                 senderId: student.id,
@@ -15513,120 +16662,68 @@ async function processStudentAutomaticPayments(db: DatabaseSchema, targetStudent
                 receiverId: 'corp-tenedor-efectos',
                 receiverName: 'Tenedor de Efectos Comerciales S.A.',
                 receiverAccount: 'ES210001000299887755',
-                amount: item.penaltyInterest,
-                concept: item.concept,
-                timestamp: new Date().toISOString()
+                amount: penaltyPaid,
+                concept: `Intereses de demora por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${ob.propertyTitle})`,
+                timestamp: new Date(Date.now() + 100).toISOString()
               };
-              if (!db.transfers) db.transfers = [];
               db.transfers.unshift(penaltyTx);
               ob.penaltyInterest = 0;
               ob.totalOverdueAmount = 0;
               ob.penaltyPaid = true;
-              ob.penaltyPaidDate = new Date().toISOString();
-              modified = true;
+              ob.penaltyPaidDate = nowIso;
             } else {
-              break;
+              ob.penaltyInterest = item.penaltyInterest;
+              ob.totalOverdueAmount = item.penaltyInterest;
+              ob.penaltyPaid = false;
+            }
+
+            const acq = db.acquisitions?.find(a => a.id === ob.acquisitionId);
+            if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
+              acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - ob.amount).toFixed(2)));
+            }
+
+            if (isRentalObligationType(ob.type)) {
+              if (!db.rentalInvoices) db.rentalInvoices = [];
+              const prop = acq ? db.properties?.find(p => p.id === acq.propertyId) : undefined;
+              const invResult = createOrGetRentalInstallmentInvoiceInMemory(db.rentalInvoices, {
+                obligation: ob,
+                acquisition: acq,
+                landlordId: prop?.ownerId,
+                landlordName: prop?.ownerName,
+                transferId: txId,
+                issueDateIso: nowIso,
+                paidDateIso: nowIso,
+                paymentMethod: 'Domiciliación bancaria automática',
+              });
+              if (invResult) {
+                ob.rentalInvoice = invResult.invoice;
+              }
+            }
+
+            const machAcq = (db.machineryAcquisitions || []).find(m => m.id === ob.acquisitionId);
+            if (machAcq && machAcq.pendingBalance && machAcq.pendingBalance > 0) {
+              machAcq.pendingBalance = Math.max(0, Number((machAcq.pendingBalance - ob.amount).toFixed(2)));
             }
           } else {
-            // Paying principal
-            if (student.balance >= item.principal) {
-              const nowIso = new Date().toISOString();
-              const canPayPenalty = item.penaltyInterest > 0 && student.balance >= Number((item.principal + item.penaltyInterest).toFixed(2));
-              const penaltyPaid = canPayPenalty ? item.penaltyInterest : 0;
-              student.balance = Number((student.balance - (item.principal + penaltyPaid)).toFixed(2));
-              modified = true;
-
-              const txId = generateId('tx');
-              const newTransfer: Transfer = {
-                id: txId,
-                senderId: student.id,
-                senderName: student.name,
-                senderAccount: student.accountNumber,
-                receiverId: 'corp-tenedor-efectos',
-                receiverName: 'Tenedor de Efectos Comerciales S.A.',
-                receiverAccount: 'ES210001000299887755',
-                amount: item.principal,
-                concept: item.concept,
-                timestamp: nowIso
-              };
-              if (!db.transfers) db.transfers = [];
-              db.transfers.unshift(newTransfer);
-
-              ob.status = 'pagado';
-              ob.paidDate = nowIso;
-
-              if (canPayPenalty) {
-                const penaltyTx: Transfer = {
-                  id: generateId('tx'),
-                  senderId: student.id,
-                  senderName: student.name,
-                  senderAccount: student.accountNumber,
-                  receiverId: 'corp-tenedor-efectos',
-                  receiverName: 'Tenedor de Efectos Comerciales S.A.',
-                  receiverAccount: 'ES210001000299887755',
-                  amount: penaltyPaid,
-                  concept: `Intereses de demora por retraso en pago (${item.instrumentName || 'Efecto comercial'} - ${ob.propertyTitle})`,
-                  timestamp: new Date(Date.now() + 100).toISOString()
-                };
-                db.transfers.unshift(penaltyTx);
-                ob.penaltyInterest = 0;
-                ob.totalOverdueAmount = 0;
-                ob.penaltyPaid = true;
-                ob.penaltyPaidDate = nowIso;
-              } else {
-                ob.penaltyInterest = item.penaltyInterest;
-                ob.totalOverdueAmount = item.penaltyInterest;
-                ob.penaltyPaid = false;
-              }
-
-              const acq = db.acquisitions?.find(a => a.id === ob.acquisitionId);
-              if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
-                acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - ob.amount).toFixed(2)));
-              }
-
-              if (isRentalObligationType(ob.type)) {
-                if (!db.rentalInvoices) db.rentalInvoices = [];
-                const prop = acq ? db.properties?.find(p => p.id === acq.propertyId) : undefined;
-                const invResult = createOrGetRentalInstallmentInvoiceInMemory(db.rentalInvoices, {
-                  obligation: ob,
-                  acquisition: acq,
-                  landlordId: prop?.ownerId,
-                  landlordName: prop?.ownerName,
-                  transferId: txId,
-                  issueDateIso: nowIso,
-                  paidDateIso: nowIso,
-                  paymentMethod: 'Domiciliación bancaria automática',
-                });
-                if (invResult) {
-                  ob.rentalInvoice = invResult.invoice;
-                }
-              }
-
-              const machAcq = (db.machineryAcquisitions || []).find(m => m.id === ob.acquisitionId);
-              if (machAcq && machAcq.pendingBalance && machAcq.pendingBalance > 0) {
-                machAcq.pendingBalance = Math.max(0, Number((machAcq.pendingBalance - ob.amount).toFixed(2)));
-              }
-            } else {
-              item.obligationRef.status = 'vencido';
-              item.obligationRef.penaltyInterest = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
-              item.obligationRef.totalOverdueAmount = Number((item.principal + (item.obligationRef.penaltyInterest || 0)).toFixed(2));
-              item.obligationRef.penaltyPaid = false;
-              modified = true;
-              break;
-            }
+            item.obligationRef.status = 'vencido';
+            item.obligationRef.penaltyInterest = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
+            item.obligationRef.totalOverdueAmount = Number((item.principal + (item.obligationRef.penaltyInterest || 0)).toFixed(2));
+            item.obligationRef.penaltyPaid = false;
+            localModified = true;
+            break;
           }
         }
       }
     }
   }
 
-  if (modified) {
+  if (localModified) {
     writeDb(db);
   }
-  return modified;
+  return localModified || modified;
 }
 
-async function processLoanPayments(db: DatabaseSchema) {
+async function processLoanPayments(db?: DatabaseSchema) {
   await processStudentAutomaticPayments(db);
 }
 
@@ -17012,7 +18109,7 @@ app.get('/api/student/session-init', async (req, res) => {
 
   const cleanId = authenticatedStudentId;
 
-  const db = readDb();
+  let db = readDb();
   let canonicalUser: User | null = null;
 
   // 3. Obtain fresh student account details from PostgreSQL/Supabase as source of truth
@@ -17045,6 +18142,7 @@ app.get('/api/student/session-init', async (req, res) => {
 
   // Fallback to in-memory if dbPool not available or transient query issue
   if (!canonicalUser) {
+    db = readDb();
     const memUser = (db.users || []).find(u => 
       (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
     );
@@ -17551,14 +18649,30 @@ app.get('/api/student/session-init', async (req, res) => {
           level: (Number(r.level || 1) as 1 | 2 | 3)
         }));
       }
+
+      try {
+        db = readDb();
+      } catch (freshReadErr) {
+        console.warn('[Session Init] Error refreshing local snapshot after PG queries:', freshReadErr);
+      }
     } else {
-      // In-memory fallback
+      // In-memory fallback (lectura fresca dentro del mutex sin conservar snapshot previo)
       if (canonicalUser.level === 1) {
         await runWithStudentInventoryMutex(sId, async () => {
-          checkAndCalculateProduction(db, sId);
-          writeDb(db);
+          const freshDb = readDb();
+          const prevInvJson = JSON.stringify((freshDb.rawMaterialInventories || []).find(i => i.studentId === sId) || null);
+          const prevOrdersJson = JSON.stringify((freshDb.rawMaterialOrders || []).filter(o => o.studentId === sId));
+          const prevMachJson = JSON.stringify((freshDb.machineryAcquisitions || []).filter(m => String(m.studentId) === String(sId)));
+          checkAndCalculateProduction(freshDb, sId);
+          const nextInvJson = JSON.stringify((freshDb.rawMaterialInventories || []).find(i => i.studentId === sId) || null);
+          const nextOrdersJson = JSON.stringify((freshDb.rawMaterialOrders || []).filter(o => o.studentId === sId));
+          const nextMachJson = JSON.stringify((freshDb.machineryAcquisitions || []).filter(m => String(m.studentId) === String(sId)));
+          if (prevInvJson !== nextInvJson || prevOrdersJson !== nextOrdersJson || prevMachJson !== nextMachJson) {
+            writeDb(freshDb);
+          }
         });
       }
+      db = readDb();
       studentTransfers = (db.transfers || []).filter(tx => tx.senderId === sId || tx.receiverId === sId);
       studentAcquisitions = (db.acquisitions || []).filter(a => a.studentId === sId);
       studentMachinery = (db.machineryAcquisitions || []).filter(m => m.studentId === sId);
@@ -17805,20 +18919,29 @@ app.get('/api/loans', requireAuth, async (req, res) => {
           };
         });
 
-        // Sync in-memory cache/db.json with PostgreSQL state
+        // Sync in-memory cache/db.json with PostgreSQL state only if modified
         try {
           const db = readDb();
           if (!db.loans) db.loans = [];
+          let dbDirty = false;
           for (const ml of mappedLoans) {
             const idx = db.loans.findIndex(l => l.id === ml.id);
             if (idx !== -1) {
-              db.loans[idx] = ml;
+              if (JSON.stringify(db.loans[idx]) !== JSON.stringify(ml)) {
+                db.loans[idx] = ml;
+                dbDirty = true;
+              }
             } else {
               db.loans.unshift(ml);
+              dbDirty = true;
             }
           }
-          writeDb(db);
-        } catch (cacheErr) {}
+          if (dbDirty) {
+            writeDb(db);
+          }
+        } catch (cacheErr) {
+          console.warn('[GET /api/loans Cache Sync Warning]:', cacheErr);
+        }
 
         return res.json({ success: true, loans: mappedLoans });
       }
@@ -19504,7 +20627,7 @@ app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
             [studentId]
           );
           const studentRow = studentRes.rows[0];
-          const dbStudent = readDb().users?.find(u => u.id === studentId && u.role === 'student');
+          const dbStudent = !studentRow ? readDb().users?.find(u => u.id === studentId && u.role === 'student') : undefined;
           if (!studentRow && !dbStudent) {
             const err: any = new Error('Alumno no encontrado');
             err.statusCode = 404;
@@ -19554,35 +20677,27 @@ app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
             avatarUrl: jobRow.avatar_url || null
           };
 
-          // 6. Actualizar estado local en memoria para retrocompatibilidad
-          try {
-            const db = readDb();
-            if (!db.hiredEmployees) db.hiredEmployees = [];
-            db.hiredEmployees.push(newHired);
-            db.jobListings = (db.jobListings || []).filter(j => j.id !== jobRow.id);
-            if (!db.systemLogs) db.systemLogs = [];
-            db.systemLogs.unshift({
-              id: generateId('log'),
-              action: 'HIRE_EMPLOYEE',
-              details: `El alumno ${student.name} ha contratado a ${jobRow.nombre_empleado} (Sueldo bruto: ${jobRow.sueldo_bruto_mensual}€/mes, Edad: ${jobRow.edad})`,
-              timestamp: now,
-              studentId: student.id,
-              studentName: student.name
-            });
-            writeDb(db);
-          } catch (memErr) {
-            console.warn('[Hire] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(student.id, 'company');
-          invalidateStudentSessionCache(student.id);
+          const hireLog: SystemLog = {
+            id: generateId('log'),
+            action: 'HIRE_EMPLOYEE',
+            details: `El alumno ${student.name} ha contratado a ${jobRow.nombre_empleado} (Sueldo bruto: ${jobRow.sueldo_bruto_mensual}€/mes, Edad: ${jobRow.edad})`,
+            timestamp: now,
+            studentId: student.id,
+            studentName: student.name
+          };
 
           return {
             success: true,
             employee: newHired,
             hiredEmployee: newHired,
             jobListing: jobListingSnapshot,
-            job: jobListingSnapshot
+            job: jobListingSnapshot,
+            _postCommitData: {
+              studentId: student.id,
+              jobListingId: jobRow.id,
+              newHired,
+              hireLog
+            }
           };
         }, key);
       } else {
@@ -19636,7 +20751,44 @@ app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const db = readDb();
+        if (!db.hiredEmployees) db.hiredEmployees = [];
+        if (!db.jobListings) db.jobListings = [];
+        if (!db.systemLogs) db.systemLogs = [];
+
+        if (db.users && db.users.length <= 1 && pc.studentId !== 'profesor-1' && !db.users.some(u => u.id === pc.studentId)) {
+          console.warn('[Hire Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          if (!db.hiredEmployees.some(e => e.id === pc.newHired.id)) {
+            db.hiredEmployees.push(pc.newHired);
+            dbDirty = true;
+          }
+          const prevJobLen = db.jobListings.length;
+          db.jobListings = db.jobListings.filter(j => j.id !== pc.jobListingId);
+          if (db.jobListings.length !== prevJobLen) {
+            dbDirty = true;
+          }
+          if (pc.hireLog && !db.systemLogs.some(l => l.id === pc.hireLog.id)) {
+            db.systemLogs.unshift(pc.hireLog);
+            dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Hire Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentId, 'company');
+      invalidateStudentSessionCache(pc.studentId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Hire Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar la contratación' });
@@ -19791,25 +20943,14 @@ app.put('/api/student/employees/:id/assign-machinery', requireAuth, async (req, 
             avatarUrl: updatedRow.avatar_url || undefined
           };
 
-          // Actualizar estado local en memoria únicamente después del commit
-          try {
-            const currentDb = readDb();
-            if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
-            const idx = currentDb.hiredEmployees.findIndex(e => e.id === updatedEmployee.id);
-            if (idx !== -1) {
-              currentDb.hiredEmployees[idx] = updatedEmployee;
-            } else {
-              currentDb.hiredEmployees.push(updatedEmployee);
+          return {
+            success: true,
+            employee: updatedEmployee,
+            _postCommitData: {
+              studentOwnerId,
+              updatedEmployee
             }
-            writeDb(currentDb);
-          } catch (memErr) {
-            console.warn('[Assign Machinery] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(studentOwnerId, 'company');
-          invalidateStudentSessionCache(studentOwnerId);
-
-          return { success: true, employee: updatedEmployee };
+          };
         }, key);
       } else {
         // Fallback en memoria si dbPool no está inicializado
@@ -19864,7 +21005,38 @@ app.put('/api/student/employees/:id/assign-machinery', requireAuth, async (req, 
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const currentDb = readDb();
+        if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
+        if (currentDb.users && currentDb.users.length <= 1 && pc.studentOwnerId !== 'profesor-1' && !currentDb.users.some(u => u.id === pc.studentOwnerId)) {
+          console.warn('[Assign Machinery Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const idx = currentDb.hiredEmployees.findIndex(e => e.id === pc.updatedEmployee.id);
+          if (idx !== -1) {
+            if (JSON.stringify(currentDb.hiredEmployees[idx]) !== JSON.stringify(pc.updatedEmployee)) {
+              currentDb.hiredEmployees[idx] = pc.updatedEmployee;
+              dbDirty = true;
+            }
+          } else {
+            currentDb.hiredEmployees.push(pc.updatedEmployee);
+            dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(currentDb);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Assign Machinery Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentOwnerId, 'company');
+      invalidateStudentSessionCache(pc.studentOwnerId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Assign Machinery Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar asignación de maquinaria' });
@@ -19974,31 +21146,15 @@ app.post('/api/student/employees/auto-assign-all', requireAuth, async (req, res)
             mappedEmployees = sortedRows.map(mapHiredEmployeeRow);
           }
 
-          // Actualizar memoria local únicamente después del commit exitoso
-          try {
-            const currentDb = readDb();
-            if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
-            mappedEmployees.forEach(updatedEmp => {
-              const idx = currentDb.hiredEmployees.findIndex(e => e.id === updatedEmp.id);
-              if (idx !== -1) {
-                currentDb.hiredEmployees[idx] = updatedEmp;
-              } else {
-                currentDb.hiredEmployees.push(updatedEmp);
-              }
-            });
-            writeDb(currentDb);
-          } catch (memErr) {
-            console.warn('[Auto-assign] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(studentId, 'company');
-          invalidateStudentSessionCache(studentId);
-
           return {
             success: true,
             message: `Se han asignado ${assignedCount} operarios automáticamente a ${studentMachines.length} líneas de maquinaria (2 por turno).`,
             assignedCount,
-            employees: mappedEmployees
+            employees: mappedEmployees,
+            _postCommitData: {
+              studentId,
+              mappedEmployees
+            }
           };
         }, key);
       } else {
@@ -20051,7 +21207,40 @@ app.post('/api/student/employees/auto-assign-all', requireAuth, async (req, res)
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const currentDb = readDb();
+        if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
+        if (currentDb.users && currentDb.users.length <= 1 && pc.studentId !== 'profesor-1' && !currentDb.users.some(u => u.id === pc.studentId)) {
+          console.warn('[Auto-assign Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          (pc.mappedEmployees || []).forEach((updatedEmp: HiredEmployee) => {
+            const idx = currentDb.hiredEmployees.findIndex(e => e.id === updatedEmp.id);
+            if (idx !== -1) {
+              if (JSON.stringify(currentDb.hiredEmployees[idx]) !== JSON.stringify(updatedEmp)) {
+                currentDb.hiredEmployees[idx] = updatedEmp;
+                dbDirty = true;
+              }
+            } else {
+              currentDb.hiredEmployees.push(updatedEmp);
+              dbDirty = true;
+            }
+          });
+          if (dbDirty) {
+            writeDb(currentDb);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Auto-assign Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentId, 'company');
+      invalidateStudentSessionCache(pc.studentId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Auto-assign Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar autoasignación de operarios' });
@@ -20102,28 +21291,13 @@ app.post('/api/student/employees/unassign-all', requireAuth, async (req, res) =>
             .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)))
             .map(mapHiredEmployeeRow);
 
-          // Actualizar memoria local únicamente después del commit exitoso
-          try {
-            const currentDb = readDb();
-            if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
-            currentDb.hiredEmployees.forEach(e => {
-              if (String(e.studentId) === String(studentId)) {
-                e.assignedMachineryId = undefined;
-                e.assignedMachineryTitle = undefined;
-              }
-            });
-            writeDb(currentDb);
-          } catch (memErr) {
-            console.warn('[Unassign-all] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(studentId, 'company');
-          invalidateStudentSessionCache(studentId);
-
           return {
             success: true,
             message: 'Se han desvinculado todos los operarios de la maquinaria.',
-            employees: updatedEmployees
+            employees: updatedEmployees,
+            _postCommitData: {
+              studentId
+            }
           };
         }, key);
       } else {
@@ -20148,7 +21322,35 @@ app.post('/api/student/employees/unassign-all', requireAuth, async (req, res) =>
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const currentDb = readDb();
+        if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
+        if (currentDb.users && currentDb.users.length <= 1 && pc.studentId !== 'profesor-1' && !currentDb.users.some(u => u.id === pc.studentId)) {
+          console.warn('[Unassign-all Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          currentDb.hiredEmployees.forEach(e => {
+            if (String(e.studentId) === String(pc.studentId) && (e.assignedMachineryId !== undefined || e.assignedMachineryTitle !== undefined)) {
+              e.assignedMachineryId = undefined;
+              e.assignedMachineryTitle = undefined;
+              dbDirty = true;
+            }
+          });
+          if (dbDirty) {
+            writeDb(currentDb);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Unassign-all Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentId, 'company');
+      invalidateStudentSessionCache(pc.studentId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Unassign-all Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar desvinculación masiva de operarios' });
@@ -20505,37 +21707,8 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
           const updatedEmpRow = updateEmpRes.rows[0];
           const updatedEmployee = mapHiredEmployeeRow(updatedEmpRow);
 
-          // 6. Actualizar cache en memoria
-          try {
-            const memDb = readDb();
-            if (!memDb.hiredEmployees) memDb.hiredEmployees = [];
-            const empIdx = memDb.hiredEmployees.findIndex(e => e.id === mappedEmp.id);
-            if (empIdx !== -1) {
-              memDb.hiredEmployees[empIdx] = updatedEmployee;
-            } else {
-              memDb.hiredEmployees.push(updatedEmployee);
-            }
-
-            // Desvincular de vehículos en memoria
-            if (memDb.purchasedVehicles) {
-              const assignedV = memDb.purchasedVehicles.find(v => v.assignedDriverId === mappedEmp.id);
-              if (assignedV) {
-                assignedV.assignedDriverId = undefined;
-                assignedV.assignedDriverName = undefined;
-                assignedV.assignedShift = undefined;
-              }
-            }
-
-            // Actualizar saldo de usuario en memoria
-            const u = (memDb.users || []).find(usr => usr.id === studentOwnerId);
-            if (u) {
-              u.balance = newBalance;
-            }
-
-            // Registrar transferencia en memoria
-            if (!memDb.transfers) memDb.transfers = [];
-            if (totalFiniquito > 0) {
-              const transferObj: Transfer = {
+          const transferObj: Transfer | null = totalFiniquito > 0
+            ? {
                 id: txId,
                 senderId: studentOwnerId,
                 senderName: cuentaRow.alumno,
@@ -20546,24 +21719,23 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
                 amount: totalFiniquito,
                 concept: bankConcept,
                 timestamp: nowIso
-              };
-              memDb.transfers.unshift(transferObj);
-            }
-
-            writeDb(memDb);
-          } catch (memErr) {
-            console.warn('[Dismiss Employee] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(studentOwnerId, 'company');
-          invalidateStudentSessionCache(studentOwnerId);
+              }
+            : null;
 
           return {
             success: true,
             message: `Despido tramitado y finiquito abonado correctamente (${formatNumber(totalFiniquito)} €).`,
             employee: updatedEmployee,
             finiquito: finiquitoData,
-            newBalance
+            newBalance,
+            _postCommitData: {
+              studentOwnerId,
+              employeeId: mappedEmp.id,
+              updatedEmployee,
+              newBalance,
+              transferObj,
+              dismissedAtIso: nowIso
+            }
           };
         }, key);
       } else {
@@ -20678,7 +21850,70 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const memDb = readDb();
+        if (!memDb.hiredEmployees) memDb.hiredEmployees = [];
+        if (!memDb.transfers) memDb.transfers = [];
+        if (!memDb.users) memDb.users = [];
+
+        if (memDb.users.length <= 1 && pc.studentOwnerId !== 'profesor-1' && !memDb.users.some(u => u.id === pc.studentOwnerId)) {
+          console.warn('[Dismiss Employee Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          const empIdx = memDb.hiredEmployees.findIndex(e => e.id === pc.employeeId);
+          if (empIdx !== -1) {
+            if (JSON.stringify(memDb.hiredEmployees[empIdx]) !== JSON.stringify(pc.updatedEmployee)) {
+              memDb.hiredEmployees[empIdx] = pc.updatedEmployee;
+              dbDirty = true;
+            }
+          } else {
+            memDb.hiredEmployees.push(pc.updatedEmployee);
+            dbDirty = true;
+          }
+
+          if (memDb.purchasedVehicles) {
+            memDb.purchasedVehicles.forEach(v => {
+              if (v.assignedDriverId === pc.employeeId) {
+                v.assignedDriverId = undefined;
+                v.assignedDriverName = undefined;
+                v.assignedShift = undefined;
+                dbDirty = true;
+              }
+            });
+          }
+
+          const confirmedTimeMs = Date.parse(pc.dismissedAtIso);
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && memDb.transfers.some(t =>
+            (t.senderId === pc.studentOwnerId || t.receiverId === pc.studentOwnerId) &&
+            (!pc.transferObj || t.id !== pc.transferObj.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          const u = memDb.users.find(usr => usr.id === pc.studentOwnerId);
+          if (u && !hasNewerTransfer && u.balance !== pc.newBalance) {
+            u.balance = pc.newBalance;
+            dbDirty = true;
+          }
+
+          if (pc.transferObj && !memDb.transfers.some(t => t.id === pc.transferObj.id)) {
+            memDb.transfers.unshift(pc.transferObj);
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(memDb);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Dismiss Employee Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentOwnerId, 'company');
+      invalidateStudentSessionCache(pc.studentOwnerId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Dismiss Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar el despido' });
@@ -24078,44 +25313,20 @@ app.put('/api/student/employees/:id/assign-vehicle', requireAuth, async (req, re
             avatarUrl: updatedRow.avatar_url || undefined
           };
 
-          // Actualizar estado local en memoria únicamente después del commit
-          try {
-            const currentDb = readDb();
-            if (currentDb.purchasedVehicles) {
-              if (targetVehId) {
-                const v = currentDb.purchasedVehicles.find(v => v.id === targetVehId);
-                if (v) {
-                  v.assignedDriverId = empRow.id;
-                  v.assignedDriverName = empRow.nombre_empleado;
-                  v.assignedShift = newShift;
-                  v.assignedWarehouseIndex = newWarehouseIndex !== null ? newWarehouseIndex : undefined;
-                }
-              }
-              if (previousVehicleId && previousVehicleId !== targetVehId) {
-                const prevV = currentDb.purchasedVehicles.find(v => v.id === previousVehicleId);
-                if (prevV && prevV.assignedDriverId === empRow.id) {
-                  prevV.assignedDriverId = undefined;
-                  prevV.assignedDriverName = undefined;
-                  prevV.assignedShift = undefined;
-                }
-              }
+          return {
+            success: true,
+            employee: updatedEmployee,
+            _postCommitData: {
+              studentOwnerId,
+              employeeId: empRow.id,
+              employeeName: empRow.nombre_empleado,
+              previousVehicleId: previousVehicleId || null,
+              targetVehId,
+              newShift,
+              newWarehouseIndex,
+              updatedEmployee
             }
-            if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
-            const idx = currentDb.hiredEmployees.findIndex(e => e.id === updatedEmployee.id);
-            if (idx !== -1) {
-              currentDb.hiredEmployees[idx] = updatedEmployee;
-            } else {
-              currentDb.hiredEmployees.push(updatedEmployee);
-            }
-            writeDb(currentDb);
-          } catch (memErr) {
-            console.warn('[Assign Vehicle] Warning updating in-memory cache:', memErr);
-          }
-
-          invalidateStudentSessionCache(studentOwnerId, 'company');
-          invalidateStudentSessionCache(studentOwnerId);
-
-          return { success: true, employee: updatedEmployee };
+          };
         }, key);
       } else {
         // Fallback en memoria si dbPool no está inicializado
@@ -24189,7 +25400,69 @@ app.put('/api/student/employees/:id/assign-vehicle', requireAuth, async (req, re
       }
     });
 
-    return res.json(result);
+    if (dbPool && result && (result as any)._postCommitData) {
+      const pc = (result as any)._postCommitData;
+      try {
+        const currentDb = readDb();
+        if (!currentDb.hiredEmployees) currentDb.hiredEmployees = [];
+        if (currentDb.users && currentDb.users.length <= 1 && pc.studentOwnerId !== 'profesor-1' && !currentDb.users.some(u => u.id === pc.studentOwnerId)) {
+          console.warn('[Assign Vehicle Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb para evitar pérdida de datos.');
+        } else {
+          let dbDirty = false;
+          if (currentDb.purchasedVehicles) {
+            if (pc.targetVehId) {
+              const v = currentDb.purchasedVehicles.find(veh => veh.id === pc.targetVehId);
+              if (v) {
+                const nextWh = pc.newWarehouseIndex !== null ? pc.newWarehouseIndex : undefined;
+                if (v.assignedDriverId !== pc.employeeId || v.assignedDriverName !== pc.employeeName || v.assignedShift !== pc.newShift || v.assignedWarehouseIndex !== nextWh) {
+                  v.assignedDriverId = pc.employeeId;
+                  v.assignedDriverName = pc.employeeName;
+                  v.assignedShift = pc.newShift;
+                  v.assignedWarehouseIndex = nextWh;
+                  dbDirty = true;
+                }
+              }
+              currentDb.hiredEmployees.forEach(otherEmp => {
+                if (otherEmp.id !== pc.employeeId && otherEmp.assignedVehicleId === pc.targetVehId) {
+                  otherEmp.assignedVehicleId = undefined;
+                  otherEmp.assignedVehicleTitle = undefined;
+                  dbDirty = true;
+                }
+              });
+            }
+            if (pc.previousVehicleId && pc.previousVehicleId !== pc.targetVehId) {
+              const prevV = currentDb.purchasedVehicles.find(veh => veh.id === pc.previousVehicleId);
+              if (prevV && prevV.assignedDriverId === pc.employeeId) {
+                prevV.assignedDriverId = undefined;
+                prevV.assignedDriverName = undefined;
+                prevV.assignedShift = undefined;
+                dbDirty = true;
+              }
+            }
+          }
+          const idx = currentDb.hiredEmployees.findIndex(e => e.id === pc.updatedEmployee.id);
+          if (idx !== -1) {
+            if (JSON.stringify(currentDb.hiredEmployees[idx]) !== JSON.stringify(pc.updatedEmployee)) {
+              currentDb.hiredEmployees[idx] = pc.updatedEmployee;
+              dbDirty = true;
+            }
+          } else {
+            currentDb.hiredEmployees.push(pc.updatedEmployee);
+            dbDirty = true;
+          }
+          if (dbDirty) {
+            writeDb(currentDb);
+          }
+        }
+      } catch (memErr) {
+        console.warn('[Assign Vehicle Post-COMMIT db.json Sync Warning]:', memErr);
+      }
+      invalidateStudentSessionCache(pc.studentOwnerId, 'company');
+      invalidateStudentSessionCache(pc.studentOwnerId);
+    }
+
+    const { _postCommitData, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Assign Vehicle Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar asignación de vehículo' });
@@ -34240,9 +35513,6 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
     return res.json({ messages: [] });
   }
 
-  const db = readDb();
-  if (!db.marketMessages) db.marketMessages = [];
-
   if (dbPool) {
     try {
       const qRes = await safeDbQuery(
@@ -34295,22 +35565,42 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
         );
       }
 
-      // Sync local cache with authoritative PG rows
-      let cacheModified = hasUnreadIncoming;
-      for (const mappedMsg of msgs) {
-        const existingIdx = db.marketMessages.findIndex(m => m.id === mappedMsg.id);
-        if (existingIdx >= 0) {
-          if (db.marketMessages[existingIdx].read !== mappedMsg.read) {
-            cacheModified = true;
-          }
-          db.marketMessages[existingIdx] = { ...db.marketMessages[existingIdx], ...mappedMsg };
+      // Sync local cache with authoritative PG rows using a fresh readDb() snapshot post-query
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.marketMessages) freshDb.marketMessages = [];
+
+        const hasParticipants = freshDb.users.some(u => u.id === userId || u.id === partnerId);
+        if (!hasParticipants && freshDb.users.length <= 1 && userId !== 'profesor-1' && partnerId !== 'profesor-1') {
+          console.warn('[Market Messages Post-Query db.json Sync Warning]: readDb() devolvió un estado mínimo sin participantes; se omite writeDb.');
         } else {
-          db.marketMessages.push(mappedMsg);
-          cacheModified = true;
+          let cacheModified = false;
+          for (const mappedMsg of msgs) {
+            const existingIdx = freshDb.marketMessages.findIndex(m => m.id === mappedMsg.id);
+            if (existingIdx >= 0) {
+              const existingMsg = freshDb.marketMessages[existingIdx];
+              const mergedMsg = { ...existingMsg, ...mappedMsg };
+              if (
+                existingMsg.read !== mergedMsg.read ||
+                existingMsg.content !== mergedMsg.content ||
+                JSON.stringify(existingMsg.invoiceData ?? null) !== JSON.stringify(mergedMsg.invoiceData ?? null) ||
+                JSON.stringify(existingMsg.promissoryNoteData ?? null) !== JSON.stringify(mergedMsg.promissoryNoteData ?? null)
+              ) {
+                freshDb.marketMessages[existingIdx] = mergedMsg;
+                cacheModified = true;
+              }
+            } else {
+              freshDb.marketMessages.push(mappedMsg);
+              cacheModified = true;
+            }
+          }
+          if (cacheModified) {
+            writeDb(freshDb);
+          }
         }
-      }
-      if (cacheModified) {
-        writeDb(db);
+      } catch (localSyncErr) {
+        console.warn('[Market Messages Post-Query db.json Sync Warning]:', localSyncErr);
       }
 
       msgs.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
@@ -34321,6 +35611,8 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
     }
   }
 
+  const db = readDb();
+  if (!db.marketMessages) db.marketMessages = [];
   let modified = false;
   // Mark messages sent by partnerId to userId as read
   db.marketMessages.forEach(m => {
@@ -37050,8 +38342,16 @@ app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentI
         u => u.id === studentId || u.username?.toLowerCase() === studentId.toLowerCase()
       );
       const canonicalStudentId = memUser ? memUser.id : studentId;
+      const prevInvJson = JSON.stringify((db.rawMaterialInventories || []).find(i => i.studentId === canonicalStudentId) || null);
+      const prevOrdersJson = JSON.stringify((db.rawMaterialOrders || []).filter(o => o.studentId === canonicalStudentId));
+      const prevMachJson = JSON.stringify((db.machineryAcquisitions || []).filter(m => String(m.studentId) === String(canonicalStudentId)));
       const inv = checkAndCalculateProduction(db, canonicalStudentId);
-      writeDb(db);
+      const nextInvJson = JSON.stringify((db.rawMaterialInventories || []).find(i => i.studentId === canonicalStudentId) || null);
+      const nextOrdersJson = JSON.stringify((db.rawMaterialOrders || []).filter(o => o.studentId === canonicalStudentId));
+      const nextMachJson = JSON.stringify((db.machineryAcquisitions || []).filter(m => String(m.studentId) === String(canonicalStudentId)));
+      if (prevInvJson !== nextInvJson || prevOrdersJson !== nextOrdersJson || prevMachJson !== nextMachJson) {
+        writeDb(db);
+      }
       const machineryStatuses = (db.machineryAcquisitions || [])
         .filter(m => String(m.studentId) === String(canonicalStudentId))
         .map(m => ({
@@ -37336,22 +38636,21 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
     }
   }
 
-  const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
+  const preDb = readDb();
+  const preUsers = preDb.users || [];
+  const plaintiffMeta = preUsers.find(u => u.id === plaintiffId);
+  const defendantMeta = preUsers.find(u => u.id === defendantId);
 
-  const plaintiff = db.users.find(u => u.id === plaintiffId);
-  const defendant = db.users.find(u => u.id === defendantId);
+  if (!plaintiffMeta) return res.status(404).json({ error: 'Demandante no encontrado en el sistema.' });
+  if (!defendantMeta) return res.status(404).json({ error: 'Demandado no encontrado en el sistema.' });
 
-  if (!plaintiff) return res.status(404).json({ error: 'Demandante no encontrado en el sistema.' });
-  if (!defendant) return res.status(404).json({ error: 'Demandado no encontrado en el sistema.' });
-
-  if (plaintiff.id === defendant.id) {
+  if (plaintiffMeta.id === defendantMeta.id) {
     return res.status(400).json({ error: 'No puedes interponer una demanda judicial contra tu propia empresa.' });
   }
 
   let promissoryNoteData: PromissoryNoteData | undefined;
   if (type === 'cambiaria' && (promissoryNoteNumber || promissoryNoteId)) {
-    const noteMsg = db.marketMessages?.find(
+    const noteMsg = preDb.marketMessages?.find(
       m =>
         m.type === 'promissory_note' &&
         (
@@ -37362,8 +38661,8 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
     if (noteMsg && noteMsg.promissoryNoteData) {
       const pn = noteMsg.promissoryNoteData;
       const isBeneficiary =
-        pn.beneficiaryId === plaintiff.id ||
-        (Boolean(plaintiff.username) && pn.beneficiaryId?.toLowerCase() === plaintiff.username.toLowerCase());
+        pn.beneficiaryId === plaintiffMeta.id ||
+        (Boolean(plaintiffMeta.username) && pn.beneficiaryId?.toLowerCase() === plaintiffMeta.username.toLowerCase());
       if (authUser.role !== 'teacher' && !isBeneficiary) {
         console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pagaré ajeno ${pn.promissoryNoteNumber} en demanda`);
         return res.status(403).json({ error: 'Acceso denegado: no puedes presentar una demanda cambiaria sobre un pagaré del que no eres beneficiario.' });
@@ -37372,18 +38671,20 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
     }
   }
 
-  if (relatedOrderId && Array.isArray(db.rawMaterialOrders)) {
-    const linkedOrder = db.rawMaterialOrders.find(o => o.id === relatedOrderId);
+  if (relatedOrderId && Array.isArray(preDb.rawMaterialOrders)) {
+    const linkedOrder = preDb.rawMaterialOrders.find(o => o.id === relatedOrderId);
     if (
       linkedOrder &&
       authUser.role !== 'teacher' &&
-      linkedOrder.studentId !== plaintiff.id &&
-      linkedOrder.sellerId !== plaintiff.id
+      linkedOrder.studentId !== plaintiffMeta.id &&
+      linkedOrder.sellerId !== plaintiffMeta.id
     ) {
       console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pedido ajeno ${relatedOrderId} en demanda`);
       return res.status(403).json({ error: 'Acceso denegado: no puedes vincular un pedido comercial en el que no participas.' });
     }
   }
+
+  const judgeUserMeta = preUsers.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
 
   // Calculate interest and costs (30% in juicio cambiario per Art. 821 LEC, or standard legal interest 5% in ordinaria)
   const interestAndCostsAmount = type === 'cambiaria' 
@@ -37405,19 +38706,20 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
+      const nowIso = now.toISOString();
       const feeTxId = generateId('tx');
       const feeConcept = `Minuta Letrado (15% s/ ${formatNumber(numAmount)} €) + IVA 21% - Demanda ${caseNumber} [Factura ${lawyerFeeInvoiceNum}]`;
       const lawyerTransfer: Transfer = {
         id: feeTxId,
-        senderId: plaintiff.id,
-        senderName: plaintiff.name,
-        senderAccount: plaintiff.accountNumber,
+        senderId: plaintiffMeta.id,
+        senderName: plaintiffMeta.name,
+        senderAccount: plaintiffMeta.accountNumber,
         receiverId: 'corp-despacho-abogados',
         receiverName: 'Despacho Jurídico & Letrados Procesales S.L.P.',
         receiverAccount: 'ES980001004455667788',
         amount: lawyerFeeTotal,
         concept: feeConcept,
-        timestamp: now.toISOString()
+        timestamp: nowIso
       };
 
       const lawsuit: CourtLawsuit = {
@@ -37427,17 +38729,17 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
         type,
         subtype,
         plaintiffId,
-        plaintiffName: plaintiff.name,
-        plaintiffNif: plaintiff.username?.toUpperCase() + '-ES',
-        plaintiffIban: plaintiff.accountNumber,
+        plaintiffName: plaintiffMeta.name,
+        plaintiffNif: plaintiffMeta.username?.toUpperCase() + '-ES',
+        plaintiffIban: plaintiffMeta.accountNumber,
         defendantId,
-        defendantName: defendant.name,
-        defendantNif: defendant.username?.toUpperCase() + '-ES',
-        defendantIban: defendant.accountNumber,
+        defendantName: defendantMeta.name,
+        defendantNif: defendantMeta.username?.toUpperCase() + '-ES',
+        defendantIban: defendantMeta.accountNumber,
         claimedAmount: numAmount,
         interestAndCostsAmount,
         totalClaimAmount,
-        contractDate: contractDate || now.toISOString().slice(0, 10),
+        contractDate: contractDate || nowIso.slice(0, 10),
         goodsDescription,
         facts,
         legalBasis: legalBasis || (type === 'cambiaria' 
@@ -37454,21 +38756,20 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
         promissoryNoteDueDate: promissoryNoteData?.dueDate,
         promissoryNoteData,
         status: 'pendiente_admision',
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
         lawyerFeeAmount: lawyerFeeBase,
         lawyerFeeIva: lawyerFeeIva,
         lawyerFeeTotal: lawyerFeeTotal,
         lawyerFeeInvoiceNumber: lawyerFeeInvoiceNum
       };
 
-      let newPlaintiffBalance = plaintiff.balance;
-
       if (dbPool) {
+        let newPlaintiffBalance = plaintiffMeta.balance;
         await withPostgresTransaction(async (client) => {
           const lockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE`,
-            [plaintiff.id]
+            [plaintiffMeta.id]
           );
           if (lockRes.rows.length === 0) {
             const err: any = new Error('Cuenta del demandante no encontrada en la base de datos');
@@ -37484,19 +38785,19 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
           }
 
           newPlaintiffBalance = Math.round((currentBal - lawyerFeeTotal) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff.id]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta.id]);
 
           await client.query(
             `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
              VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               feeTxId + '-out',
-              plaintiff.id,
+              plaintiffMeta.id,
               lawyerFeeTotal,
-              now.toISOString(),
+              nowIso,
               feeConcept,
-              plaintiff.id,
-              plaintiff.name,
+              plaintiffMeta.id,
+              plaintiffMeta.name,
               lockRes.rows[0].account_number,
               'corp-despacho-abogados',
               'Despacho Jurídico & Letrados Procesales S.L.P.',
@@ -37506,62 +38807,168 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
 
           await syncCourtLawsuitToSupabase(lawsuit, client);
         }, key);
+
+        return {
+          success: true,
+          message: `Demanda ${caseNumber} presentada con éxito. Minuta de abogado (${formatNumber(lawyerFeeTotal)} € con IVA) abonada. Pendiente de admisión a trámite por el Magistrado-Juez.`,
+          lawsuit,
+          newBalance: newPlaintiffBalance,
+          lawyerFee: {
+            amount: lawyerFeeBase,
+            iva: lawyerFeeIva,
+            total: lawyerFeeTotal,
+            invoiceNumber: lawyerFeeInvoiceNum
+          },
+          _postCommitData: {
+            confirmedAtIso: nowIso,
+            plaintiffId: plaintiffMeta.id,
+            plaintiffName: plaintiffMeta.name,
+            defendantId: defendantMeta.id,
+            defendantName: defendantMeta.name,
+            judgeUserId: judgeUserMeta?.id,
+            newPlaintiffBalance,
+            lawyerTransfer,
+            lawsuit,
+            lawyerFeeBase,
+            lawyerFeeIva,
+            lawyerFeeTotal,
+            lawyerFeeInvoiceNum
+          }
+        };
       } else {
-        if (plaintiff.balance < lawyerFeeTotal) {
-          return res.status(400).json({
-            error: `Saldo insuficiente en tu cuenta bancaria (${plaintiff.balance.toFixed(2)} € disponible) para abonar la minuta de abogado por importe de ${lawyerFeeTotal.toFixed(2)} €.`
-          });
+        const localDb = readDb();
+        if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
+        if (!localDb.transfers) localDb.transfers = [];
+
+        const localPlaintiff = (localDb.users || []).find(u => u.id === plaintiffMeta.id);
+        if (!localPlaintiff) {
+          const err: any = new Error('Demandante no encontrado en el sistema.');
+          err.statusCode = 404;
+          throw err;
         }
-        newPlaintiffBalance = Number((plaintiff.balance - lawyerFeeTotal).toFixed(2));
-      }
+        if (localPlaintiff.balance < lawyerFeeTotal) {
+          const err: any = new Error(`Saldo insuficiente en tu cuenta bancaria (${localPlaintiff.balance.toFixed(2)} € disponible) para abonar la minuta de abogado por importe de ${lawyerFeeTotal.toFixed(2)} €.`);
+          err.statusCode = 400;
+          throw err;
+        }
 
-      plaintiff.balance = newPlaintiffBalance;
+        const newPlaintiffBalance = Number((localPlaintiff.balance - lawyerFeeTotal).toFixed(2));
+        localPlaintiff.balance = newPlaintiffBalance;
+        localDb.transfers.unshift(lawyerTransfer);
+        localDb.courtLawsuits.unshift(lawsuit);
 
-      if (!db.transfers) db.transfers = [];
-      db.transfers.unshift(lawyerTransfer);
-
-      db.courtLawsuits.unshift(lawsuit);
-
-      // Send judicial & financial notifications
-      addNotification(
-        db,
-        plaintiff.id,
-        '⚖️ Demanda presentada y minuta abonada',
-        `Has presentado la demanda con Autos nº ${caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(lawyerFeeTotal)} € (${formatNumber(lawyerFeeBase)} € + ${formatNumber(lawyerFeeIva)} € IVA - Fra: ${lawyerFeeInvoiceNum}). El procedimiento queda pendiente de Auto de admisión a trámite por el Juez.`,
-        'transfer_received',
-        feeTxId
-      );
-
-      // Notify the teacher/judge (pupdaniel) for admission review
-      const judgeUser = db.users.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
-      if (judgeUser && judgeUser.id !== plaintiff.id && judgeUser.id !== defendant.id) {
         addNotification(
-          db,
-          judgeUser.id,
-          '⚖️ Nueva demanda pendiente de admisión a trámite',
-          `El actor ${plaintiff.name} ha interpuesto la ${type === 'cambiaria' ? 'Demanda cambiaria' : 'Demanda ordinaria'} (${caseNumber}) contra ${defendant.name} por ${formatNumber(numAmount)} €. Pendiente de dictar Auto de admisión a trámite o Inadmisión.`,
+          localDb,
+          localPlaintiff.id,
+          '⚖️ Demanda presentada y minuta abonada',
+          `Has presentado la demanda con Autos nº ${caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(lawyerFeeTotal)} € (${formatNumber(lawyerFeeBase)} € + ${formatNumber(lawyerFeeIva)} € IVA - Fra: ${lawyerFeeInvoiceNum}). El procedimiento queda pendiente de Auto de admisión a trámite por el Juez.`,
           'transfer_received',
-          lawsuit.id
+          feeTxId
         );
-      }
 
-      writeDb(db);
-
-      return {
-        success: true,
-        message: `Demanda ${caseNumber} presentada con éxito. Minuta de abogado (${formatNumber(lawyerFeeTotal)} € con IVA) abonada. Pendiente de admisión a trámite por el Magistrado-Juez.`,
-        lawsuit,
-        newBalance: plaintiff.balance,
-        lawyerFee: {
-          amount: lawyerFeeBase,
-          iva: lawyerFeeIva,
-          total: lawyerFeeTotal,
-          invoiceNumber: lawyerFeeInvoiceNum
+        const localJudgeUser = (localDb.users || []).find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
+        if (localJudgeUser && localJudgeUser.id !== localPlaintiff.id && localJudgeUser.id !== defendantMeta.id) {
+          addNotification(
+            localDb,
+            localJudgeUser.id,
+            '⚖️ Nueva demanda pendiente de admisión a trámite',
+            `El actor ${localPlaintiff.name} ha interpuesto la ${type === 'cambiaria' ? 'Demanda cambiaria' : 'Demanda ordinaria'} (${caseNumber}) contra ${defendantMeta.name} por ${formatNumber(numAmount)} €. Pendiente de dictar Auto de admisión a trámite o Inadmisión.`,
+            'transfer_received',
+            lawsuit.id
+          );
         }
-      };
+
+        writeDb(localDb);
+
+        return {
+          success: true,
+          message: `Demanda ${caseNumber} presentada con éxito. Minuta de abogado (${formatNumber(lawyerFeeTotal)} € con IVA) abonada. Pendiente de admisión a trámite por el Magistrado-Juez.`,
+          lawsuit,
+          newBalance: localPlaintiff.balance,
+          lawyerFee: {
+            amount: lawyerFeeBase,
+            iva: lawyerFeeIva,
+            total: lawyerFeeTotal,
+            invoiceNumber: lawyerFeeInvoiceNum
+          }
+        };
+      }
     });
 
-    res.json(result);
+    const postCommit = (result as any)?._postCommitData;
+    if (dbPool && postCommit) {
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.courtLawsuits) freshDb.courtLawsuits = [];
+        if (!freshDb.transfers) freshDb.transfers = [];
+        if (!freshDb.notifications) freshDb.notifications = [];
+
+        const freshPlaintiff = freshDb.users.find(u => u.id === postCommit.plaintiffId);
+        if (!freshPlaintiff && freshDb.users.length <= 1 && postCommit.plaintiffId !== 'profesor-1') {
+          console.warn('[Court Lawsuit Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el demandante; se omite writeDb.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(postCommit.confirmedAtIso || '');
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.plaintiffId || t.receiverId === postCommit.plaintiffId) &&
+            t.id !== postCommit.lawyerTransfer.id &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshPlaintiff && !hasNewerTransfer && freshPlaintiff.balance !== postCommit.newPlaintiffBalance) {
+            freshPlaintiff.balance = postCommit.newPlaintiffBalance;
+            dbDirty = true;
+          }
+
+          if (!freshDb.transfers.some(t => t.id === postCommit.lawyerTransfer.id)) {
+            freshDb.transfers.unshift(postCommit.lawyerTransfer);
+            dbDirty = true;
+          }
+
+          if (!freshDb.courtLawsuits.some(l => l.id === postCommit.lawsuit.id)) {
+            freshDb.courtLawsuits.unshift(postCommit.lawsuit);
+            dbDirty = true;
+          }
+
+          if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.lawyerTransfer.id && n.title === '⚖️ Demanda presentada y minuta abonada')) {
+            addNotification(
+              freshDb,
+              postCommit.plaintiffId,
+              '⚖️ Demanda presentada y minuta abonada',
+              `Has presentado la demanda con Autos nº ${postCommit.lawsuit.caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(postCommit.lawyerFeeTotal)} € (${formatNumber(postCommit.lawyerFeeBase)} € + ${formatNumber(postCommit.lawyerFeeIva)} € IVA - Fra: ${postCommit.lawyerFeeInvoiceNum}). El procedimiento queda pendiente de Auto de admisión a trámite por el Juez.`,
+              'transfer_received',
+              postCommit.lawyerTransfer.id
+            );
+            dbDirty = true;
+          }
+
+          const judgeUser = freshDb.users.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel')
+            || (postCommit.judgeUserId ? freshDb.users.find(u => u.id === postCommit.judgeUserId) : undefined);
+          if (judgeUser && judgeUser.id !== postCommit.plaintiffId && judgeUser.id !== postCommit.defendantId) {
+            if (!freshDb.notifications.some(n => n.userId === judgeUser.id && n.relatedOrderId === postCommit.lawsuit.id && n.title === '⚖️ Nueva demanda pendiente de admisión a trámite')) {
+              addNotification(
+                freshDb,
+                judgeUser.id,
+                '⚖️ Nueva demanda pendiente de admisión a trámite',
+                `El actor ${postCommit.plaintiffName} ha interpuesto la ${postCommit.lawsuit.type === 'cambiaria' ? 'Demanda cambiaria' : 'Demanda ordinaria'} (${postCommit.lawsuit.caseNumber}) contra ${postCommit.defendantName} por ${formatNumber(postCommit.lawsuit.claimedAmount)} €. Pendiente de dictar Auto de admisión a trámite o Inadmisión.`,
+                'transfer_received',
+                postCommit.lawsuit.id
+              );
+              dbDirty = true;
+            }
+          }
+
+          if (dbDirty) {
+            writeDb(freshDb);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Court Lawsuit Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData: _ignoredPostCommit, ...publicResult } = (result || {}) as any;
+    res.json(publicResult);
   } catch (err: any) {
     console.error('[Court Lawsuit Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al presentar la demanda judicial' });
@@ -37878,66 +39285,67 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
   const { id } = req.params;
   const { notes, judgeId } = req.body || {};
 
-  const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
-
-  const lawsuit = db.courtLawsuits.find(l => l.id === id);
-  if (!lawsuit) {
+  const preDb = readDb();
+  const lawsuitMeta = (preDb.courtLawsuits || []).find(l => l.id === id);
+  if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado' });
   }
 
-  if (lawsuit.type !== 'cambiaria') {
+  if (lawsuitMeta.type !== 'cambiaria') {
     return res.status(400).json({ error: 'El embargo preventivo cautelar inmediato del Art. 821 LEC solo procede en Juicios Cambiarios.' });
   }
 
-  if (lawsuit.status === 'ejecutada' || lawsuit.status === 'allanada_pagada' || lawsuit.status === 'desestimada' || lawsuit.status === 'inadmitida') {
+  if (lawsuitMeta.status === 'ejecutada' || lawsuitMeta.status === 'allanada_pagada' || lawsuitMeta.status === 'desestimada' || lawsuitMeta.status === 'inadmitida') {
     return res.status(400).json({ error: 'El procedimiento ya está resuelto o archivado.' });
   }
 
-  const defendant = db.users.find(u => u.id === lawsuit.defendantId);
-  const plaintiff = db.users.find(u => u.id === lawsuit.plaintiffId);
+  const defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta.defendantId);
+  const plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta.plaintiffId);
 
-  if (!defendant || !plaintiff) {
+  if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas' });
   }
 
-  const totalToEmbargo = lawsuit.totalClaimAmount || Number((lawsuit.claimedAmount * 1.30).toFixed(2));
+  const totalToEmbargo = lawsuitMeta.totalClaimAmount || Number((lawsuitMeta.claimedAmount * 1.30).toFixed(2));
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
   const idemKey = rawIdemKey || `court_embargo_${id}_${totalToEmbargo}_${Math.floor(Date.now() / 4000)}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
+      const nowIso = now.toISOString();
       const embargoTxId = generateId('tx');
-      const embargoConcept = `Traba de Embargo Preventivo Cautelar (Art. 821 LEC) - Autos Cambiarios ${lawsuit.caseNumber}`;
+      const embargoConcept = `Traba de Embargo Preventivo Cautelar (Art. 821 LEC) - Autos Cambiarios ${lawsuitMeta.caseNumber}`;
 
       const escrowTransfer: Transfer = {
         id: embargoTxId,
-        senderId: defendant.id,
-        senderName: defendant.name,
-        senderAccount: defendant.accountNumber,
+        senderId: defendantMeta.id,
+        senderName: defendantMeta.name,
+        senderAccount: defendantMeta.accountNumber,
         receiverId: 'corp-deposito-judicial',
         receiverName: 'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
         receiverAccount: 'ES990001009988776655',
         amount: totalToEmbargo,
         concept: embargoConcept,
-        timestamp: now.toISOString()
+        timestamp: nowIso
       };
 
-      lawsuit.status = 'embargo_preventivo';
-      lawsuit.embargoDate = now.toISOString();
-      lawsuit.embargoAmount = totalToEmbargo;
-      lawsuit.embargoTransferId = embargoTxId;
-      lawsuit.embargoNotes = notes || `Auto Judicial de Embargo Preventivo Cautelar decretado y trabado sobre las cuentas y saldos bancarios del demandado (${defendant.name}) por importe de ${formatNumber(totalToEmbargo)} € (Principal + Intereses de demora procesal y costas) conforme al Art. 821 de la LEC.`;
-      lawsuit.updatedAt = now.toISOString();
-
-      let newDefendantBalance = defendant.balance;
+      const updatedLawsuit: CourtLawsuit = {
+        ...lawsuitMeta,
+        status: 'embargo_preventivo',
+        embargoDate: nowIso,
+        embargoAmount: totalToEmbargo,
+        embargoTransferId: embargoTxId,
+        embargoNotes: notes || `Auto Judicial de Embargo Preventivo Cautelar decretado y trabado sobre las cuentas y saldos bancarios del demandado (${defendantMeta.name}) por importe de ${formatNumber(totalToEmbargo)} € (Principal + Intereses de demora procesal y costas) conforme al Art. 821 de la LEC.`,
+        updatedAt: nowIso
+      };
 
       if (dbPool) {
+        let newDefendantBalance = defendantMeta.balance;
         await withPostgresTransaction(async (client) => {
           const lockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE`,
-            [defendant.id]
+            [defendantMeta.id]
           );
 
           if (lockRes.rows.length === 0) {
@@ -37948,19 +39356,19 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
 
           const currentBal = Number(lockRes.rows[0].saldo);
           newDefendantBalance = Math.round((currentBal - totalToEmbargo) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant.id]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta.id]);
 
           await client.query(
             `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
              VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               embargoTxId + '-out',
-              defendant.id,
+              defendantMeta.id,
               totalToEmbargo,
-              now.toISOString(),
+              nowIso,
               embargoConcept,
-              defendant.id,
-              defendant.name,
+              defendantMeta.id,
+              defendantMeta.name,
               lockRes.rows[0].account_number,
               'corp-deposito-judicial',
               'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
@@ -37968,46 +39376,163 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
             ]
           );
 
-          await syncCourtLawsuitToSupabase(lawsuit, client);
+          await syncCourtLawsuitToSupabase(updatedLawsuit, client);
         }, key);
+
+        return {
+          success: true,
+          message: `Embargo preventivo de ${formatNumber(totalToEmbargo)} € trabado sobre las cuentas de ${defendantMeta.name} con éxito (Art. 821 LEC).`,
+          lawsuit: updatedLawsuit,
+          transfer: escrowTransfer,
+          _postCommitData: {
+            confirmedAtIso: nowIso,
+            defendantId: defendantMeta.id,
+            defendantName: defendantMeta.name,
+            plaintiffId: plaintiffMeta.id,
+            newDefendantBalance,
+            totalToEmbargo,
+            updatedLawsuit,
+            escrowTransfer
+          }
+        };
       } else {
-        newDefendantBalance = Number((defendant.balance - totalToEmbargo).toFixed(2));
+        const localDb = readDb();
+        if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
+        if (!localDb.transfers) localDb.transfers = [];
+
+        const localLawsuit = localDb.courtLawsuits.find(l => l.id === id);
+        if (!localLawsuit) {
+          const err: any = new Error('Procedimiento judicial no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        if (localLawsuit.status === 'ejecutada' || localLawsuit.status === 'allanada_pagada' || localLawsuit.status === 'desestimada' || localLawsuit.status === 'inadmitida') {
+          const err: any = new Error('El procedimiento ya está resuelto o archivado.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const localDefendant = (localDb.users || []).find(u => u.id === localLawsuit.defendantId);
+        const localPlaintiff = (localDb.users || []).find(u => u.id === localLawsuit.plaintiffId);
+        if (!localDefendant || !localPlaintiff) {
+          const err: any = new Error('Partes procesales no encontradas');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        localLawsuit.status = updatedLawsuit.status;
+        localLawsuit.embargoDate = updatedLawsuit.embargoDate;
+        localLawsuit.embargoAmount = updatedLawsuit.embargoAmount;
+        localLawsuit.embargoTransferId = updatedLawsuit.embargoTransferId;
+        localLawsuit.embargoNotes = updatedLawsuit.embargoNotes;
+        localLawsuit.updatedAt = updatedLawsuit.updatedAt;
+        localDefendant.balance = Number((localDefendant.balance - totalToEmbargo).toFixed(2));
+        localDb.transfers.unshift(escrowTransfer);
+
+        addNotification(
+          localDb,
+          localDefendant.id,
+          '⚖️ Auto de embargo preventivo cautelar',
+          `El Magistrado-Juez ha decretado el embargo preventivo inmediato de ${formatNumber(totalToEmbargo)} € en tus cuentas bancarias en los Autos Cambiarios ${localLawsuit.caseNumber} (Art. 821 LEC).`,
+          'transfer_received',
+          embargoTxId
+        );
+
+        addNotification(
+          localDb,
+          localPlaintiff.id,
+          '⚖️ Embargo preventivo trabado con éxito',
+          `Se ha ejecutado la traba de embargo preventivo cautelar por ${formatNumber(totalToEmbargo)} € sobre los saldos del demandado ${localDefendant.name} en el Juicio Cambiario ${localLawsuit.caseNumber} (Art. 821 LEC).`,
+          'transfer_received',
+          embargoTxId
+        );
+
+        writeDb(localDb);
+
+        return {
+          success: true,
+          message: `Embargo preventivo de ${formatNumber(totalToEmbargo)} € trabado sobre las cuentas de ${localDefendant.name} con éxito (Art. 821 LEC).`,
+          lawsuit: localLawsuit,
+          transfer: escrowTransfer
+        };
       }
-
-      defendant.balance = newDefendantBalance;
-
-      if (!db.transfers) db.transfers = [];
-      db.transfers.unshift(escrowTransfer);
-
-      addNotification(
-        db,
-        defendant.id,
-        '⚖️ Auto de embargo preventivo cautelar',
-        `El Magistrado-Juez ha decretado el embargo preventivo inmediato de ${formatNumber(totalToEmbargo)} € en tus cuentas bancarias en los Autos Cambiarios ${lawsuit.caseNumber} (Art. 821 LEC).`,
-        'transfer_received',
-        embargoTxId
-      );
-
-      addNotification(
-        db,
-        plaintiff.id,
-        '⚖️ Embargo preventivo trabado con éxito',
-        `Se ha ejecutado la traba de embargo preventivo cautelar por ${formatNumber(totalToEmbargo)} € sobre los saldos del demandado ${defendant.name} en el Juicio Cambiario ${lawsuit.caseNumber} (Art. 821 LEC).`,
-        'transfer_received',
-        embargoTxId
-      );
-
-      writeDb(db);
-
-      return {
-        success: true,
-        message: `Embargo preventivo de ${formatNumber(totalToEmbargo)} € trabado sobre las cuentas de ${defendant.name} con éxito (Art. 821 LEC).`,
-        lawsuit,
-        transfer: escrowTransfer
-      };
     });
 
-    res.json(result);
+    const postCommit = (result as any)?._postCommitData;
+    if (dbPool && postCommit) {
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.courtLawsuits) freshDb.courtLawsuits = [];
+        if (!freshDb.transfers) freshDb.transfers = [];
+        if (!freshDb.notifications) freshDb.notifications = [];
+
+        const freshDefendant = freshDb.users.find(u => u.id === postCommit.defendantId);
+        if (!freshDefendant && freshDb.users.length <= 1 && postCommit.defendantId !== 'profesor-1') {
+          console.warn('[Court Embargo Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el demandado; se omite writeDb.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(postCommit.confirmedAtIso || '');
+          const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.defendantId || t.receiverId === postCommit.defendantId) &&
+            t.id !== postCommit.escrowTransfer.id &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshDefendant && !hasNewerTransfer && freshDefendant.balance !== postCommit.newDefendantBalance) {
+            freshDefendant.balance = postCommit.newDefendantBalance;
+            dbDirty = true;
+          }
+
+          const existingIdx = freshDb.courtLawsuits.findIndex(l => l.id === postCommit.updatedLawsuit.id);
+          if (existingIdx !== -1) {
+            if (freshDb.courtLawsuits[existingIdx].embargoTransferId !== postCommit.updatedLawsuit.embargoTransferId || freshDb.courtLawsuits[existingIdx].status !== postCommit.updatedLawsuit.status) {
+              freshDb.courtLawsuits[existingIdx] = { ...freshDb.courtLawsuits[existingIdx], ...postCommit.updatedLawsuit };
+              dbDirty = true;
+            }
+          } else {
+            freshDb.courtLawsuits.unshift(postCommit.updatedLawsuit);
+            dbDirty = true;
+          }
+
+          if (!freshDb.transfers.some(t => t.id === postCommit.escrowTransfer.id)) {
+            freshDb.transfers.unshift(postCommit.escrowTransfer);
+            dbDirty = true;
+          }
+
+          if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === postCommit.escrowTransfer.id)) {
+            addNotification(
+              freshDb,
+              postCommit.defendantId,
+              '⚖️ Auto de embargo preventivo cautelar',
+              `El Magistrado-Juez ha decretado el embargo preventivo inmediato de ${formatNumber(postCommit.totalToEmbargo)} € en tus cuentas bancarias en los Autos Cambiarios ${postCommit.updatedLawsuit.caseNumber} (Art. 821 LEC).`,
+              'transfer_received',
+              postCommit.escrowTransfer.id
+            );
+            dbDirty = true;
+          }
+
+          if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.escrowTransfer.id)) {
+            addNotification(
+              freshDb,
+              postCommit.plaintiffId,
+              '⚖️ Embargo preventivo trabado con éxito',
+              `Se ha ejecutado la traba de embargo preventivo cautelar por ${formatNumber(postCommit.totalToEmbargo)} € sobre los saldos del demandado ${postCommit.defendantName} en el Juicio Cambiario ${postCommit.updatedLawsuit.caseNumber} (Art. 821 LEC).`,
+              'transfer_received',
+              postCommit.escrowTransfer.id
+            );
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(freshDb);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Court Embargo Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData: _ignoredPostCommit, ...publicResult } = (result || {}) as any;
+    res.json(publicResult);
   } catch (err: any) {
     console.error('[Court Preventative Embargo Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al decretar el embargo preventivo' });
@@ -38039,72 +39564,74 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
     return res.status(400).json({ error: 'payerId es requerido' });
   }
 
-  const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
-
-  const lawsuit = db.courtLawsuits.find(l => l.id === id);
-  if (!lawsuit) {
+  const preDb = readDb();
+  const lawsuitMeta = (preDb.courtLawsuits || []).find(l => l.id === id);
+  if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado.' });
   }
 
-  if (lawsuit.defendantId !== payerId) {
+  if (lawsuitMeta.defendantId !== payerId) {
     return res.status(403).json({ error: 'Solo la parte demandada puede allanarse y liquidar la deuda procesal.' });
   }
 
-  if (lawsuit.status === 'allanada_pagada' || lawsuit.status === 'ejecutada') {
+  if (lawsuitMeta.status === 'allanada_pagada' || lawsuitMeta.status === 'ejecutada') {
     return res.status(400).json({ error: 'Este procedimiento judicial ya ha sido satisfecho y cerrado previamente.' });
   }
 
-  const defendant = db.users.find(u => u.id === lawsuit.defendantId);
-  const plaintiff = db.users.find(u => u.id === lawsuit.plaintiffId);
+  const defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta.defendantId);
+  const plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta.plaintiffId);
 
-  if (!defendant || !plaintiff) {
+  if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas en el sistema.' });
   }
 
-  const amountToPay = lawsuit.claimedAmount;
+  const amountToPay = lawsuitMeta.claimedAmount;
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
   const idemKey = rawIdemKey || `court_pay_settle_${id}_${amountToPay}_${Math.floor(Date.now() / 4000)}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
+      const nowIso = now.toISOString();
       const txId = generateId('tx');
-      const concept = `Consignación y Pago Judicial - Autos ${lawsuit.caseNumber}`;
+      const concept = `Consignación y Pago Judicial - Autos ${lawsuitMeta.caseNumber}`;
 
       const newTransfer: Transfer = {
         id: txId,
-        senderId: defendant.id,
-        senderName: defendant.name,
-        senderAccount: defendant.accountNumber,
-        receiverId: plaintiff.id,
-        receiverName: plaintiff.name,
-        receiverAccount: plaintiff.accountNumber,
+        senderId: defendantMeta.id,
+        senderName: defendantMeta.name,
+        senderAccount: defendantMeta.accountNumber,
+        receiverId: plaintiffMeta.id,
+        receiverName: plaintiffMeta.name,
+        receiverAccount: plaintiffMeta.accountNumber,
         amount: amountToPay,
         concept,
-        timestamp: now.toISOString()
+        timestamp: nowIso
       };
 
-      lawsuit.status = 'allanada_pagada';
-      lawsuit.updatedAt = now.toISOString();
-      lawsuit.resolutionDate = now.toISOString();
-      lawsuit.resolutionNotes = `Allanamiento procesal íntegro del demandado (${defendant.name}) mediante consignación y abono bancario de ${formatNumber(amountToPay)} € en autos.`;
-      lawsuit.executionTransferId = txId;
-
-      let newDefendantBalance = defendant.balance;
-      let newPlaintiffBalance = plaintiff.balance;
+      const updatedLawsuit: CourtLawsuit = {
+        ...lawsuitMeta,
+        status: 'allanada_pagada',
+        updatedAt: nowIso,
+        resolutionDate: nowIso,
+        resolutionNotes: `Allanamiento procesal íntegro del demandado (${defendantMeta.name}) mediante consignación y abono bancario de ${formatNumber(amountToPay)} € en autos.`,
+        executionTransferId: txId
+      };
 
       if (dbPool) {
+        let newDefendantBalance = defendantMeta.balance;
+        let newPlaintiffBalance = plaintiffMeta.balance;
+
         await withPostgresTransaction(async (client) => {
           // Lock accounts in deterministic order to prevent deadlocks
-          const orderedIds = [defendant.id, plaintiff.id].sort();
+          const orderedIds = [defendantMeta.id, plaintiffMeta.id].sort();
           const lockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1) FOR UPDATE`,
             [orderedIds]
           );
 
-          const defRow = lockRes.rows.find(r => r.id === defendant.id);
-          const plainRow = lockRes.rows.find(r => r.id === plaintiff.id);
+          const defRow = lockRes.rows.find(r => r.id === defendantMeta.id);
+          const plainRow = lockRes.rows.find(r => r.id === plaintiffMeta.id);
 
           if (!defRow || !plainRow) {
             const err: any = new Error('Cuentas no encontradas en la base de datos');
@@ -38124,23 +39651,23 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
           newDefendantBalance = Math.round((defBal - amountToPay) * 100) / 100;
           newPlaintiffBalance = Math.round((Number(plainRow.saldo) + amountToPay) * 100) / 100;
 
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant.id]);
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff.id]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta.id]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta.id]);
 
           await client.query(
             `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
              VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               txId + '-out',
-              defendant.id,
+              defendantMeta.id,
               amountToPay,
-              now.toISOString(),
+              nowIso,
               concept,
-              defendant.id,
-              defendant.name,
+              defendantMeta.id,
+              defendantMeta.name,
               defRow.account_number,
-              plaintiff.id,
-              plaintiff.name,
+              plaintiffMeta.id,
+              plaintiffMeta.name,
               plainRow.account_number
             ]
           );
@@ -38150,78 +39677,221 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
              VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               txId + '-in',
-              plaintiff.id,
+              plaintiffMeta.id,
               amountToPay,
-              now.toISOString(),
+              nowIso,
               concept,
-              defendant.id,
-              defendant.name,
+              defendantMeta.id,
+              defendantMeta.name,
               defRow.account_number,
-              plaintiff.id,
-              plaintiff.name,
+              plaintiffMeta.id,
+              plaintiffMeta.name,
               plainRow.account_number
             ]
           );
 
-          await syncCourtLawsuitToSupabase(lawsuit, client);
+          await syncCourtLawsuitToSupabase(updatedLawsuit, client);
         }, key);
+
+        return {
+          success: true,
+          message: `Deuda judicial satisfecha con éxito por ${formatNumber(amountToPay)} €. Autos archivados por allanamiento.`,
+          lawsuit: updatedLawsuit,
+          transfer: newTransfer,
+          newBalance: newDefendantBalance,
+          _postCommitData: {
+            confirmedAtIso: nowIso,
+            defendantId: defendantMeta.id,
+            defendantName: defendantMeta.name,
+            plaintiffId: plaintiffMeta.id,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            amountToPay,
+            updatedLawsuit,
+            newTransfer
+          }
+        };
       } else {
-        if (defendant.balance < amountToPay) {
-          return res.status(400).json({
-            error: `Saldo bancario insuficiente (${formatCurrency(defendant.balance)} disponibles). Se requieren ${formatCurrency(amountToPay)} para consignar y liquidar la demanda judicial.`
+        const localDb = readDb();
+        if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
+        if (!localDb.transfers) localDb.transfers = [];
+
+        const localLawsuit = localDb.courtLawsuits.find(l => l.id === id);
+        if (!localLawsuit) {
+          const err: any = new Error('Procedimiento judicial no encontrado.');
+          err.statusCode = 404;
+          throw err;
+        }
+        if (localLawsuit.status === 'allanada_pagada' || localLawsuit.status === 'ejecutada') {
+          const err: any = new Error('Este procedimiento judicial ya ha sido satisfecho y cerrado previamente.');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const localDefendant = (localDb.users || []).find(u => u.id === localLawsuit.defendantId);
+        const localPlaintiff = (localDb.users || []).find(u => u.id === localLawsuit.plaintiffId);
+        if (!localDefendant || !localPlaintiff) {
+          const err: any = new Error('Partes procesales no encontradas en el sistema.');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        if (localDefendant.balance < amountToPay) {
+          const err: any = new Error(`Saldo bancario insuficiente (${formatCurrency(localDefendant.balance)} disponibles). Se requieren ${formatCurrency(amountToPay)} para consignar y liquidar la demanda judicial.`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        localLawsuit.status = updatedLawsuit.status;
+        localLawsuit.updatedAt = updatedLawsuit.updatedAt;
+        localLawsuit.resolutionDate = updatedLawsuit.resolutionDate;
+        localLawsuit.resolutionNotes = updatedLawsuit.resolutionNotes;
+        localLawsuit.executionTransferId = updatedLawsuit.executionTransferId;
+
+        localDefendant.balance = Number((localDefendant.balance - amountToPay).toFixed(2));
+        localPlaintiff.balance = Number((localPlaintiff.balance + amountToPay).toFixed(2));
+        localDb.transfers.unshift(newTransfer);
+
+        if (localLawsuit.promissoryNoteNumber && localDb.marketMessages) {
+          localDb.marketMessages.forEach(m => {
+            if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === localLawsuit.promissoryNoteNumber) {
+              m.promissoryNoteData.status = 'pagado';
+              m.promissoryNoteData.paidAt = nowIso;
+              m.promissoryNoteData.paidTransferId = txId;
+            }
           });
         }
-        newDefendantBalance = Number((defendant.balance - amountToPay).toFixed(2));
-        newPlaintiffBalance = Number((plaintiff.balance + amountToPay).toFixed(2));
+
+        addNotification(
+          localDb,
+          localPlaintiff.id,
+          '⚖️ Cobro de demanda judicial',
+          `El demandado ${localDefendant.name} ha satisfecho íntegramente la deuda de ${formatNumber(amountToPay)} € en los Autos ${localLawsuit.caseNumber}. Saldo abonado en tu cuenta.`,
+          'transfer_received',
+          txId
+        );
+
+        addNotification(
+          localDb,
+          localDefendant.id,
+          '⚖️ Demanda judicial liquidada',
+          `Has satisfecho la cantidad de ${formatNumber(amountToPay)} € en los Autos ${localLawsuit.caseNumber}. El procedimiento ha quedado archivado por allanamiento.`,
+          'transfer_received',
+          txId
+        );
+
+        writeDb(localDb);
+
+        return {
+          success: true,
+          message: `Deuda judicial satisfecha con éxito por ${formatNumber(amountToPay)} €. Autos archivados por allanamiento.`,
+          lawsuit: localLawsuit,
+          transfer: newTransfer,
+          newBalance: localDefendant.balance
+        };
       }
-
-      defendant.balance = newDefendantBalance;
-      plaintiff.balance = newPlaintiffBalance;
-
-      if (!db.transfers) db.transfers = [];
-      db.transfers.unshift(newTransfer);
-
-      // If tied to promissory note, update promissory note status too
-      if (lawsuit.promissoryNoteNumber && db.marketMessages) {
-        db.marketMessages.forEach(m => {
-          if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === lawsuit.promissoryNoteNumber) {
-            m.promissoryNoteData.status = 'pagado';
-            m.promissoryNoteData.paidAt = now.toISOString();
-            m.promissoryNoteData.paidTransferId = txId;
-          }
-        });
-      }
-
-      addNotification(
-        db,
-        plaintiff.id,
-        '⚖️ Cobro de demanda judicial',
-        `El demandado ${defendant.name} ha satisfecho íntegramente la deuda de ${formatNumber(amountToPay)} € en los Autos ${lawsuit.caseNumber}. Saldo abonado en tu cuenta.`,
-        'transfer_received',
-        txId
-      );
-
-      addNotification(
-        db,
-        defendant.id,
-        '⚖️ Demanda judicial liquidada',
-        `Has satisfecho la cantidad de ${formatNumber(amountToPay)} € en los Autos ${lawsuit.caseNumber}. El procedimiento ha quedado archivado por allanamiento.`,
-        'transfer_received',
-        txId
-      );
-
-      writeDb(db);
-
-      return {
-        success: true,
-        message: `Deuda judicial satisfecha con éxito por ${formatNumber(amountToPay)} €. Autos archivados por allanamiento.`,
-        lawsuit,
-        transfer: newTransfer,
-        newBalance: defendant.balance
-      };
     });
 
-    res.json(result);
+    const postCommit = (result as any)?._postCommitData;
+    if (dbPool && postCommit) {
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.courtLawsuits) freshDb.courtLawsuits = [];
+        if (!freshDb.transfers) freshDb.transfers = [];
+        if (!freshDb.notifications) freshDb.notifications = [];
+
+        const freshDefendant = freshDb.users.find(u => u.id === postCommit.defendantId);
+        const freshPlaintiff = freshDb.users.find(u => u.id === postCommit.plaintiffId);
+        if ((!freshDefendant || !freshPlaintiff) && freshDb.users.length <= 1) {
+          console.warn('[Court Pay Settle Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin las partes procesales; se omite writeDb.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(postCommit.confirmedAtIso || '');
+          const hasNewerDefTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.defendantId || t.receiverId === postCommit.defendantId) &&
+            t.id !== postCommit.newTransfer.id &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshDefendant && !hasNewerDefTransfer && freshDefendant.balance !== postCommit.newDefendantBalance) {
+            freshDefendant.balance = postCommit.newDefendantBalance;
+            dbDirty = true;
+          }
+
+          const hasNewerPlainTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.plaintiffId || t.receiverId === postCommit.plaintiffId) &&
+            t.id !== postCommit.newTransfer.id &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshPlaintiff && !hasNewerPlainTransfer && freshPlaintiff.balance !== postCommit.newPlaintiffBalance) {
+            freshPlaintiff.balance = postCommit.newPlaintiffBalance;
+            dbDirty = true;
+          }
+
+          const existingIdx = freshDb.courtLawsuits.findIndex(l => l.id === postCommit.updatedLawsuit.id);
+          if (existingIdx !== -1) {
+            if (freshDb.courtLawsuits[existingIdx].status !== postCommit.updatedLawsuit.status || freshDb.courtLawsuits[existingIdx].executionTransferId !== postCommit.updatedLawsuit.executionTransferId) {
+              freshDb.courtLawsuits[existingIdx] = { ...freshDb.courtLawsuits[existingIdx], ...postCommit.updatedLawsuit };
+              dbDirty = true;
+            }
+          } else {
+            freshDb.courtLawsuits.unshift(postCommit.updatedLawsuit);
+            dbDirty = true;
+          }
+
+          if (!freshDb.transfers.some(t => t.id === postCommit.newTransfer.id)) {
+            freshDb.transfers.unshift(postCommit.newTransfer);
+            dbDirty = true;
+          }
+
+          if (postCommit.updatedLawsuit.promissoryNoteNumber && freshDb.marketMessages) {
+            freshDb.marketMessages.forEach(m => {
+              if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === postCommit.updatedLawsuit.promissoryNoteNumber) {
+                if (m.promissoryNoteData.status !== 'pagado' || m.promissoryNoteData.paidTransferId !== postCommit.newTransfer.id) {
+                  m.promissoryNoteData.status = 'pagado';
+                  m.promissoryNoteData.paidAt = postCommit.confirmedAtIso;
+                  m.promissoryNoteData.paidTransferId = postCommit.newTransfer.id;
+                  dbDirty = true;
+                }
+              }
+            });
+          }
+
+          if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.newTransfer.id)) {
+            addNotification(
+              freshDb,
+              postCommit.plaintiffId,
+              '⚖️ Cobro de demanda judicial',
+              `El demandado ${postCommit.defendantName} ha satisfecho íntegramente la deuda de ${formatNumber(postCommit.amountToPay)} € en los Autos ${postCommit.updatedLawsuit.caseNumber}. Saldo abonado en tu cuenta.`,
+              'transfer_received',
+              postCommit.newTransfer.id
+            );
+            dbDirty = true;
+          }
+
+          if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === postCommit.newTransfer.id)) {
+            addNotification(
+              freshDb,
+              postCommit.defendantId,
+              '⚖️ Demanda judicial liquidada',
+              `Has satisfecho la cantidad de ${formatNumber(postCommit.amountToPay)} € en los Autos ${postCommit.updatedLawsuit.caseNumber}. El procedimiento ha quedado archivado por allanamiento.`,
+              'transfer_received',
+              postCommit.newTransfer.id
+            );
+            dbDirty = true;
+          }
+
+          if (dbDirty) {
+            writeDb(freshDb);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Court Pay Settle Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData: _ignoredPostCommit, ...publicResult } = (result || {}) as any;
+    res.json(publicResult);
   } catch (err: any) {
     console.error('[Court Pay Settle Error]:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al liquidar la demanda judicial' });
@@ -38272,11 +39942,9 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     }
   }
 
-  const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
-
-  let lawsuit = db.courtLawsuits.find(l => l.id === id);
-  if (!lawsuit && dbPool) {
+  const preDb = readDb();
+  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
+  if (!lawsuitMeta && dbPool) {
     try {
       const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
       if (qRes && qRes.rows.length > 0) {
@@ -38287,7 +39955,7 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
         const pnData = row.pagare_datos
           ? (typeof row.pagare_datos === 'string' ? JSON.parse(row.pagare_datos) : row.pagare_datos)
           : undefined;
-        lawsuit = {
+        lawsuitMeta = {
           id: String(row.id),
           caseNumber: String(row.numero_autos),
           courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
@@ -38340,29 +40008,29 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
           judgeComments: row.comentarios_juez ? String(row.comentarios_juez) : undefined,
           executionTransferId: row.transferencia_ejecucion_id ? String(row.transferencia_ejecucion_id) : undefined
         };
-        db.courtLawsuits.push(lawsuit);
       }
     } catch (err) {
       console.warn('[Defendant Answer] Error reading lawsuit from PG:', err);
     }
   }
 
-  if (!lawsuit) {
+  if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado.' });
   }
 
-  if (lawsuit.defendantId !== defendantId) {
+  if (lawsuitMeta.defendantId !== defendantId) {
     return res.status(403).json({ error: 'Solo la parte demandada de estos autos puede formular contestación o alegaciones.' });
   }
 
-  // Early check after ownership verification: si la operación ya se completó con esta clave de idempotencia, retornar la respuesta guardada
+  // Early check after ownership verification: si la operación ya se completó con esta clave de idempotencia, retornar la respuesta guardada (sin _postCommitData)
   if (dbPool && rawIdemKey) {
     try {
       const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [idemKey]);
       if (existing && existing.rows && existing.rows.length > 0) {
         const resp = existing.rows[0].respuesta;
         if (resp && resp.__status !== 'pending') {
-          return res.status(200).json(resp);
+          const { _postCommitData: _ignoredEarly, ...publicResp } = resp;
+          return res.status(200).json(publicResp);
         }
       }
     } catch (e) {
@@ -38370,17 +40038,17 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     }
   }
 
-  const lawsuitStatusStr = lawsuit.status as string;
+  const lawsuitStatusStr = lawsuitMeta.status as string;
   if (lawsuitStatusStr !== 'admitida' && lawsuitStatusStr !== 'admitida_a_tramite' && lawsuitStatusStr !== 'embargo_preventivo') {
     return res.status(400).json({ error: 'El procedimiento debe estar admitido a trámite para contestar a la demanda.' });
   }
 
-  if (lawsuit.defendantAnswered) {
+  if (lawsuitMeta.defendantAnswered) {
     return res.status(400).json({ error: 'Ya se ha formulado contestación o alegaciones en este procedimiento judicial.' });
   }
 
   // Type-specific validation
-  const lawsuitTypeStr = lawsuit.type as string;
+  const lawsuitTypeStr = lawsuitMeta.type as string;
   if (lawsuitTypeStr === 'ordinaria' && answerType !== 'ordinaria_contestacion') {
     return res.status(400).json({ error: 'En demanda ordinaria, debe presentarse el escrito de contestación a la demanda.' });
   }
@@ -38389,30 +40057,27 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     return res.status(400).json({ error: 'En demanda cambiaria, el demandado solo puede alegar: que ya ha pagado o que no ha pagado pero que lo hace en ese momento.' });
   }
 
-  let defendant = db.users.find(u => u.id === lawsuit!.defendantId);
-  let plaintiff = db.users.find(u => u.id === lawsuit!.plaintiffId);
+  const preUsers = preDb.users || [];
+  let defendantMeta = preUsers.find(u => u.id === lawsuitMeta!.defendantId);
+  let plaintiffMeta = preUsers.find(u => u.id === lawsuitMeta!.plaintiffId);
 
-  if ((!defendant || !plaintiff) && dbPool) {
+  if ((!defendantMeta || !plaintiffMeta) && dbPool) {
     try {
-      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuit.defendantId, lawsuit.plaintiffId]]);
+      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]);
       if (uRes && uRes.rows) {
         for (const uRow of uRes.rows) {
-          let uObj = db.users.find(u => u.id === uRow.id);
-          if (!uObj) {
-            uObj = {
-              id: uRow.id,
-              name: uRow.alumno || uRow.id,
-              username: uRow.usuario || uRow.id,
-              password: uRow.password || 'password123',
-              balance: Number(uRow.saldo || 0),
-              accountNumber: uRow.account_number || 'ES0000000000',
-              role: uRow.role || 'student',
-              level: uRow.level || 1
-            };
-            db.users.push(uObj);
-          }
-          if (uObj.id === lawsuit.defendantId) defendant = uObj;
-          if (uObj.id === lawsuit.plaintiffId) plaintiff = uObj;
+          const uObj: User = {
+            id: uRow.id,
+            name: uRow.alumno || uRow.id,
+            username: uRow.usuario || uRow.id,
+            password: uRow.password || 'password123',
+            balance: Number(uRow.saldo || 0),
+            accountNumber: uRow.account_number || 'ES0000000000',
+            role: uRow.role || 'student',
+            level: uRow.level || 1
+          };
+          if (uObj.id === lawsuitMeta.defendantId && !defendantMeta) defendantMeta = uObj;
+          if (uObj.id === lawsuitMeta.plaintiffId && !plaintiffMeta) plaintiffMeta = uObj;
         }
       }
     } catch (e) {
@@ -38420,7 +40085,7 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     }
   }
 
-  if (!defendant || !plaintiff) {
+  if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas.' });
   }
 
@@ -38429,13 +40094,14 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
       const now = new Date();
       const nowIso = now.toISOString();
 
-      let newDefendantBalance = defendant!.balance;
-      let newPlaintiffBalance = plaintiff!.balance;
-      let createdTransfers: Transfer[] = [];
-      let lawyerFeeDetails: any = null;
-      let paymentTransfer: Transfer | null = null;
-
       if (dbPool) {
+        let newDefendantBalance = defendantMeta!.balance;
+        let newPlaintiffBalance = plaintiffMeta!.balance;
+        const createdTransfers: Transfer[] = [];
+        let lawyerFeeDetails: any = null;
+        let paymentTransfer: Transfer | null = null;
+        const updatedLawsuit: CourtLawsuit = { ...lawsuitMeta! };
+
         await withPostgresTransaction(async (client) => {
           // ================= LOCK 1: DEMANDA JUDICIAL =================
           const lawsuitLockRes = await client.query(
@@ -38489,8 +40155,8 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
           }
 
           // ================= LOCK 2: PAGARÉ EN MARKET_MESSAGES (SI EXISTE) =================
-          const pnNum = lawsuit!.promissoryNoteNumber || dbLawsuitRow.pagare_numero || null;
-          const pnId = lawsuit!.promissoryNoteId || dbLawsuitRow.pagare_id || null;
+          const pnNum = updatedLawsuit.promissoryNoteNumber || dbLawsuitRow.pagare_numero || null;
+          const pnId = updatedLawsuit.promissoryNoteId || dbLawsuitRow.pagare_id || null;
           let pnMsgRow: any = null;
           let pnData: PromissoryNoteData | null = null;
 
@@ -38524,8 +40190,8 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
 
           // ================= LOCK 3: CUENTAS ORDENADAS LEXICOGRÁFICAMENTE =================
           const accountIdsToLock = answerType === 'cambiaria_paga_ahora'
-            ? [defendant!.id, plaintiff!.id].sort()
-            : [defendant!.id];
+            ? [defendantMeta!.id, plaintiffMeta!.id].sort()
+            : [defendantMeta!.id];
 
           const accountsLockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level
@@ -38536,28 +40202,28 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             [accountIdsToLock]
           );
 
-          const defRow = accountsLockRes.rows.find(r => r.id === defendant!.id);
-          const plainRow = accountsLockRes.rows.find(r => r.id === plaintiff!.id);
+          const defRow = accountsLockRes.rows.find(r => r.id === defendantMeta!.id);
+          const plainRow = accountsLockRes.rows.find(r => r.id === plaintiffMeta!.id);
 
           if (!defRow) {
-            const err: any = new Error(`Cuenta bancaria del demandado (${defendant!.id}) no encontrada en PostgreSQL.`);
+            const err: any = new Error(`Cuenta bancaria del demandado (${defendantMeta!.id}) no encontrada en PostgreSQL.`);
             err.statusCode = 404;
             throw err;
           }
 
           if (answerType === 'cambiaria_paga_ahora' && !plainRow) {
-            const err: any = new Error(`Cuenta bancaria del demandante (${plaintiff!.id}) no encontrada en PostgreSQL.`);
+            const err: any = new Error(`Cuenta bancaria del demandante (${plaintiffMeta!.id}) no encontrada en PostgreSQL.`);
             err.statusCode = 404;
             throw err;
           }
 
-          const claimedAmount = Number(dbLawsuitRow.cuantia_reclamada || lawsuit!.claimedAmount || 0);
+          const claimedAmount = Number(dbLawsuitRow.cuantia_reclamada || updatedLawsuit.claimedAmount || 0);
 
           if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
             const lawyerFeeBase = Number((claimedAmount * 0.15).toFixed(2));
             const lawyerFeeIva = Number((lawyerFeeBase * 0.21).toFixed(2));
             const lawyerFeeTotal = Number((lawyerFeeBase + lawyerFeeIva).toFixed(2));
-            const invNum = `FRA-ABOG-DEF-${(lawsuit!.caseNumber || dbLawsuitRow.numero_autos || '').replace(/[^0-9]/g, '').slice(0, 8)}`;
+            const invNum = `FRA-ABOG-DEF-${(updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos || '').replace(/[^0-9]/g, '').slice(0, 8)}`;
 
             const defBal = Number(defRow.saldo);
             if (defBal < lawyerFeeTotal) {
@@ -38567,25 +40233,25 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             }
 
             newDefendantBalance = Number((defBal - lawyerFeeTotal).toFixed(2));
-            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant!.id]);
+            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
 
             const feeTxId = generateId('tx');
             const feeConcept = answerType === 'ordinaria_contestacion'
-              ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${lawsuit!.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`
-              : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${lawsuit!.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`;
+              ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`
+              : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`;
 
             await client.query(
               `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
                 feeTxId + '-out',
-                defendant!.id,
+                defendantMeta!.id,
                 lawyerFeeTotal,
                 nowIso,
                 feeConcept,
-                defendant!.id,
-                defendant!.name,
-                defRow.account_number || defendant!.accountNumber,
+                defendantMeta!.id,
+                defendantMeta!.name,
+                defRow.account_number || defendantMeta!.accountNumber,
                 'corp-despacho-abogados',
                 'Despacho Jurídico & Letrados Procesales S.L.P.',
                 'ES980001004455667788'
@@ -38594,9 +40260,9 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
 
             const lawyerTransfer: Transfer = {
               id: feeTxId,
-              senderId: defendant!.id,
-              senderName: defendant!.name,
-              senderAccount: defRow.account_number || defendant!.accountNumber,
+              senderId: defendantMeta!.id,
+              senderName: defendantMeta!.name,
+              senderAccount: defRow.account_number || defendantMeta!.accountNumber,
               receiverId: 'corp-despacho-abogados',
               receiverName: 'Despacho Jurídico & Letrados Procesales S.L.P.',
               receiverAccount: 'ES980001004455667788',
@@ -38606,18 +40272,18 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             };
             createdTransfers.push(lawyerTransfer);
 
-            lawsuit!.defendantAnswered = true;
-            lawsuit!.defendantAnswerDate = nowIso;
-            lawsuit!.defendantAnswerType = answerType;
-            lawsuit!.defendantAnswerFacts = facts || (answerType === 'ordinaria_contestacion' ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.' : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
-            lawsuit!.defendantAnswerAttachments = validAttachments;
-            lawsuit!.defendantLawyerFeeAmount = lawyerFeeBase;
-            lawsuit!.defendantLawyerFeeIva = lawyerFeeIva;
-            lawsuit!.defendantLawyerFeeTotal = lawyerFeeTotal;
-            lawsuit!.defendantLawyerFeeInvoiceNumber = invNum;
-            lawsuit!.updatedAt = nowIso;
+            updatedLawsuit.defendantAnswered = true;
+            updatedLawsuit.defendantAnswerDate = nowIso;
+            updatedLawsuit.defendantAnswerType = answerType;
+            updatedLawsuit.defendantAnswerFacts = facts || (answerType === 'ordinaria_contestacion' ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.' : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
+            updatedLawsuit.defendantAnswerAttachments = validAttachments;
+            updatedLawsuit.defendantLawyerFeeAmount = lawyerFeeBase;
+            updatedLawsuit.defendantLawyerFeeIva = lawyerFeeIva;
+            updatedLawsuit.defendantLawyerFeeTotal = lawyerFeeTotal;
+            updatedLawsuit.defendantLawyerFeeInvoiceNumber = invNum;
+            updatedLawsuit.updatedAt = nowIso;
 
-            await syncCourtLawsuitToSupabase(lawsuit!, client);
+            await syncCourtLawsuitToSupabase(updatedLawsuit, client);
 
             lawyerFeeDetails = {
               amount: lawyerFeeBase,
@@ -38629,53 +40295,53 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             // answerType === 'cambiaria_paga_ahora'
             const amountToPay = claimedAmount;
             const payTxId = generateId('tx');
-            const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${lawsuit!.caseNumber || dbLawsuitRow.numero_autos}`;
-            const embargoTxId = lawsuit!.embargoTransferId || dbLawsuitRow.embargo_transfer_id;
-            const embargoAmt = Number(lawsuit!.embargoAmount || dbLawsuitRow.embargo_importe || 0);
+            const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos}`;
+            const embargoTxId = updatedLawsuit.embargoTransferId || dbLawsuitRow.embargo_transfer_id;
+            const embargoAmt = Number(updatedLawsuit.embargoAmount || dbLawsuitRow.embargo_importe || 0);
 
             if (embargoTxId && embargoAmt > 0) {
               // Fondos ya retenidos preventivamente en depósito judicial
               newPlaintiffBalance = Number((Number(plainRow!.saldo) + amountToPay).toFixed(2));
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff!.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta!.id]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-in',
-                  plaintiff!.id,
+                  plaintiffMeta!.id,
                   amountToPay,
                   nowIso,
                   payConcept,
                   'corp-deposito-judicial',
                   'Cuenta General de Depósitos Judiciales (Juzgado)',
                   'ES990001009988776655',
-                  plaintiff!.id,
-                  plaintiff!.name,
-                  plainRow!.account_number || plaintiff!.accountNumber
+                  plaintiffMeta!.id,
+                  plaintiffMeta!.name,
+                  plainRow!.account_number || plaintiffMeta!.accountNumber
                 ]
               );
 
               const excess = Number((embargoAmt - amountToPay).toFixed(2));
               if (excess > 0) {
                 newDefendantBalance = Number((Number(defRow.saldo) + excess).toFixed(2));
-                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant!.id]);
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
 
                 await client.query(
                   `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                    VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                   [
                     payTxId + '-excess-in',
-                    defendant!.id,
+                    defendantMeta!.id,
                     excess,
                     nowIso,
-                    `Devolución de exceso de retención cautelar preventiva judicial - Autos ${lawsuit!.caseNumber || dbLawsuitRow.numero_autos}`,
+                    `Devolución de exceso de retención cautelar preventiva judicial - Autos ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos}`,
                     'corp-deposito-judicial',
                     'Cuenta General de Depósitos Judiciales (Juzgado)',
                     'ES990001009988776655',
-                    defendant!.id,
-                    defendant!.name,
-                    defRow.account_number || defendant!.accountNumber
+                    defendantMeta!.id,
+                    defendantMeta!.name,
+                    defRow.account_number || defendantMeta!.accountNumber
                   ]
                 );
               }
@@ -38685,9 +40351,9 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
                 senderId: 'corp-deposito-judicial',
                 senderName: 'Cuenta General de Depósitos Judiciales (Juzgado)',
                 senderAccount: 'ES990001009988776655',
-                receiverId: plaintiff!.id,
-                receiverName: plaintiff!.name,
-                receiverAccount: plainRow!.account_number || plaintiff!.accountNumber,
+                receiverId: plaintiffMeta!.id,
+                receiverName: plaintiffMeta!.name,
+                receiverAccount: plainRow!.account_number || plaintiffMeta!.accountNumber,
                 amount: amountToPay,
                 concept: payConcept,
                 timestamp: nowIso
@@ -38705,24 +40371,24 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
               newDefendantBalance = Number((defBal - amountToPay).toFixed(2));
               newPlaintiffBalance = Number((Number(plainRow!.saldo) + amountToPay).toFixed(2));
 
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant!.id]);
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff!.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta!.id]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-out',
-                  defendant!.id,
+                  defendantMeta!.id,
                   amountToPay,
                   nowIso,
                   payConcept,
-                  defendant!.id,
-                  defendant!.name,
-                  defRow.account_number || defendant!.accountNumber,
-                  plaintiff!.id,
-                  plaintiff!.name,
-                  plainRow!.account_number || plaintiff!.accountNumber
+                  defendantMeta!.id,
+                  defendantMeta!.name,
+                  defRow.account_number || defendantMeta!.accountNumber,
+                  plaintiffMeta!.id,
+                  plaintiffMeta!.name,
+                  plainRow!.account_number || plaintiffMeta!.accountNumber
                 ]
               );
 
@@ -38731,27 +40397,27 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-in',
-                  plaintiff!.id,
+                  plaintiffMeta!.id,
                   amountToPay,
                   nowIso,
                   payConcept,
-                  defendant!.id,
-                  defendant!.name,
-                  defRow.account_number || defendant!.accountNumber,
-                  plaintiff!.id,
-                  plaintiff!.name,
-                  plainRow!.account_number || plaintiff!.accountNumber
+                  defendantMeta!.id,
+                  defendantMeta!.name,
+                  defRow.account_number || defendantMeta!.accountNumber,
+                  plaintiffMeta!.id,
+                  plaintiffMeta!.name,
+                  plainRow!.account_number || plaintiffMeta!.accountNumber
                 ]
               );
 
               paymentTransfer = {
                 id: payTxId,
-                senderId: defendant!.id,
-                senderName: defendant!.name,
-                senderAccount: defRow.account_number || defendant!.accountNumber,
-                receiverId: plaintiff!.id,
-                receiverName: plaintiff!.name,
-                receiverAccount: plainRow!.account_number || plaintiff!.accountNumber,
+                senderId: defendantMeta!.id,
+                senderName: defendantMeta!.name,
+                senderAccount: defRow.account_number || defendantMeta!.accountNumber,
+                receiverId: plaintiffMeta!.id,
+                receiverName: plaintiffMeta!.name,
+                receiverAccount: plainRow!.account_number || plaintiffMeta!.accountNumber,
                 amount: amountToPay,
                 concept: payConcept,
                 timestamp: nowIso
@@ -38774,46 +40440,114 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
               );
             }
 
-            lawsuit!.defendantAnswered = true;
-            lawsuit!.defendantAnswerDate = nowIso;
-            lawsuit!.defendantAnswerType = 'cambiaria_paga_ahora';
-            lawsuit!.defendantAnswerFacts = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
-            lawsuit!.defendantAnswerAttachments = validAttachments;
-            lawsuit!.status = 'allanada_pagada';
-            lawsuit!.resolutionDate = nowIso;
-            lawsuit!.resolutionNotes = `Allanamiento y pago voluntario del demandado (${defendant!.name}) abonando ${formatNumber(amountToPay)} € en autos.`;
-            lawsuit!.executionTransferId = payTxId;
-            lawsuit!.updatedAt = nowIso;
+            updatedLawsuit.defendantAnswered = true;
+            updatedLawsuit.defendantAnswerDate = nowIso;
+            updatedLawsuit.defendantAnswerType = 'cambiaria_paga_ahora';
+            updatedLawsuit.defendantAnswerFacts = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
+            updatedLawsuit.defendantAnswerAttachments = validAttachments;
+            updatedLawsuit.status = 'allanada_pagada';
+            updatedLawsuit.resolutionDate = nowIso;
+            updatedLawsuit.resolutionNotes = `Allanamiento y pago voluntario del demandado (${defendantMeta!.name}) abonando ${formatNumber(amountToPay)} € en autos.`;
+            updatedLawsuit.executionTransferId = payTxId;
+            updatedLawsuit.updatedAt = nowIso;
 
-            await syncCourtLawsuitToSupabase(lawsuit!, client);
+            await syncCourtLawsuitToSupabase(updatedLawsuit, client);
           }
         }, key);
+
+        const baseResponse = (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado')
+          ? {
+              success: true,
+              message: `Contestación formalizada con éxito en los Autos ${updatedLawsuit.caseNumber}. Minuta de abogado (${formatNumber(updatedLawsuit.defendantLawyerFeeTotal || 0)} €) abonada.`,
+              lawsuit: updatedLawsuit,
+              newBalance: newDefendantBalance,
+              lawyerFee: lawyerFeeDetails
+            }
+          : {
+              success: true,
+              message: `Pagaré abonado con éxito en los Autos ${updatedLawsuit.caseNumber}. Procedimiento archivado por allanamiento.`,
+              lawsuit: updatedLawsuit,
+              transfer: paymentTransfer,
+              newBalance: newDefendantBalance
+            };
+
+        return {
+          ...baseResponse,
+          _postCommitData: {
+            confirmedAtIso: nowIso,
+            answerType,
+            defendantId: defendantMeta!.id,
+            defendantName: defendantMeta!.name,
+            plaintiffId: plaintiffMeta!.id,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            createdTransfers,
+            updatedLawsuit,
+            attachmentsCount: validAttachments.length
+          }
+        };
       } else {
-        // Fallback en memoria si dbPool no está activo
-        const claimedAmount = lawsuit!.claimedAmount || 0;
+        // Fallback en memoria si dbPool no está activo (lectura fresca y mutación síncrona)
+        const localDb = readDb();
+        if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
+        if (!localDb.transfers) localDb.transfers = [];
+
+        const localLawsuit = localDb.courtLawsuits.find(l => l.id === id);
+        if (!localLawsuit) {
+          const err: any = new Error('Procedimiento judicial no encontrado.');
+          err.statusCode = 404;
+          throw err;
+        }
+        const localStatus = localLawsuit.status as string;
+        if (localStatus !== 'admitida' && localStatus !== 'admitida_a_tramite' && localStatus !== 'embargo_preventivo') {
+          const err: any = new Error('El procedimiento debe estar admitido a trámite para contestar a la demanda.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (localLawsuit.defendantAnswered) {
+          const err: any = new Error('Ya se ha formulado contestación o alegaciones en este procedimiento judicial.');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const localDefendant = (localDb.users || []).find(u => u.id === localLawsuit.defendantId);
+        const localPlaintiff = (localDb.users || []).find(u => u.id === localLawsuit.plaintiffId);
+        if (!localDefendant || !localPlaintiff) {
+          const err: any = new Error('Partes procesales no encontradas.');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        let newDefendantBalance = localDefendant.balance;
+        let newPlaintiffBalance = localPlaintiff.balance;
+        const createdTransfers: Transfer[] = [];
+        let lawyerFeeDetails: any = null;
+        let paymentTransfer: Transfer | null = null;
+
+        const claimedAmount = localLawsuit.claimedAmount || 0;
         if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
           const lawyerFeeBase = Number((claimedAmount * 0.15).toFixed(2));
           const lawyerFeeIva = Number((lawyerFeeBase * 0.21).toFixed(2));
           const lawyerFeeTotal = Number((lawyerFeeBase + lawyerFeeIva).toFixed(2));
-          const invNum = `FRA-ABOG-DEF-${lawsuit!.caseNumber.replace(/[^0-9]/g, '').slice(0, 8)}`;
+          const invNum = `FRA-ABOG-DEF-${localLawsuit.caseNumber.replace(/[^0-9]/g, '').slice(0, 8)}`;
 
-          if (defendant!.balance < lawyerFeeTotal) {
-            const err: any = new Error(`Saldo insuficiente en tu cuenta bancaria (${formatCurrency(defendant!.balance)} disponibles) para abonar la minuta del letrado de la defensa (${formatCurrency(lawyerFeeTotal)} con IVA 21%).`);
+          if (localDefendant.balance < lawyerFeeTotal) {
+            const err: any = new Error(`Saldo insuficiente en tu cuenta bancaria (${formatCurrency(localDefendant.balance)} disponibles) para abonar la minuta del letrado de la defensa (${formatCurrency(lawyerFeeTotal)} con IVA 21%).`);
             err.statusCode = 400;
             throw err;
           }
 
-          newDefendantBalance = Number((defendant!.balance - lawyerFeeTotal).toFixed(2));
+          newDefendantBalance = Number((localDefendant.balance - lawyerFeeTotal).toFixed(2));
           const feeTxId = generateId('tx');
           const feeConcept = answerType === 'ordinaria_contestacion'
-            ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${lawsuit!.caseNumber} [Factura ${invNum}]`
-            : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${lawsuit!.caseNumber} [Factura ${invNum}]`;
+            ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${localLawsuit.caseNumber} [Factura ${invNum}]`
+            : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${localLawsuit.caseNumber} [Factura ${invNum}]`;
 
           const lawyerTransfer: Transfer = {
             id: feeTxId,
-            senderId: defendant!.id,
-            senderName: defendant!.name,
-            senderAccount: defendant!.accountNumber,
+            senderId: localDefendant.id,
+            senderName: localDefendant.name,
+            senderAccount: localDefendant.accountNumber,
             receiverId: 'corp-despacho-abogados',
             receiverName: 'Despacho Jurídico & Letrados Procesales S.L.P.',
             receiverAccount: 'ES980001004455667788',
@@ -38823,16 +40557,16 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
           };
           createdTransfers.push(lawyerTransfer);
 
-          lawsuit!.defendantAnswered = true;
-          lawsuit!.defendantAnswerDate = nowIso;
-          lawsuit!.defendantAnswerType = answerType;
-          lawsuit!.defendantAnswerFacts = facts || (answerType === 'ordinaria_contestacion' ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.' : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
-          lawsuit!.defendantAnswerAttachments = validAttachments;
-          lawsuit!.defendantLawyerFeeAmount = lawyerFeeBase;
-          lawsuit!.defendantLawyerFeeIva = lawyerFeeIva;
-          lawsuit!.defendantLawyerFeeTotal = lawyerFeeTotal;
-          lawsuit!.defendantLawyerFeeInvoiceNumber = invNum;
-          lawsuit!.updatedAt = nowIso;
+          localLawsuit.defendantAnswered = true;
+          localLawsuit.defendantAnswerDate = nowIso;
+          localLawsuit.defendantAnswerType = answerType;
+          localLawsuit.defendantAnswerFacts = facts || (answerType === 'ordinaria_contestacion' ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.' : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
+          localLawsuit.defendantAnswerAttachments = validAttachments;
+          localLawsuit.defendantLawyerFeeAmount = lawyerFeeBase;
+          localLawsuit.defendantLawyerFeeIva = lawyerFeeIva;
+          localLawsuit.defendantLawyerFeeTotal = lawyerFeeTotal;
+          localLawsuit.defendantLawyerFeeInvoiceNumber = invNum;
+          localLawsuit.updatedAt = nowIso;
 
           lawyerFeeDetails = {
             amount: lawyerFeeBase,
@@ -38843,45 +40577,45 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
         } else {
           const amountToPay = claimedAmount;
           const payTxId = generateId('tx');
-          const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${lawsuit!.caseNumber}`;
+          const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${localLawsuit.caseNumber}`;
 
-          if (lawsuit!.embargoTransferId && lawsuit!.embargoAmount) {
-            newPlaintiffBalance = Number((plaintiff!.balance + amountToPay).toFixed(2));
-            const excess = Number((lawsuit!.embargoAmount - amountToPay).toFixed(2));
+          if (localLawsuit.embargoTransferId && localLawsuit.embargoAmount) {
+            newPlaintiffBalance = Number((localPlaintiff.balance + amountToPay).toFixed(2));
+            const excess = Number((localLawsuit.embargoAmount - amountToPay).toFixed(2));
             if (excess > 0) {
-              newDefendantBalance = Number((defendant!.balance + excess).toFixed(2));
+              newDefendantBalance = Number((localDefendant.balance + excess).toFixed(2));
             }
             paymentTransfer = {
               id: payTxId,
               senderId: 'corp-deposito-judicial',
               senderName: 'Cuenta General de Depósitos Judiciales (Juzgado)',
               senderAccount: 'ES990001009988776655',
-              receiverId: plaintiff!.id,
-              receiverName: plaintiff!.name,
-              receiverAccount: plaintiff!.accountNumber,
+              receiverId: localPlaintiff.id,
+              receiverName: localPlaintiff.name,
+              receiverAccount: localPlaintiff.accountNumber,
               amount: amountToPay,
               concept: payConcept,
               timestamp: nowIso
             };
             createdTransfers.push(paymentTransfer);
           } else {
-            if (defendant!.balance < amountToPay) {
-              const err: any = new Error(`Saldo insuficiente en tu cuenta bancaria (${formatCurrency(defendant!.balance)} disponibles) para abonar el importe del pagaré (${formatCurrency(amountToPay)}).`);
+            if (localDefendant.balance < amountToPay) {
+              const err: any = new Error(`Saldo insuficiente en tu cuenta bancaria (${formatCurrency(localDefendant.balance)} disponibles) para abonar el importe del pagaré (${formatCurrency(amountToPay)}).`);
               err.statusCode = 400;
               throw err;
             }
 
-            newDefendantBalance = Number((defendant!.balance - amountToPay).toFixed(2));
-            newPlaintiffBalance = Number((plaintiff!.balance + amountToPay).toFixed(2));
+            newDefendantBalance = Number((localDefendant.balance - amountToPay).toFixed(2));
+            newPlaintiffBalance = Number((localPlaintiff.balance + amountToPay).toFixed(2));
 
             paymentTransfer = {
               id: payTxId,
-              senderId: defendant!.id,
-              senderName: defendant!.name,
-              senderAccount: defendant!.accountNumber,
-              receiverId: plaintiff!.id,
-              receiverName: plaintiff!.name,
-              receiverAccount: plaintiff!.accountNumber,
+              senderId: localDefendant.id,
+              senderName: localDefendant.name,
+              senderAccount: localDefendant.accountNumber,
+              receiverId: localPlaintiff.id,
+              receiverName: localPlaintiff.name,
+              receiverAccount: localPlaintiff.accountNumber,
               amount: amountToPay,
               concept: payConcept,
               timestamp: nowIso
@@ -38889,122 +40623,275 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             createdTransfers.push(paymentTransfer);
           }
 
-          lawsuit!.defendantAnswered = true;
-          lawsuit!.defendantAnswerDate = nowIso;
-          lawsuit!.defendantAnswerType = 'cambiaria_paga_ahora';
-          lawsuit!.defendantAnswerFacts = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
-          lawsuit!.defendantAnswerAttachments = validAttachments;
-          lawsuit!.status = 'allanada_pagada';
-          lawsuit!.resolutionDate = nowIso;
-          lawsuit!.resolutionNotes = `Allanamiento y pago voluntario del demandado (${defendant!.name}) abonando ${formatNumber(amountToPay)} € en autos.`;
-          lawsuit!.executionTransferId = payTxId;
-          lawsuit!.updatedAt = nowIso;
+          localLawsuit.defendantAnswered = true;
+          localLawsuit.defendantAnswerDate = nowIso;
+          localLawsuit.defendantAnswerType = 'cambiaria_paga_ahora';
+          localLawsuit.defendantAnswerFacts = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
+          localLawsuit.defendantAnswerAttachments = validAttachments;
+          localLawsuit.status = 'allanada_pagada';
+          localLawsuit.resolutionDate = nowIso;
+          localLawsuit.resolutionNotes = `Allanamiento y pago voluntario del demandado (${localDefendant.name}) abonando ${formatNumber(amountToPay)} € en autos.`;
+          localLawsuit.executionTransferId = payTxId;
+          localLawsuit.updatedAt = nowIso;
         }
-      }
 
-      // ================= POST-COMMIT ACTUALIZACIÓN DE ESTADO EN MEMORIA =================
-      defendant!.balance = newDefendantBalance;
-      if (answerType === 'cambiaria_paga_ahora') {
-        plaintiff!.balance = newPlaintiffBalance;
-      }
+        localDefendant.balance = newDefendantBalance;
+        if (answerType === 'cambiaria_paga_ahora') {
+          localPlaintiff.balance = newPlaintiffBalance;
+        }
 
-      if (!db.transfers) db.transfers = [];
-      for (const t of createdTransfers) {
-        db.transfers.unshift(t);
-      }
+        for (const t of createdTransfers) {
+          localDb.transfers.unshift(t);
+        }
 
-      if (answerType === 'cambiaria_paga_ahora' && lawsuit!.promissoryNoteNumber && db.marketMessages) {
-        db.marketMessages.forEach(m => {
-          if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === lawsuit!.promissoryNoteNumber) {
-            m.promissoryNoteData.status = 'pagado';
-            m.promissoryNoteData.paidAt = nowIso;
-            m.promissoryNoteData.paidTransferId = lawsuit!.executionTransferId;
-          }
-        });
-      }
+        if (answerType === 'cambiaria_paga_ahora' && localLawsuit.promissoryNoteNumber && localDb.marketMessages) {
+          localDb.marketMessages.forEach(m => {
+            if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === localLawsuit.promissoryNoteNumber) {
+              m.promissoryNoteData.status = 'pagado';
+              m.promissoryNoteData.paidAt = nowIso;
+              m.promissoryNoteData.paidTransferId = localLawsuit.executionTransferId;
+            }
+          });
+        }
 
-      // Notifications
-      if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
-        const feeTxId = createdTransfers[0]?.id;
-        const lawyerFeeBase = lawsuit!.defendantLawyerFeeAmount || 0;
-        const lawyerFeeIva = lawsuit!.defendantLawyerFeeIva || 0;
-        const lawyerFeeTotal = lawsuit!.defendantLawyerFeeTotal || 0;
-        const invNum = lawsuit!.defendantLawyerFeeInvoiceNumber || '';
+        if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
+          const feeTxId = createdTransfers[0]?.id;
+          const lawyerFeeBase = localLawsuit.defendantLawyerFeeAmount || 0;
+          const lawyerFeeIva = localLawsuit.defendantLawyerFeeIva || 0;
+          const lawyerFeeTotal = localLawsuit.defendantLawyerFeeTotal || 0;
+          const invNum = localLawsuit.defendantLawyerFeeInvoiceNumber || '';
 
-        addNotification(
-          db,
-          defendant!.id,
-          answerType === 'ordinaria_contestacion' ? '⚖️ Contestación a la demanda presentada' : '⚖️ Oposición cambiaria presentada',
-          `Has presentado la contestación en los Autos ${lawsuit!.caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(lawyerFeeTotal)} € (${formatNumber(lawyerFeeBase)} € + ${formatNumber(lawyerFeeIva)} € IVA - Fra: ${invNum}).`,
-          'transfer_received',
-          feeTxId
-        );
-
-        addNotification(
-          db,
-          plaintiff!.id,
-          '⚖️ Traslado de contestación de demanda',
-          `El demandado ${defendant!.name} ha formalizado su contestación en los Autos ${lawsuit!.caseNumber} con alegaciones y ${validAttachments.length} documento(s) PDF.`,
-          'transfer_received',
-          lawsuit!.id
-        );
-
-        const judgeUser = db.users.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
-        if (judgeUser && judgeUser.id !== plaintiff!.id && judgeUser.id !== defendant!.id) {
           addNotification(
-            db,
-            judgeUser.id,
-            '⚖️ Contestación a la Demanda en Autos',
-            `El demandado ${defendant!.name} ha formulado contestación en los Autos ${lawsuit!.caseNumber}. Procedimiento listo para dictar Resolución / Sentencia.`,
+            localDb,
+            localDefendant.id,
+            answerType === 'ordinaria_contestacion' ? '⚖️ Contestación a la demanda presentada' : '⚖️ Oposición cambiaria presentada',
+            `Has presentado la contestación en los Autos ${localLawsuit.caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(lawyerFeeTotal)} € (${formatNumber(lawyerFeeBase)} € + ${formatNumber(lawyerFeeIva)} € IVA - Fra: ${invNum}).`,
             'transfer_received',
-            lawsuit!.id
+            feeTxId
+          );
+
+          addNotification(
+            localDb,
+            localPlaintiff.id,
+            '⚖️ Traslado de contestación de demanda',
+            `El demandado ${localDefendant.name} ha formalizado su contestación en los Autos ${localLawsuit.caseNumber} con alegaciones y ${validAttachments.length} documento(s) PDF.`,
+            'transfer_received',
+            localLawsuit.id
+          );
+
+          const judgeUser = (localDb.users || []).find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
+          if (judgeUser && judgeUser.id !== localPlaintiff.id && judgeUser.id !== localDefendant.id) {
+            addNotification(
+              localDb,
+              judgeUser.id,
+              '⚖️ Contestación a la Demanda en Autos',
+              `El demandado ${localDefendant.name} ha formulado contestación en los Autos ${localLawsuit.caseNumber}. Procedimiento listo para dictar Resolución / Sentencia.`,
+              'transfer_received',
+              localLawsuit.id
+            );
+          }
+        } else {
+          const amountToPay = localLawsuit.claimedAmount;
+          const payTxId = localLawsuit.executionTransferId;
+
+          addNotification(
+            localDb,
+            localPlaintiff.id,
+            '⚖️ Pago judicial de pagaré recibido',
+            `El demandado ${localDefendant.name} ha comparecido abonando íntegramente los ${formatNumber(amountToPay)} € del pagaré en los Autos ${localLawsuit.caseNumber}. Saldo ingresado en tu cuenta.`,
+            'transfer_received',
+            payTxId
+          );
+
+          addNotification(
+            localDb,
+            localDefendant.id,
+            '⚖️ Pagaré judicial abonado y autos archivados',
+            `Has abonado ${formatNumber(amountToPay)} € en los Autos Cambiarios ${localLawsuit.caseNumber}. Procedimiento archivado por allanamiento y pago.`,
+            'transfer_received',
+            payTxId
           );
         }
-      } else {
-        const amountToPay = lawsuit!.claimedAmount;
-        const payTxId = lawsuit!.executionTransferId;
 
-        addNotification(
-          db,
-          plaintiff!.id,
-          '⚖️ Pago judicial de pagaré recibido',
-          `El demandado ${defendant!.name} ha comparecido abonando íntegramente los ${formatNumber(amountToPay)} € del pagaré en los Autos ${lawsuit!.caseNumber}. Saldo ingresado en tu cuenta.`,
-          'transfer_received',
-          payTxId
-        );
+        writeDb(localDb);
 
-        addNotification(
-          db,
-          defendant!.id,
-          '⚖️ Pagaré judicial abonado y autos archivados',
-          `Has abonado ${formatNumber(amountToPay)} € en los Autos Cambiarios ${lawsuit!.caseNumber}. Procedimiento archivado por allanamiento y pago.`,
-          'transfer_received',
-          payTxId
-        );
-      }
-
-      writeDb(db);
-
-      if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
-        return {
-          success: true,
-          message: `Contestación formalizada con éxito en los Autos ${lawsuit!.caseNumber}. Minuta de abogado (${formatNumber(lawsuit!.defendantLawyerFeeTotal || 0)} €) abonada.`,
-          lawsuit,
-          newBalance: defendant!.balance,
-          lawyerFee: lawyerFeeDetails
-        };
-      } else {
-        return {
-          success: true,
-          message: `Pagaré abonado con éxito en los Autos ${lawsuit!.caseNumber}. Procedimiento archivado por allanamiento.`,
-          lawsuit,
-          transfer: paymentTransfer,
-          newBalance: defendant!.balance
-        };
+        if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
+          return {
+            success: true,
+            message: `Contestación formalizada con éxito en los Autos ${localLawsuit.caseNumber}. Minuta de abogado (${formatNumber(localLawsuit.defendantLawyerFeeTotal || 0)} €) abonada.`,
+            lawsuit: localLawsuit,
+            newBalance: localDefendant.balance,
+            lawyerFee: lawyerFeeDetails
+          };
+        } else {
+          return {
+            success: true,
+            message: `Pagaré abonado con éxito en los Autos ${localLawsuit.caseNumber}. Procedimiento archivado por allanamiento.`,
+            lawsuit: localLawsuit,
+            transfer: paymentTransfer,
+            newBalance: localDefendant.balance
+          };
+        }
       }
     });
 
-    return res.json(result);
+    const postCommit = (result as any)?._postCommitData;
+    if (dbPool && postCommit) {
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.courtLawsuits) freshDb.courtLawsuits = [];
+        if (!freshDb.transfers) freshDb.transfers = [];
+        if (!freshDb.notifications) freshDb.notifications = [];
+
+        const freshDefendant = freshDb.users.find(u => u.id === postCommit.defendantId);
+        const freshPlaintiff = freshDb.users.find(u => u.id === postCommit.plaintiffId);
+        if ((!freshDefendant || !freshPlaintiff) && freshDb.users.length <= 1) {
+          console.warn('[Defendant Answer Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin las partes procesales; se omite writeDb.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(postCommit.confirmedAtIso || '');
+          const txIds = new Set((postCommit.createdTransfers || []).map((t: Transfer) => t.id));
+
+          const hasNewerDefTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.defendantId || t.receiverId === postCommit.defendantId) &&
+            !txIds.has(t.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshDefendant && !hasNewerDefTransfer && freshDefendant.balance !== postCommit.newDefendantBalance) {
+            freshDefendant.balance = postCommit.newDefendantBalance;
+            dbDirty = true;
+          }
+
+          if (postCommit.answerType === 'cambiaria_paga_ahora') {
+            const hasNewerPlainTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+              (t.senderId === postCommit.plaintiffId || t.receiverId === postCommit.plaintiffId) &&
+              !txIds.has(t.id) &&
+              Date.parse(t.timestamp) > confirmedTimeMs
+            );
+            if (freshPlaintiff && !hasNewerPlainTransfer && freshPlaintiff.balance !== postCommit.newPlaintiffBalance) {
+              freshPlaintiff.balance = postCommit.newPlaintiffBalance;
+              dbDirty = true;
+            }
+          }
+
+          for (const t of (postCommit.createdTransfers || []) as Transfer[]) {
+            if (!freshDb.transfers.some(existingT => existingT.id === t.id)) {
+              freshDb.transfers.unshift(t);
+              dbDirty = true;
+            }
+          }
+
+          const existingIdx = freshDb.courtLawsuits.findIndex(l => l.id === postCommit.updatedLawsuit.id);
+          if (existingIdx !== -1) {
+            if (!freshDb.courtLawsuits[existingIdx].defendantAnswered || freshDb.courtLawsuits[existingIdx].status !== postCommit.updatedLawsuit.status) {
+              freshDb.courtLawsuits[existingIdx] = { ...freshDb.courtLawsuits[existingIdx], ...postCommit.updatedLawsuit };
+              dbDirty = true;
+            }
+          } else {
+            freshDb.courtLawsuits.unshift(postCommit.updatedLawsuit);
+            dbDirty = true;
+          }
+
+          if (postCommit.answerType === 'cambiaria_paga_ahora' && postCommit.updatedLawsuit.promissoryNoteNumber && freshDb.marketMessages) {
+            freshDb.marketMessages.forEach(m => {
+              if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === postCommit.updatedLawsuit.promissoryNoteNumber) {
+                if (m.promissoryNoteData.status !== 'pagado' || m.promissoryNoteData.paidTransferId !== postCommit.updatedLawsuit.executionTransferId) {
+                  m.promissoryNoteData.status = 'pagado';
+                  m.promissoryNoteData.paidAt = postCommit.confirmedAtIso;
+                  m.promissoryNoteData.paidTransferId = postCommit.updatedLawsuit.executionTransferId;
+                  dbDirty = true;
+                }
+              }
+            });
+          }
+
+          if (postCommit.answerType === 'ordinaria_contestacion' || postCommit.answerType === 'cambiaria_ya_pagado') {
+            const feeTxId = postCommit.createdTransfers?.[0]?.id;
+            const lawyerFeeBase = postCommit.updatedLawsuit.defendantLawyerFeeAmount || 0;
+            const lawyerFeeIva = postCommit.updatedLawsuit.defendantLawyerFeeIva || 0;
+            const lawyerFeeTotal = postCommit.updatedLawsuit.defendantLawyerFeeTotal || 0;
+            const invNum = postCommit.updatedLawsuit.defendantLawyerFeeInvoiceNumber || '';
+
+            const defTitle = postCommit.answerType === 'ordinaria_contestacion' ? '⚖️ Contestación a la demanda presentada' : '⚖️ Oposición cambiaria presentada';
+            if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === feeTxId && n.title === defTitle)) {
+              addNotification(
+                freshDb,
+                postCommit.defendantId,
+                defTitle,
+                `Has presentado la contestación en los Autos ${postCommit.updatedLawsuit.caseNumber}. Se ha cargado en tu cuenta la minuta del abogado por importe de ${formatNumber(lawyerFeeTotal)} € (${formatNumber(lawyerFeeBase)} € + ${formatNumber(lawyerFeeIva)} € IVA - Fra: ${invNum}).`,
+                'transfer_received',
+                feeTxId
+              );
+              dbDirty = true;
+            }
+
+            if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.updatedLawsuit.id && n.title === '⚖️ Traslado de contestación de demanda')) {
+              addNotification(
+                freshDb,
+                postCommit.plaintiffId,
+                '⚖️ Traslado de contestación de demanda',
+                `El demandado ${postCommit.defendantName} ha formalizado su contestación en los Autos ${postCommit.updatedLawsuit.caseNumber} con alegaciones y ${postCommit.attachmentsCount || 0} documento(s) PDF.`,
+                'transfer_received',
+                postCommit.updatedLawsuit.id
+              );
+              dbDirty = true;
+            }
+
+            const judgeUser = freshDb.users.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
+            if (judgeUser && judgeUser.id !== postCommit.plaintiffId && judgeUser.id !== postCommit.defendantId) {
+              if (!freshDb.notifications.some(n => n.userId === judgeUser.id && n.relatedOrderId === postCommit.updatedLawsuit.id && n.title === '⚖️ Contestación a la Demanda en Autos')) {
+                addNotification(
+                  freshDb,
+                  judgeUser.id,
+                  '⚖️ Contestación a la Demanda en Autos',
+                  `El demandado ${postCommit.defendantName} ha formulado contestación en los Autos ${postCommit.updatedLawsuit.caseNumber}. Procedimiento listo para dictar Resolución / Sentencia.`,
+                  'transfer_received',
+                  postCommit.updatedLawsuit.id
+                );
+                dbDirty = true;
+              }
+            }
+          } else {
+            const amountToPay = postCommit.updatedLawsuit.claimedAmount;
+            const payTxId = postCommit.updatedLawsuit.executionTransferId;
+
+            if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === payTxId && n.title === '⚖️ Pago judicial de pagaré recibido')) {
+              addNotification(
+                freshDb,
+                postCommit.plaintiffId,
+                '⚖️ Pago judicial de pagaré recibido',
+                `El demandado ${postCommit.defendantName} ha comparecido abonando íntegramente los ${formatNumber(amountToPay)} € del pagaré en los Autos ${postCommit.updatedLawsuit.caseNumber}. Saldo ingresado en tu cuenta.`,
+                'transfer_received',
+                payTxId
+              );
+              dbDirty = true;
+            }
+
+            if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === payTxId && n.title === '⚖️ Pagaré judicial abonado y autos archivados')) {
+              addNotification(
+                freshDb,
+                postCommit.defendantId,
+                '⚖️ Pagaré judicial abonado y autos archivados',
+                `Has abonado ${formatNumber(amountToPay)} € en los Autos Cambiarios ${postCommit.updatedLawsuit.caseNumber}. Procedimiento archivado por allanamiento y pago.`,
+                'transfer_received',
+                payTxId
+              );
+              dbDirty = true;
+            }
+          }
+
+          if (dbDirty) {
+            writeDb(freshDb);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Defendant Answer Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData: _ignoredPostCommit, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Defendant Answer] Error processing defendant answer:', err);
     return res.status(err.statusCode || 400).json({ error: err.message || 'Error al formular la contestación a la demanda.' });
@@ -39024,11 +40911,9 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
     return res.status(400).json({ error: 'ruling debe ser "estimatoria" o "desestimatoria"' });
   }
 
-  const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
-
-  let lawsuit = db.courtLawsuits.find(l => l.id === id);
-  if (!lawsuit && dbPool) {
+  const preDb = readDb();
+  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
+  if (!lawsuitMeta && dbPool) {
     try {
       const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
       if (qRes && qRes.rows.length > 0) {
@@ -39039,7 +40924,7 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
         const pnData = row.pagare_datos
           ? (typeof row.pagare_datos === 'string' ? JSON.parse(row.pagare_datos) : row.pagare_datos)
           : undefined;
-        lawsuit = {
+        lawsuitMeta = {
           id: String(row.id),
           caseNumber: String(row.numero_autos),
           courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
@@ -39095,25 +40980,24 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
           defendantLawyerFeeTotal: row.minuta_demandado_total ? Number(row.minuta_demandado_total) : undefined,
           defendantLawyerFeeInvoiceNumber: row.minuta_demandado_factura_num ? String(row.minuta_demandado_factura_num) : undefined
         };
-        db.courtLawsuits.push(lawsuit);
       }
     } catch (e) {
       console.error('[Judge Ruling] Error reading lawsuit from DB:', e);
     }
   }
 
-  if (!lawsuit) {
+  if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado' });
   }
 
-  if (lawsuit.status === 'ejecutada' || lawsuit.status === 'desestimada' || lawsuit.status === 'allanada_pagada') {
-    return res.status(400).json({ error: `Este procedimiento judicial ya ha sido resuelto y ejecutado previamente (estado actual: ${lawsuit.status}).` });
+  if (lawsuitMeta.status === 'ejecutada' || lawsuitMeta.status === 'desestimada' || lawsuitMeta.status === 'allanada_pagada') {
+    return res.status(400).json({ error: `Este procedimiento judicial ya ha sido resuelto y ejecutado previamente (estado actual: ${lawsuitMeta.status}).` });
   }
 
-  const defendant = db.users.find(u => u.id === lawsuit.defendantId);
-  const plaintiff = db.users.find(u => u.id === lawsuit.plaintiffId);
+  const defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
+  const plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
 
-  if (!defendant || !plaintiff) {
+  if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas' });
   }
 
@@ -39125,11 +41009,14 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
       const now = new Date();
       const nowIso = now.toISOString();
 
-      let newDefendantBalance = defendant.balance;
-      let newPlaintiffBalance = plaintiff.balance;
-      let createdTransfers: Transfer[] = [];
-
       if (dbPool) {
+        let newDefendantBalance = defendantMeta.balance;
+        let newPlaintiffBalance = plaintiffMeta.balance;
+        const createdTransfers: Transfer[] = [];
+        const lawsuit: CourtLawsuit = { ...lawsuitMeta! };
+        const defendant = defendantMeta;
+        const plaintiff = plaintiffMeta;
+
         await withPostgresTransaction(async (client) => {
           // ================= LOCK 1: DEMANDA JUDICIAL =================
           const lawsuitLockRes = await client.query(
@@ -39478,111 +41365,278 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
             await syncCourtLawsuitToSupabase(lawsuit, client);
           }
         }, key);
+
+        return {
+          success: true,
+          message: `Resolución judicial dictada con éxito en los Autos ${lawsuit.caseNumber}.`,
+          lawsuit,
+          _postCommitData: {
+            confirmedAtIso: nowIso,
+            ruling,
+            defendantId: defendant.id,
+            defendantName: defendant.name,
+            plaintiffId: plaintiff.id,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            createdTransfers,
+            updatedLawsuit: lawsuit
+          }
+        };
       } else {
-        // Fallback en memoria si dbPool no está activo
+        // Fallback en memoria si dbPool no está activo (lectura fresca y mutación síncrona)
+        const localDb = readDb();
+        if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
+        if (!localDb.transfers) localDb.transfers = [];
+
+        const localLawsuit = localDb.courtLawsuits.find(l => l.id === id);
+        if (!localLawsuit) {
+          const err: any = new Error('Procedimiento judicial no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        if (localLawsuit.status === 'ejecutada' || localLawsuit.status === 'desestimada' || localLawsuit.status === 'allanada_pagada') {
+          const err: any = new Error(`Este procedimiento judicial ya ha sido resuelto y ejecutado previamente (estado actual: ${localLawsuit.status}).`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const localDefendant = (localDb.users || []).find(u => u.id === localLawsuit.defendantId);
+        const localPlaintiff = (localDb.users || []).find(u => u.id === localLawsuit.plaintiffId);
+        if (!localDefendant || !localPlaintiff) {
+          const err: any = new Error('Partes procesales no encontradas');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        let newDefendantBalance = localDefendant.balance;
+        let newPlaintiffBalance = localPlaintiff.balance;
+
         if (ruling === 'estimatoria') {
-          const totalToDebit = lawsuit.totalClaimAmount || lawsuit.claimedAmount;
-          const hasEmbargo = Boolean(lawsuit.embargoTransferId && lawsuit.embargoAmount);
+          const totalToDebit = localLawsuit.totalClaimAmount || localLawsuit.claimedAmount;
+          const hasEmbargo = Boolean(localLawsuit.embargoTransferId && localLawsuit.embargoAmount);
           if (hasEmbargo) {
-            const embargoAmt = Number(lawsuit.embargoAmount);
-            newPlaintiffBalance = Number((plaintiff.balance + embargoAmt).toFixed(2));
+            const embargoAmt = Number(localLawsuit.embargoAmount);
+            newPlaintiffBalance = Number((localPlaintiff.balance + embargoAmt).toFixed(2));
           } else {
-            if (defendant.balance < totalToDebit) {
-              const err: any = new Error(`Saldo bancario insuficiente del demandado (${formatNumber(defendant.balance)} € disponibles). Se requieren ${formatNumber(totalToDebit)} € para ejecutar la sentencia estimatoria.`);
+            if (localDefendant.balance < totalToDebit) {
+              const err: any = new Error(`Saldo bancario insuficiente del demandado (${formatNumber(localDefendant.balance)} € disponibles). Se requieren ${formatNumber(totalToDebit)} € para ejecutar la sentencia estimatoria.`);
               err.statusCode = 400;
               throw err;
             }
-            newDefendantBalance = Number((defendant.balance - totalToDebit).toFixed(2));
-            newPlaintiffBalance = Number((plaintiff.balance + totalToDebit).toFixed(2));
+            newDefendantBalance = Number((localDefendant.balance - totalToDebit).toFixed(2));
+            newPlaintiffBalance = Number((localPlaintiff.balance + totalToDebit).toFixed(2));
           }
-          lawsuit.status = 'ejecutada';
-          lawsuit.resolutionDate = nowIso;
+          localLawsuit.status = 'ejecutada';
+          localLawsuit.resolutionDate = nowIso;
         } else {
-          const costsBase = Number((lawsuit.claimedAmount * 0.15).toFixed(2));
+          const costsBase = Number((localLawsuit.claimedAmount * 0.15).toFixed(2));
           const costsIva = Number((costsBase * 0.21).toFixed(2));
-          const costsTotal = lawsuit.defendantLawyerFeeTotal || Number((costsBase + costsIva).toFixed(2));
-          if (plaintiff.balance < costsTotal) {
-            const err: any = new Error(`Saldo bancario insuficiente del demandante (${formatNumber(plaintiff.balance)} € disponibles). Se requieren ${formatNumber(costsTotal)} € para abonar las costas procesales.`);
+          const costsTotal = localLawsuit.defendantLawyerFeeTotal || Number((costsBase + costsIva).toFixed(2));
+          if (localPlaintiff.balance < costsTotal) {
+            const err: any = new Error(`Saldo bancario insuficiente del demandante (${formatNumber(localPlaintiff.balance)} € disponibles). Se requieren ${formatNumber(costsTotal)} € para abonar las costas procesales.`);
             err.statusCode = 400;
             throw err;
           }
-          newPlaintiffBalance = Number((plaintiff.balance - costsTotal).toFixed(2));
-          newDefendantBalance = Number((defendant.balance + costsTotal).toFixed(2));
-          if (lawsuit.embargoTransferId && lawsuit.embargoAmount) {
-            newDefendantBalance = Number((newDefendantBalance + Number(lawsuit.embargoAmount)).toFixed(2));
+          newPlaintiffBalance = Number((localPlaintiff.balance - costsTotal).toFixed(2));
+          newDefendantBalance = Number((localDefendant.balance + costsTotal).toFixed(2));
+          if (localLawsuit.embargoTransferId && localLawsuit.embargoAmount) {
+            newDefendantBalance = Number((newDefendantBalance + Number(localLawsuit.embargoAmount)).toFixed(2));
           }
-          lawsuit.status = 'desestimada';
-          lawsuit.resolutionDate = nowIso;
+          localLawsuit.status = 'desestimada';
+          localLawsuit.resolutionDate = nowIso;
         }
+
+        localDefendant.balance = newDefendantBalance;
+        localPlaintiff.balance = newPlaintiffBalance;
+
+        if (ruling === 'estimatoria' && localLawsuit.promissoryNoteNumber && localDb.marketMessages) {
+          localDb.marketMessages.forEach(m => {
+            if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === localLawsuit.promissoryNoteNumber) {
+              m.promissoryNoteData.status = 'pagado';
+              m.promissoryNoteData.paidAt = nowIso;
+              m.promissoryNoteData.paidTransferId = localLawsuit.executionTransferId;
+            }
+          });
+        }
+
+        if (ruling === 'estimatoria') {
+          const totalAmount = localLawsuit.totalClaimAmount || localLawsuit.claimedAmount;
+          addNotification(
+            localDb,
+            localPlaintiff.id,
+            '⚖️ Sentencia judicial estimatoria',
+            `El Magistrado-Juez ha dictado sentencia estimatoria en los Autos ${localLawsuit.caseNumber}. Se han transferido ${formatNumber(totalAmount)} € a tu cuenta.`,
+            'transfer_received',
+            localLawsuit.executionTransferId
+          );
+          addNotification(
+            localDb,
+            localDefendant.id,
+            '⚖️ Notificación de sentencia y ejecución',
+            `El Magistrado-Juez ha dictado sentencia y ejecutado el cargo en los Autos ${localLawsuit.caseNumber} por ${formatNumber(totalAmount)} €.`,
+            'transfer_received',
+            localLawsuit.executionTransferId
+          );
+        } else {
+          const costsTotal = localLawsuit.costsPaid || 0;
+          addNotification(
+            localDb,
+            localPlaintiff.id,
+            '⚖️ Sentencia desestimatoria - condena en costas',
+            `El Magistrado-Juez ha desestimado tu demanda en los Autos ${localLawsuit.caseNumber} con expresa condena en costas. Se han transferido ${formatNumber(costsTotal)} € de tu cuenta a favor de ${localDefendant.name} en concepto de costas procesales.`,
+            'transfer_received',
+            localLawsuit.executionTransferId
+          );
+          addNotification(
+            localDb,
+            localDefendant.id,
+            '⚖️ Demanda desestimada - abono de costas',
+            `La demanda deducida contra tu empresa en los Autos ${localLawsuit.caseNumber} ha sido desestimada con condena en costas al actor. Se han abonado ${formatNumber(costsTotal)} € en tu cuenta bancaria en concepto de costas procesales (minuta letrada 15% + IVA). ${localLawsuit.embargoAmount ? 'Asimismo, se han devuelto los fondos embargados cautelarmente a tu cuenta.' : ''}`,
+            'transfer_received',
+            localLawsuit.executionTransferId
+          );
+        }
+
+        writeDb(localDb);
+
+        return {
+          success: true,
+          message: `Resolución judicial dictada con éxito en los Autos ${localLawsuit.caseNumber}.`,
+          lawsuit: localLawsuit
+        };
       }
-
-      // ================= POST-COMMIT ACTUALIZACIÓN DE ESTADO EN MEMORIA =================
-      defendant.balance = newDefendantBalance;
-      plaintiff.balance = newPlaintiffBalance;
-
-      if (!db.transfers) db.transfers = [];
-      for (const t of createdTransfers) {
-        db.transfers.unshift(t);
-      }
-
-      if (ruling === 'estimatoria' && lawsuit.promissoryNoteNumber && db.marketMessages) {
-        db.marketMessages.forEach(m => {
-          if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === lawsuit.promissoryNoteNumber) {
-            m.promissoryNoteData.status = 'pagado';
-            m.promissoryNoteData.paidAt = nowIso;
-            m.promissoryNoteData.paidTransferId = lawsuit.executionTransferId;
-          }
-        });
-      }
-
-      if (ruling === 'estimatoria') {
-        const totalAmount = lawsuit.totalClaimAmount || lawsuit.claimedAmount;
-        addNotification(
-          db,
-          plaintiff.id,
-          '⚖️ Sentencia judicial estimatoria',
-          `El Magistrado-Juez ha dictado sentencia estimatoria en los Autos ${lawsuit.caseNumber}. Se han transferido ${formatNumber(totalAmount)} € a tu cuenta.`,
-          'transfer_received',
-          lawsuit.executionTransferId
-        );
-        addNotification(
-          db,
-          defendant.id,
-          '⚖️ Notificación de sentencia y ejecución',
-          `El Magistrado-Juez ha dictado sentencia y ejecutado el cargo en los Autos ${lawsuit.caseNumber} por ${formatNumber(totalAmount)} €.`,
-          'transfer_received',
-          lawsuit.executionTransferId
-        );
-      } else {
-        const costsTotal = lawsuit.costsPaid || 0;
-        addNotification(
-          db,
-          plaintiff.id,
-          '⚖️ Sentencia desestimatoria - condena en costas',
-          `El Magistrado-Juez ha desestimado tu demanda en los Autos ${lawsuit.caseNumber} con expresa condena en costas. Se han transferido ${formatNumber(costsTotal)} € de tu cuenta a favor de ${defendant.name} en concepto de costas procesales.`,
-          'transfer_received',
-          lawsuit.executionTransferId
-        );
-        addNotification(
-          db,
-          defendant.id,
-          '⚖️ Demanda desestimada - abono de costas',
-          `La demanda deducida contra tu empresa en los Autos ${lawsuit.caseNumber} ha sido desestimada con condena en costas al actor. Se han abonado ${formatNumber(costsTotal)} € en tu cuenta bancaria en concepto de costas procesales (minuta letrada 15% + IVA). ${lawsuit.embargoAmount ? 'Asimismo, se han devuelto los fondos embargados cautelarmente a tu cuenta.' : ''}`,
-          'transfer_received',
-          lawsuit.executionTransferId
-        );
-      }
-
-      writeDb(db);
-
-      return {
-        success: true,
-        message: `Resolución judicial dictada con éxito en los Autos ${lawsuit.caseNumber}.`,
-        lawsuit
-      };
     });
 
-    return res.json(result);
+    const postCommit = (result as any)?._postCommitData;
+    if (dbPool && postCommit) {
+      try {
+        const freshDb = readDb();
+        if (!freshDb.users) freshDb.users = [];
+        if (!freshDb.courtLawsuits) freshDb.courtLawsuits = [];
+        if (!freshDb.transfers) freshDb.transfers = [];
+        if (!freshDb.notifications) freshDb.notifications = [];
+
+        const freshDefendant = freshDb.users.find(u => u.id === postCommit.defendantId);
+        const freshPlaintiff = freshDb.users.find(u => u.id === postCommit.plaintiffId);
+        if ((!freshDefendant || !freshPlaintiff) && freshDb.users.length <= 1) {
+          console.warn('[Judge Ruling Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin las partes procesales; se omite writeDb.');
+        } else {
+          let dbDirty = false;
+          const confirmedTimeMs = Date.parse(postCommit.confirmedAtIso || '');
+          const txIds = new Set((postCommit.createdTransfers || []).map((t: Transfer) => t.id));
+
+          const hasNewerDefTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.defendantId || t.receiverId === postCommit.defendantId) &&
+            !txIds.has(t.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshDefendant && !hasNewerDefTransfer && freshDefendant.balance !== postCommit.newDefendantBalance) {
+            freshDefendant.balance = postCommit.newDefendantBalance;
+            dbDirty = true;
+          }
+
+          const hasNewerPlainTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+            (t.senderId === postCommit.plaintiffId || t.receiverId === postCommit.plaintiffId) &&
+            !txIds.has(t.id) &&
+            Date.parse(t.timestamp) > confirmedTimeMs
+          );
+          if (freshPlaintiff && !hasNewerPlainTransfer && freshPlaintiff.balance !== postCommit.newPlaintiffBalance) {
+            freshPlaintiff.balance = postCommit.newPlaintiffBalance;
+            dbDirty = true;
+          }
+
+          for (const t of (postCommit.createdTransfers || []) as Transfer[]) {
+            if (!freshDb.transfers.some(existingT => existingT.id === t.id)) {
+              freshDb.transfers.unshift(t);
+              dbDirty = true;
+            }
+          }
+
+          const existingIdx = freshDb.courtLawsuits.findIndex(l => l.id === postCommit.updatedLawsuit.id);
+          if (existingIdx !== -1) {
+            if (freshDb.courtLawsuits[existingIdx].status !== postCommit.updatedLawsuit.status || freshDb.courtLawsuits[existingIdx].executionTransferId !== postCommit.updatedLawsuit.executionTransferId) {
+              freshDb.courtLawsuits[existingIdx] = { ...freshDb.courtLawsuits[existingIdx], ...postCommit.updatedLawsuit };
+              dbDirty = true;
+            }
+          } else {
+            freshDb.courtLawsuits.unshift(postCommit.updatedLawsuit);
+            dbDirty = true;
+          }
+
+          if (postCommit.ruling === 'estimatoria' && postCommit.updatedLawsuit.promissoryNoteNumber && freshDb.marketMessages) {
+            freshDb.marketMessages.forEach(m => {
+              if (m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === postCommit.updatedLawsuit.promissoryNoteNumber) {
+                if (m.promissoryNoteData.status !== 'pagado' || m.promissoryNoteData.paidTransferId !== postCommit.updatedLawsuit.executionTransferId) {
+                  m.promissoryNoteData.status = 'pagado';
+                  m.promissoryNoteData.paidAt = postCommit.confirmedAtIso;
+                  m.promissoryNoteData.paidTransferId = postCommit.updatedLawsuit.executionTransferId;
+                  dbDirty = true;
+                }
+              }
+            });
+          }
+
+          if (postCommit.ruling === 'estimatoria') {
+            const totalAmount = postCommit.updatedLawsuit.totalClaimAmount || postCommit.updatedLawsuit.claimedAmount;
+            if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.updatedLawsuit.executionTransferId && n.title === '⚖️ Sentencia judicial estimatoria')) {
+              addNotification(
+                freshDb,
+                postCommit.plaintiffId,
+                '⚖️ Sentencia judicial estimatoria',
+                `El Magistrado-Juez ha dictado sentencia estimatoria en los Autos ${postCommit.updatedLawsuit.caseNumber}. Se han transferido ${formatNumber(totalAmount)} € a tu cuenta.`,
+                'transfer_received',
+                postCommit.updatedLawsuit.executionTransferId
+              );
+              dbDirty = true;
+            }
+            if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === postCommit.updatedLawsuit.executionTransferId && n.title === '⚖️ Notificación de sentencia y ejecución')) {
+              addNotification(
+                freshDb,
+                postCommit.defendantId,
+                '⚖️ Notificación de sentencia y ejecución',
+                `El Magistrado-Juez ha dictado sentencia y ejecutado el cargo en los Autos ${postCommit.updatedLawsuit.caseNumber} por ${formatNumber(totalAmount)} €.`,
+                'transfer_received',
+                postCommit.updatedLawsuit.executionTransferId
+              );
+              dbDirty = true;
+            }
+          } else {
+            const costsTotal = postCommit.updatedLawsuit.costsPaid || 0;
+            if (!freshDb.notifications.some(n => n.userId === postCommit.plaintiffId && n.relatedOrderId === postCommit.updatedLawsuit.executionTransferId && n.title === '⚖️ Sentencia desestimatoria - condena en costas')) {
+              addNotification(
+                freshDb,
+                postCommit.plaintiffId,
+                '⚖️ Sentencia desestimatoria - condena en costas',
+                `El Magistrado-Juez ha desestimado tu demanda en los Autos ${postCommit.updatedLawsuit.caseNumber} con expresa condena en costas. Se han transferido ${formatNumber(costsTotal)} € de tu cuenta a favor de ${postCommit.defendantName} en concepto de costas procesales.`,
+                'transfer_received',
+                postCommit.updatedLawsuit.executionTransferId
+              );
+              dbDirty = true;
+            }
+            if (!freshDb.notifications.some(n => n.userId === postCommit.defendantId && n.relatedOrderId === postCommit.updatedLawsuit.executionTransferId && n.title === '⚖️ Demanda desestimada - abono de costas')) {
+              addNotification(
+                freshDb,
+                postCommit.defendantId,
+                '⚖️ Demanda desestimada - abono de costas',
+                `La demanda deducida contra tu empresa en los Autos ${postCommit.updatedLawsuit.caseNumber} ha sido desestimada con condena en costas al actor. Se han abonado ${formatNumber(costsTotal)} € en tu cuenta bancaria en concepto de costas procesales (minuta letrada 15% + IVA). ${postCommit.updatedLawsuit.embargoAmount ? 'Asimismo, se han devuelto los fondos embargados cautelarmente a tu cuenta.' : ''}`,
+                'transfer_received',
+                postCommit.updatedLawsuit.executionTransferId
+              );
+              dbDirty = true;
+            }
+          }
+
+          if (dbDirty) {
+            writeDb(freshDb);
+          }
+        }
+      } catch (localSyncErr) {
+        console.error('[Judge Ruling Post-COMMIT db.json Sync Warning]:', localSyncErr);
+      }
+    }
+
+    const { _postCommitData: _ignoredPostCommit, ...publicResult } = (result || {}) as any;
+    return res.json(publicResult);
   } catch (err: any) {
     console.error('[Judge Ruling] Error processing ruling:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al dictar la resolución judicial.' });
@@ -39615,11 +41669,10 @@ async function runAutomatedWorkersCycle(source: 'startup' | 'periodic') {
     return;
   }
   try {
-    const currentDb = readDb();
-    await checkAndProcessAutomatedPayrollAndTaxes(currentDb);
-    await checkAndProcessAutomatedElectricity(currentDb);
-    await checkAndProcessAutomatedTelecom(currentDb);
-    await processStudentAutomaticPayments(currentDb);
+    await checkAndProcessAutomatedPayrollAndTaxes();
+    await checkAndProcessAutomatedElectricity();
+    await checkAndProcessAutomatedTelecom();
+    await processStudentAutomaticPayments();
   } catch (e) {
     console.error(
       `[${source === 'startup' ? 'Startup' : 'Periodic'} Automated Processing Error]`,
