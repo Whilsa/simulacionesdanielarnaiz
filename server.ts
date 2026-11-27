@@ -27554,26 +27554,29 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, r
           );
 
           let dbNavesRes: any = null;
+          await client.query('SAVEPOINT sp_buyer_naves');
           try {
             dbNavesRes = await client.query(
-              `SELECT id, tipo, titulo, direccion, localizacion FROM adquisiciones
+              `SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion FROM adquisiciones
                WHERE alumno_id = $1 AND (
-                 LOWER(COALESCE(tipo, '')) IN ('nave_industrial', 'almacen', 'almacen_logistico', 'industrial') OR
-                 LOWER(COALESCE(titulo, '')) LIKE '%nave%' OR
-                 LOWER(COALESCE(titulo, '')) LIKE '%almacén%' OR
-                 LOWER(COALESCE(titulo, '')) LIKE '%almacen%'
-               ) ORDER BY fecha_adquisicion ASC, id ASC`,
+                 LOWER(COALESCE(inmueble_tipo, '')) IN ('nave_industrial', 'almacen', 'almacen_logistico', 'industrial') OR
+                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%' OR
+                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacén%' OR
+                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacen%'
+               ) ORDER BY fecha_compra ASC, id ASC`,
               [buyerRow.id]
             );
+            await client.query('RELEASE SAVEPOINT sp_buyer_naves');
           } catch (e) {
-            // fallback
+            await client.query('ROLLBACK TO SAVEPOINT sp_buyer_naves');
+            // fallback to local cache if query fails
           }
 
           let realPrimaryNaveId = 'default_nave';
           let realPrimaryNaveTitle = 'Almacén Central / Inmueble del alumno';
           if (dbNavesRes && dbNavesRes.rows && dbNavesRes.rows.length > 0) {
             realPrimaryNaveId = String(dbNavesRes.rows[0].id);
-            realPrimaryNaveTitle = dbNavesRes.rows[0].titulo || dbNavesRes.rows[0].direccion || 'Almacén Principal';
+            realPrimaryNaveTitle = dbNavesRes.rows[0].inmueble_titulo || dbNavesRes.rows[0].ubicacion || 'Almacén Principal';
           } else if (buyerNaves.length > 0) {
             realPrimaryNaveId = String(buyerNaves[0].id);
             realPrimaryNaveTitle = buyerNaves[0].propertyTitle || buyerNaves[0].title || 'Almacén Principal';
