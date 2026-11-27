@@ -18728,6 +18728,36 @@ app.get('/api/student/session-init', async (req, res) => {
     };
 
     // 5. Shared public catalogs
+    const sessionUsersById = new Map<string, { id: string; role: string; level: number; username?: string }>();
+    sessionUsersById.set(canonicalUser.id, {
+      id: canonicalUser.id,
+      role: canonicalUser.role,
+      level: Number(canonicalUser.level || 1),
+      username: canonicalUser.username
+    });
+    for (const classmate of classmates) {
+      sessionUsersById.set(classmate.id, {
+        id: classmate.id,
+        role: 'student',
+        level: Number(classmate.level || 1),
+        username: classmate.username
+      });
+    }
+    for (const u of (db.users || [])) {
+      if (!sessionUsersById.has(u.id)) {
+        sessionUsersById.set(u.id, {
+          id: u.id,
+          role: u.role,
+          level: Number(u.level || 1),
+          username: u.username
+        });
+      }
+    }
+    const visibleCompanyProfiles = (db.companyProfiles || []).filter(p => {
+      const targetUser = sessionUsersById.get(p.studentId) || (p.level ? { id: p.studentId, role: 'student', level: Number(p.level) } : null);
+      return canViewCompanyProfile(canonicalUser, targetUser);
+    });
+
     const catalogAnns = enrichAnnouncementsWithSellerMetadata(
       db.rawMaterialAnnouncements || [],
       db.purchasedVehicles || [],
@@ -18738,7 +18768,7 @@ app.get('/api/student/session-init', async (req, res) => {
       properties: db.properties || [],
       jobListings: (db.jobListings || []).filter(j => j.status === 'disponible'),
       rawMaterialAnnouncements: catalogAnns,
-      companyProfiles: db.companyProfiles || [],
+      companyProfiles: visibleCompanyProfiles,
       screwdriverListings: canonicalUser.level === 2 ? (db.teacherScrewdriverListings || []) : undefined
     };
 
@@ -32049,6 +32079,92 @@ function isMarketTeacherIdentity(u?: { id?: string; role?: string; username?: st
   );
 }
 
+function canViewCompanyProfile(
+  viewer?: { id?: string; role?: string; username?: string; level?: number | string } | null,
+  target?: { id?: string; studentId?: string; role?: string; username?: string; level?: number | string } | null
+): boolean {
+  if (!viewer || !target) return false;
+  if (isMarketTeacherIdentity(viewer)) return true;
+
+  const viewerId = viewer.id ? String(viewer.id) : '';
+  const targetId = target.studentId ? String(target.studentId) : (target.id ? String(target.id) : '');
+  if (viewerId && targetId && viewerId === targetId) return true;
+
+  if (isMarketTeacherIdentity(target)) return false;
+
+  const viewerLevel = Number(viewer.level || 1);
+  const targetLevel = Number(target.level || 1);
+
+  if (viewerLevel === 1) return targetLevel === 1 || targetLevel === 2;
+  if (viewerLevel === 2) return targetLevel === 1 || targetLevel === 2 || targetLevel === 3;
+  if (viewerLevel === 3) return targetLevel === 2 || targetLevel === 3;
+  return false;
+}
+
+function canContactMarketUsers(
+  userA?: { id?: string; role?: string; username?: string; level?: number | string } | null,
+  userB?: { id?: string; role?: string; username?: string; level?: number | string } | null
+): { allowed: boolean; reason?: string } {
+  if (!userA || !userB) {
+    return { allowed: false, reason: 'No se pudo verificar la identidad de los usuarios.' };
+  }
+
+  const idA = userA.id ? String(userA.id) : '';
+  const idB = userB.id ? String(userB.id) : '';
+  const isTeacherA = isMarketTeacherIdentity(userA);
+  const isTeacherB = isMarketTeacherIdentity(userB);
+
+  if (idA && idB && idA === idB && !isTeacherA) {
+    return { allowed: false, reason: 'Un alumno no puede iniciar contacto ni enviarse mensajes a su propia empresa.' };
+  }
+
+  if (isTeacherA || isTeacherB) {
+    if (idA && idB && idA === idB) {
+      return { allowed: false, reason: 'El profesor no puede contactar consigo mismo.' };
+    }
+    return { allowed: true };
+  }
+
+  const levelA = Number(userA.level || 1);
+  const levelB = Number(userB.level || 1);
+  const minLevel = Math.min(levelA, levelB);
+  const maxLevel = Math.max(levelA, levelB);
+
+  if (
+    (minLevel === 1 && maxLevel === 1) ||
+    (minLevel === 1 && maxLevel === 2) ||
+    (minLevel === 2 && maxLevel === 3)
+  ) {
+    return { allowed: true };
+  }
+
+  if (levelA === 2 && levelB === 2) {
+    return {
+      allowed: false,
+      reason: 'Las empresas de Nivel 2 pueden consultar sus perfiles, pero no está permitido contactar ni iniciar mensajería directa entre empresas de Nivel 2.'
+    };
+  }
+
+  if (levelA === 3 && levelB === 3) {
+    return {
+      allowed: false,
+      reason: 'Las empresas de Nivel 3 pueden consultar sus perfiles, pero no está permitido contactar ni iniciar mensajería directa entre empresas de Nivel 3.'
+    };
+  }
+
+  if (minLevel === 1 && maxLevel === 3) {
+    return {
+      allowed: false,
+      reason: 'Las empresas de Nivel 1 y Nivel 3 no tienen permiso para contactar ni enviarse mensajes directos entre sí.'
+    };
+  }
+
+  return {
+    allowed: false,
+    reason: 'No está permitido contactar ni iniciar mensajería directa entre estos niveles de empresa.'
+  };
+}
+
 function isBlockedL2ToL2Contact(
   userA?: { id?: string; role?: string; username?: string; level?: number | string } | null,
   userB?: { id?: string; role?: string; username?: string; level?: number | string } | null
@@ -33091,18 +33207,10 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
   }
 
   let profiles = db.companyProfiles;
-  if (viewer && viewer.role !== 'teacher') {
+  if (authUser.role !== 'teacher' || (viewer && viewer.role !== 'teacher')) {
     profiles = profiles.filter(p => {
-      // Authoring student always sees their own profile card
-      if (p.studentId === viewer.id) return true;
       const seller = usersById.get(p.studentId) || (p.level ? { id: p.studentId, role: 'student', level: Number(p.level) } : null);
-      if (!seller) return false;
-      // Level 2 students can view published profiles of other Level 2 companies (read-only, without contact permission)
-      if (Number(viewer.level || 1) === 2 && seller.role !== 'teacher' && Number(seller.level || 1) === 2) {
-        return true;
-      }
-      // Keep existing visibility rules for all other levels unchanged via canTradeUsers
-      return canTradeUsers(viewer, seller).allowed;
+      return canViewCompanyProfile(viewer, seller);
     });
   }
 
@@ -33238,9 +33346,10 @@ app.post('/api/market/contact-partner', requireAuth, async (req, res) => {
     return res.status(404).json({ error: 'Usuario o empresa no encontrada.' });
   }
 
-  if (isBlockedL2ToL2Contact(requester, partner)) {
+  const contactCheck = canContactMarketUsers(requester, partner);
+  if (!contactCheck.allowed) {
     return res.status(403).json({
-      error: 'Las empresas de Nivel 2 pueden consultar sus perfiles, pero no está permitido contactar ni iniciar mensajería directa entre empresas de Nivel 2.'
+      error: contactCheck.reason || 'No está permitido contactar con esta empresa según las reglas del mercado.'
     });
   }
 
@@ -35195,6 +35304,7 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
       const partners = usersList
         .filter(u => u.id !== currentUser.id)
         .filter(u => {
+          if (!canContactMarketUsers(currentUser, u).allowed) return false;
           if (currentUser.role === 'teacher') return true;
           return contactedPartnerIds.has(u.id);
         })
@@ -35285,6 +35395,7 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
   const partners = db.users
     .filter(u => u.id !== currentUser.id)
     .filter(u => {
+      if (!canContactMarketUsers(currentUser, u).allowed) return false;
       if (currentUser.role === 'teacher') return true;
       return contactedPartnerIds.has(u.id);
     })
@@ -35513,6 +35624,21 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
     return res.json({ messages: [] });
   }
 
+  {
+    const dbForContactCheck = readDb();
+    const viewerUser = await resolveMarketUserRecord(dbForContactCheck, userId);
+    const partnerUser = await resolveMarketUserRecord(dbForContactCheck, partnerId);
+    if (!viewerUser || !partnerUser) {
+      return res.status(404).json({ error: 'Usuario o interlocutor no encontrado.' });
+    }
+    const contactCheck = canContactMarketUsers(viewerUser, partnerUser);
+    if (!contactCheck.allowed) {
+      return res.status(403).json({
+        error: contactCheck.reason || 'Acceso denegado: no tienes permiso para consultar esta conversación.'
+      });
+    }
+  }
+
   if (dbPool) {
     try {
       const qRes = await safeDbQuery(
@@ -35719,9 +35845,10 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
 
   if (!sender || !recipient) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
-  if (isBlockedL2ToL2Contact(sender, recipient)) {
+  const contactCheck = canContactMarketUsers(sender, recipient);
+  if (!contactCheck.allowed) {
     return res.status(403).json({
-      error: 'No está permitido contactar ni enviar mensajes directos entre empresas de Nivel 2.'
+      error: contactCheck.reason || 'No está permitido contactar ni enviar mensajes directos con este usuario.'
     });
   }
 
@@ -35797,9 +35924,10 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     return res.status(404).json({ error: 'Usuario o empresa no encontrada.' });
   }
 
-  if (isBlockedL2ToL2Contact(sender, recipient)) {
+  const contactCheck = canContactMarketUsers(sender, recipient);
+  if (!contactCheck.allowed) {
     return res.status(403).json({
-      error: 'No está permitido contactar ni emitir facturas por mensajería entre empresas de Nivel 2.'
+      error: contactCheck.reason || 'No está permitido contactar ni emitir facturas por mensajería con este usuario.'
     });
   }
 
@@ -36096,10 +36224,13 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
     const dbCheck = readDb();
     const senderMeta = await resolveMarketUserRecord(dbCheck, String(senderId));
     const recipientMeta = await resolveMarketUserRecord(dbCheck, String(recipientId));
-    if (isBlockedL2ToL2Contact(senderMeta, recipientMeta)) {
-      return res.status(403).json({
-        error: 'No está permitido contactar ni emitir pagarés por mensajería entre empresas de Nivel 2.'
-      });
+    if (senderMeta && recipientMeta) {
+      const contactCheck = canContactMarketUsers(senderMeta, recipientMeta);
+      if (!contactCheck.allowed) {
+        return res.status(403).json({
+          error: contactCheck.reason || 'No está permitido contactar ni emitir pagarés por mensajería con este usuario.'
+        });
+      }
     }
   }
 
@@ -36155,17 +36286,36 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
           const localDb = readDb();
           if (!senderUser) {
             const u = localDb.users?.find(x => x.id === senderId);
-            if (u) senderUser = { id: u.id, alumno: u.name, account_number: u.accountNumber, level: u.level };
+            if (u) senderUser = { id: u.id, alumno: u.name, usuario: u.username, role: u.role, account_number: u.accountNumber, level: u.level };
           }
           if (!recipientUser) {
             const u = localDb.users?.find(x => x.id === recipientId);
-            if (u) recipientUser = { id: u.id, alumno: u.name, account_number: u.accountNumber, level: u.level };
+            if (u) recipientUser = { id: u.id, alumno: u.name, usuario: u.username, role: u.role, account_number: u.accountNumber, level: u.level };
           }
         }
 
         if (!senderUser || !recipientUser) {
           const err: any = new Error('Usuario o empresa no encontrada.');
           err.statusCode = 404;
+          throw err;
+        }
+
+        const txSenderObj = {
+          id: String(senderUser.id),
+          role: String(senderUser.role || '') === 'teacher' || String(senderUser.id) === 'profesor-1' || String(senderUser.usuario || '').toLowerCase() === 'pupdaniel' ? 'teacher' : 'student',
+          username: String(senderUser.usuario || ''),
+          level: Number(senderUser.level || 1)
+        };
+        const txRecipientObj = {
+          id: String(recipientUser.id),
+          role: String(recipientUser.role || '') === 'teacher' || String(recipientUser.id) === 'profesor-1' || String(recipientUser.usuario || '').toLowerCase() === 'pupdaniel' ? 'teacher' : 'student',
+          username: String(recipientUser.usuario || ''),
+          level: Number(recipientUser.level || 1)
+        };
+        const txContactCheck = canContactMarketUsers(txSenderObj, txRecipientObj);
+        if (!txContactCheck.allowed) {
+          const err: any = new Error(txContactCheck.reason || 'No está permitido contactar ni emitir pagarés por mensajería con este usuario.');
+          err.statusCode = 403;
           throw err;
         }
 
@@ -36346,6 +36496,13 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
       if (!sender || !recipient) {
         const err: any = new Error('Usuario o empresa no encontrada.');
         err.statusCode = 404;
+        throw err;
+      }
+
+      const memContactCheck = canContactMarketUsers(sender, recipient);
+      if (!memContactCheck.allowed) {
+        const err: any = new Error(memContactCheck.reason || 'No está permitido contactar ni emitir pagarés por mensajería con este usuario.');
+        err.statusCode = 403;
         throw err;
       }
 

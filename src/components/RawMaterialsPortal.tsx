@@ -144,6 +144,74 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const studentLevel = currentUser.level || 1;
   const isLevel1 = studentLevel === 1;
 
+  const isTargetTeacherUser = (target?: { id?: string; studentId?: string; role?: string; username?: string } | null): boolean => {
+    if (!target) return false;
+    const tId = target.studentId || target.id;
+    return (
+      tId === 'profesor-1' ||
+      tId === 'proveedor-materia-prima' ||
+      target.role === 'teacher' ||
+      String(target.username || '').toLowerCase() === 'pupdaniel'
+    );
+  };
+
+  const getMarketContactPermission = (
+    target?: { id?: string; studentId?: string; role?: string; username?: string; level?: number | string } | null
+  ): { allowed: boolean; reason?: string } => {
+    if (!target) {
+      return { allowed: false, reason: 'No se pudo verificar la empresa destinataria.' };
+    }
+    const targetId = target.studentId || target.id;
+    if (targetId && targetId === currentUser.id && !isTeacher) {
+      return { allowed: false, reason: 'No puedes iniciar contacto ni enviarte mensajes a tu propia empresa.' };
+    }
+    if (isTeacher || isTargetTeacherUser(target)) {
+      if (targetId && targetId === currentUser.id) {
+        return { allowed: false, reason: 'No puedes iniciar contacto contigo mismo.' };
+      }
+      return { allowed: true };
+    }
+
+    const myLevel = Number(studentLevel || 1);
+    const targetLevel = Number(target.level || 1);
+    const minLevel = Math.min(myLevel, targetLevel);
+    const maxLevel = Math.max(myLevel, targetLevel);
+
+    if (
+      (minLevel === 1 && maxLevel === 1) ||
+      (minLevel === 1 && maxLevel === 2) ||
+      (minLevel === 2 && maxLevel === 3)
+    ) {
+      return { allowed: true };
+    }
+
+    if (myLevel === 2 && targetLevel === 2) {
+      return {
+        allowed: false,
+        reason: 'Las empresas de Nivel 2 pueden consultar sus perfiles, pero no está permitido contactar ni enviarse mensajes o documentos entre sí.'
+      };
+    }
+
+    if (myLevel === 3 && targetLevel === 3) {
+      return {
+        allowed: false,
+        reason: 'Las empresas de Nivel 3 pueden consultar sus perfiles, pero no está permitido contactar ni enviarse mensajes o documentos entre sí.'
+      };
+    }
+
+    if (minLevel === 1 && maxLevel === 3) {
+      return {
+        allowed: false,
+        reason: 'Las empresas de Nivel 1 y Nivel 3 no tienen permiso para contactar ni enviarse mensajes directos entre sí.'
+      };
+    }
+
+    return {
+      allowed: false,
+      reason: 'No está permitido contactar con esta empresa según las reglas del mercado.'
+    };
+  };
+
   const { sessionData, refreshSession } = useStudentSession();
 
   const [announcements, setAnnouncements] = useState<RawMaterialAnnouncement[]>([]);
@@ -509,13 +577,25 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   };
 
   const handleContactCompany = async (targetStudentId: string) => {
-    const targetProfile = companyProfiles.find(p => p.studentId === targetStudentId);
-    if (!isTeacher && studentLevel === 2 && targetStudentId !== currentUser.id && Number(targetProfile?.level) === 2) {
+    if (targetStudentId === currentUser.id) {
       setMsg({
         type: 'error',
-        text: 'Las empresas de Nivel 2 pueden consultar sus perfiles, pero no pueden contactar entre sí.'
+        text: 'No puedes iniciar contacto contigo mismo.'
       });
       return;
+    }
+    const targetProfile = companyProfiles.find(p => p.studentId === targetStudentId);
+    const targetPartner = tradingPartners.find(p => p.id === targetStudentId);
+    const contactTarget = targetPartner || (targetProfile ? { id: targetProfile.studentId, studentId: targetProfile.studentId, role: 'student', level: targetProfile.level } : null);
+    if (contactTarget) {
+      const contactPerm = getMarketContactPermission(contactTarget);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No tienes permiso para contactar con esta empresa.'
+        });
+        return;
+      }
     }
     try {
       const res = await authFetch('/api/market/contact-partner', {
@@ -525,7 +605,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           userId: currentUser.id,
           partnerId: targetStudentId
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
         setMsg({
@@ -715,7 +795,11 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setIsRefreshingMessages(true);
     try {
       const promises: Promise<any>[] = [fetchTradingPartners({ force: true })];
-      if (selectedPartnerId) {
+      const currentSelectedObj = tradingPartners.find(p => p.id === selectedPartnerId);
+      const canFetchSelectedChat = Boolean(selectedPartnerId) &&
+        selectedPartnerId !== currentUser.id &&
+        (!currentSelectedObj || getMarketContactPermission(currentSelectedObj).allowed);
+      if (canFetchSelectedChat) {
         promises.push(fetchChatMessages(selectedPartnerId, false, true));
       }
       await Promise.all(promises);
@@ -749,20 +833,36 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   // Carga de la conversación al seleccionar o cambiar de interlocutor (sin polling periódico)
   useEffect(() => {
     if (activeMainTab === 'mensajeria' && selectedPartnerId) {
+      const partnerObj = tradingPartners.find(p => p.id === selectedPartnerId);
+      const perm = selectedPartnerId === currentUser.id
+        ? { allowed: false, reason: 'No puedes consultar una conversación contigo mismo.' }
+        : (partnerObj ? getMarketContactPermission(partnerObj) : { allowed: true });
+      if (!perm.allowed) {
+        setChatMessages([]);
+        setChatError(null);
+        return;
+      }
       fetchChatMessages(selectedPartnerId, true).catch(() => {});
     }
-  }, [activeMainTab, selectedPartnerId]);
+  }, [activeMainTab, selectedPartnerId, tradingPartners]);
 
   const handleSendMessage = async () => {
     const trimmed = chatInputText.trim();
     if (isSendingMessage || !selectedPartnerId || !trimmed) return;
-    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
-    if (!isTeacher && studentLevel === 2 && selectedPartner && selectedPartner.role !== 'teacher' && Number(selectedPartner.level) === 2) {
-      setMsg({
-        type: 'error',
-        text: 'No está permitido enviar mensajes directos entre empresas de Nivel 2.'
-      });
+    if (selectedPartnerId === currentUser.id) {
+      setMsg({ type: 'error', text: 'No puedes enviarte mensajes a tu propia empresa.' });
       return;
+    }
+    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
+    if (selectedPartner) {
+      const contactPerm = getMarketContactPermission(selectedPartner);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No está permitido enviar mensajes directos a esta empresa.'
+        });
+        return;
+      }
     }
 
     const targetPartnerId = selectedPartnerId;
@@ -776,7 +876,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           recipientId: targetPartnerId,
           content: trimmed
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         setChatInputText('');
@@ -805,13 +905,20 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   };
 
   const handleOpenManualInvoiceModal = () => {
-    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
-    if (!isTeacher && studentLevel === 2 && selectedPartner && selectedPartner.role !== 'teacher' && Number(selectedPartner.level) === 2) {
-      setMsg({
-        type: 'error',
-        text: 'No está permitido emitir facturas por mensajería entre empresas de Nivel 2.'
-      });
+    if (selectedPartnerId === currentUser.id) {
+      setMsg({ type: 'error', text: 'No puedes emitirte facturas a tu propia empresa.' });
       return;
+    }
+    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
+    if (selectedPartner) {
+      const contactPerm = getMarketContactPermission(selectedPartner);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No está permitido emitir facturas por mensajería a esta empresa.'
+        });
+        return;
+      }
     }
     setManualInvoiceConcept('Suministro de productos/servicios comerciales');
     setManualInvoiceItems([{ title: 'Productos / Servicios Comerciales', quantity: 1, unitPrice: 100 }]);
@@ -848,13 +955,20 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       setMsg({ type: 'error', text: 'Selecciona un destinatario de la lista en la conversación.' });
       return;
     }
-    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
-    if (!isTeacher && studentLevel === 2 && selectedPartner && selectedPartner.role !== 'teacher' && Number(selectedPartner.level) === 2) {
-      setMsg({
-        type: 'error',
-        text: 'No está permitido emitir facturas por mensajería entre empresas de Nivel 2.'
-      });
+    if (selectedPartnerId === currentUser.id) {
+      setMsg({ type: 'error', text: 'No puedes emitirte facturas a tu propia empresa.' });
       return;
+    }
+    const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
+    if (selectedPartner) {
+      const contactPerm = getMarketContactPermission(selectedPartner);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No está permitido emitir facturas por mensajería a esta empresa.'
+        });
+        return;
+      }
     }
 
     setIsSubmittingManualInvoice(true);
@@ -872,7 +986,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           insuranceFee: Number(manualInvoiceInsurance) || 0,
           orderId: manualInvoiceSelectedOrderId || undefined
         })
-      });
+      }, currentUser.sessionToken);
 
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -893,13 +1007,20 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   };
 
   const handleOpenPromissoryNoteModal = () => {
-    const partner = tradingPartners.find(p => p.id === selectedPartnerId);
-    if (!isTeacher && studentLevel === 2 && partner && partner.role !== 'teacher' && Number(partner.level) === 2) {
-      setMsg({
-        type: 'error',
-        text: 'No está permitido emitir pagarés por mensajería entre empresas de Nivel 2.'
-      });
+    if (selectedPartnerId === currentUser.id) {
+      setMsg({ type: 'error', text: 'No puedes emitir pagarés a tu propia empresa.' });
       return;
+    }
+    const partner = tradingPartners.find(p => p.id === selectedPartnerId);
+    if (partner) {
+      const contactPerm = getMarketContactPermission(partner);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No está permitido emitir pagarés por mensajería a esta empresa.'
+        });
+        return;
+      }
     }
     const defaultDays = 30;
     const targetDueDate = new Date(Date.now() + defaultDays * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
@@ -929,13 +1050,20 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       setMsg({ type: 'error', text: 'Selecciona una empresa destinataria en la conversación.' });
       return;
     }
-    const partner = tradingPartners.find(p => p.id === selectedPartnerId);
-    if (!isTeacher && studentLevel === 2 && partner && partner.role !== 'teacher' && Number(partner.level) === 2) {
-      setMsg({
-        type: 'error',
-        text: 'No está permitido firmar ni enviar pagarés entre empresas de Nivel 2.'
-      });
+    if (selectedPartnerId === currentUser.id) {
+      setMsg({ type: 'error', text: 'No puedes firmar ni emitir pagarés a tu propia empresa.' });
       return;
+    }
+    const partner = tradingPartners.find(p => p.id === selectedPartnerId);
+    if (partner) {
+      const contactPerm = getMarketContactPermission(partner);
+      if (!contactPerm.allowed) {
+        setMsg({
+          type: 'error',
+          text: contactPerm.reason || 'No está permitido firmar ni enviar pagarés a esta empresa.'
+        });
+        return;
+      }
     }
 
     const numAmt = Number(promissoryAmount);
@@ -967,7 +1095,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           issuerNif: promissoryIssuerNif,
           beneficiaryNif: promissoryBeneficiaryNif
         })
-      });
+      }, currentUser.sessionToken);
 
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -3457,7 +3585,13 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {companyProfiles.map((p) => {
                 const isMe = p.studentId === currentUser.id;
+                const contactPerm = getMarketContactPermission({
+                  studentId: p.studentId,
+                  role: 'student',
+                  level: p.level
+                });
                 const isL2PeerReadOnly = !isTeacher && studentLevel === 2 && !isMe && Number(p.level) === 2;
+                const isL3PeerReadOnly = !isTeacher && studentLevel === 3 && !isMe && Number(p.level) === 3;
                 const levelLabels: Record<number, string> = {
                   1: 'Nivel 1 • Empresa Fabricante',
                   2: 'Nivel 2 • Distribuidora Mayorista',
@@ -3552,10 +3686,16 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
-                      ) : isL2PeerReadOnly ? (
+                      ) : !contactPerm.allowed ? (
                         <div className="w-full py-2.5 px-3 rounded-xl bg-slate-950/80 border border-slate-800 text-slate-400 text-[11px] font-medium flex items-center justify-center gap-1.5 text-center">
                           <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          <span>Solo consulta de perfil · Contacto bloqueado (Nivel 2)</span>
+                          <span>
+                            {isL2PeerReadOnly
+                              ? 'Solo consulta de perfil · Contacto bloqueado (Nivel 2)'
+                              : isL3PeerReadOnly
+                              ? 'Solo consulta de perfil · Contacto bloqueado (Nivel 3)'
+                              : 'Solo consulta de perfil · Contacto no permitido'}
+                          </span>
                         </div>
                       ) : (
                         <button
@@ -4088,7 +4228,12 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
           {(() => {
             const selectedPartner = tradingPartners.find(p => p.id === selectedPartnerId);
-            const isBlockedL2Partner = !isTeacher && studentLevel === 2 && Boolean(selectedPartner) && selectedPartner?.role !== 'teacher' && Number(selectedPartner?.level) === 2;
+            const selectedPartnerContactPerm = selectedPartner
+              ? getMarketContactPermission(selectedPartner)
+              : (selectedPartnerId === currentUser.id
+                ? { allowed: false, reason: 'No puedes iniciar contacto contigo mismo.' }
+                : { allowed: true });
+            const isBlockedContactPartner = !selectedPartnerContactPerm.allowed;
             return (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 min-h-[480px]">
                 {/* Left: Trading Partners List */}
@@ -4130,6 +4275,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                       {tradingPartners.map((p) => {
                         const isSelected = selectedPartnerId === p.id;
                         const unread = Number(p.unreadCount) || 0;
+                        const partnerContactAllowed = getMarketContactPermission(p).allowed;
                         return (
                           <button
                             key={p.id}
@@ -4141,7 +4287,9 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                                 );
                               }
                               if (selectedPartnerId === p.id) {
-                                fetchChatMessages(p.id, true, true).catch(() => {});
+                                if (partnerContactAllowed) {
+                                  fetchChatMessages(p.id, true, true).catch(() => {});
+                                }
                               } else {
                                 setSelectedPartnerId(p.id);
                               }
@@ -4646,11 +4794,11 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                   </div>
 
                   {/* Input Form */}
-                  {isBlockedL2Partner ? (
+                  {isBlockedContactPartner ? (
                     <div className="pt-3 border-t border-slate-800">
                       <div className="w-full py-2.5 px-4 rounded-xl bg-slate-900/90 border border-amber-500/30 text-amber-200/90 text-xs font-medium flex items-center justify-center gap-2 text-center">
                         <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-                        <span>Historial en solo lectura: las empresas de Nivel 2 no pueden enviarse mensajes ni emitir documentos entre sí.</span>
+                        <span>{selectedPartnerContactPerm.reason || 'Contacto bloqueado: no está permitido enviarse mensajes ni emitir documentos entre estas empresas.'}</span>
                       </div>
                     </div>
                   ) : (
