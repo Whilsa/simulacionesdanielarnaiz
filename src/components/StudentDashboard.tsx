@@ -22,9 +22,10 @@ interface StudentDashboardProps {
   currentUser: User;
   onLogout: () => void;
   onBackToHub?: () => void;
+  onOpenFinishedScrewdrivers?: () => void;
 }
 
-export default function StudentDashboard({ currentUser, onLogout, onBackToHub }: StudentDashboardProps) {
+export default function StudentDashboard({ currentUser, onLogout, onBackToHub, onOpenFinishedScrewdrivers }: StudentDashboardProps) {
   const { sessionData, isLoaded, isLoading: isSessionLoading, error: sessionError, refreshSession } = useStudentSession();
 
   const [balance, setBalance] = useState(sessionData?.user?.balance ?? currentUser.balance);
