@@ -17,7 +17,6 @@ import {
 } from '../lib/spanishDistances.js';
 import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
 import StudentFinishedScrewdriversSection from './StudentFinishedScrewdriversSection.js';
-import TeacherScrewdriverListingsManagement from './TeacherScrewdriverListingsManagement.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
 import {
@@ -76,7 +75,7 @@ import {
 
 interface RawMaterialsPortalProps {
   currentUser: User;
-  initialTab?: 'catalogo' | 'mensajeria' | 'facturacion' | 'destornilladores_terminados';
+  initialTab?: 'catalogo' | 'mensajeria' | 'facturacion';
   onRefreshUser?: () => void;
   onUserBalanceUpdated?: (newBalance: number) => void;
 }
@@ -320,7 +319,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const [showLevelRestrictionModal, setShowLevelRestrictionModal] = useState(false);
 
   // Main Mercado Cards Tabs State
-  const [activeMainTab, setActiveMainTab] = useState<'catalogo' | 'mensajeria' | 'facturacion' | 'destornilladores_terminados'>(initialTab || 'catalogo');
+  const [activeMainTab, setActiveMainTab] = useState<'catalogo' | 'mensajeria' | 'facturacion'>(initialTab || 'catalogo');
 
   useEffect(() => {
     if (initialTab) {
@@ -2581,17 +2580,12 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       };
     }
 
-    if (studentLevel === 3 && (ann.isDesTornillo || sLevel === 3)) {
+    if (ann.isDesTornillo || sLevel === 3) {
       return {
         allowed: false,
-        reason: 'Las empresas de Nivel 3 pueden consultar los anuncios de otras empresas de Nivel 3, pero no pueden comprarles.'
-      };
-    }
-
-    if (ann.isDesTornillo) {
-      return {
-        allowed: false,
-        reason: 'Sección "El Des-Tornillo": Solo el Profesor puede comprar anuncios de esta sección.'
+        reason: studentLevel === 3
+          ? 'Las empresas de Nivel 3 pueden consultar los anuncios de otras empresas de Nivel 3, pero no pueden comprarles.'
+          : 'Sección "El Des-Tornillo": Los anuncios publicados por empresas de Nivel 3 no pueden ser comprados por alumnos; solo el Profesor puede comprarlos.'
       };
     }
 
@@ -3461,18 +3455,6 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         </button>
 
         <button
-          onClick={() => setActiveMainTab('destornilladores_terminados')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-            activeMainTab === 'destornilladores_terminados'
-              ? 'bg-emerald-500 text-slate-950 shadow-md'
-              : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
-          }`}
-        >
-          <Store className="w-4 h-4" />
-          <span>{currentUser.role === 'teacher' ? 'Gestión de destornilladores terminados' : 'Compra de destornilladores terminados (Nivel 2)'}</span>
-        </button>
-
-        <button
           onClick={() => setActiveMainTab('facturacion')}
           className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
             activeMainTab === 'facturacion'
@@ -3484,19 +3466,6 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
           <span>Facturas ({orders.filter(isOfficialCommercialInvoice).length})</span>
         </button>
       </div>
-
-      {/* TAB: COMPRA / GESTIÓN DE DESTORNILLADORES TERMINADOS */}
-      {activeMainTab === 'destornilladores_terminados' && (
-        currentUser.role === 'teacher' ? (
-          <TeacherScrewdriverListingsManagement currentUser={currentUser} />
-        ) : (
-          <StudentFinishedScrewdriversSection
-            currentUser={currentUser}
-            onRefreshUser={onRefreshUser}
-            onUserBalanceUpdated={onUserBalanceUpdated}
-          />
-        )
-      )}
 
       {/* 1. TAB: CATALOGO / PERFILES DE EMPRESA Y MERCADO */}
       {activeMainTab === 'catalogo' && (
@@ -3715,7 +3684,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         </div>
 
         {/* SECTION 2: SUMINISTRO OFICIAL Y OFERTAS DE MATERIA PRIMA */}
-        {announcements.length > 0 && (
+        {(announcements.length > 0 || (!isTeacher && studentLevel === 2)) && (
           <div className="space-y-4 pt-4 border-t border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
@@ -3800,21 +3769,33 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         </div>
 
         {/* Catalog Grid with Sections */}
-        {filteredAnnouncements.length === 0 ? (
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-3">
-            <Package className="w-12 h-12 text-slate-600 mx-auto" />
-            <p className="text-sm text-slate-400 font-medium">No se encontraron anuncios con los filtros seleccionados.</p>
-            <button
-              onClick={() => { setMercadoFilter('comprables'); setSearchTerm(''); }}
-              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white rounded-xl border border-slate-700"
-            >
-              Restablecer Filtros
-            </button>
-          </div>
-        ) : (() => {
-          const officialAnnouncements = filteredAnnouncements.filter(a => !a.isDesTornillo && (a.sellerLevel === 'official' || a.sellerId === 'proveedor-materia-prima'));
-          const desTornilloAnnouncements = filteredAnnouncements.filter(a => a.isDesTornillo === true);
-          const studentAnnouncements = filteredAnnouncements.filter(a => !a.isDesTornillo && a.sellerLevel !== 'official' && a.sellerId !== 'proveedor-materia-prima');
+        {(() => {
+          const showTeacherScrewdriversInDesTornillo =
+            !isTeacher &&
+            studentLevel === 2 &&
+            mercadoFilter !== 'mis_anuncios' &&
+            mercadoFilter !== 'materia_prima';
+
+          if (filteredAnnouncements.length === 0 && !showTeacherScrewdriversInDesTornillo) {
+            return (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-3">
+                <Package className="w-12 h-12 text-slate-600 mx-auto" />
+                <p className="text-sm text-slate-400 font-medium">No se encontraron anuncios con los filtros seleccionados.</p>
+                <button
+                  onClick={() => { setMercadoFilter('comprables'); setSearchTerm(''); }}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white rounded-xl border border-slate-700"
+                >
+                  Restablecer Filtros
+                </button>
+              </div>
+            );
+          }
+
+          const isDesTornilloCompanyAnn = (a: RawMaterialAnnouncement) =>
+            a.isDesTornillo === true || (a.sellerLevel !== 'official' && Number(a.sellerLevel) === 3);
+          const officialAnnouncements = filteredAnnouncements.filter(a => !isDesTornilloCompanyAnn(a) && (a.sellerLevel === 'official' || a.sellerId === 'proveedor-materia-prima'));
+          const desTornilloAnnouncements = filteredAnnouncements.filter(isDesTornilloCompanyAnn);
+          const studentAnnouncements = filteredAnnouncements.filter(a => !isDesTornilloCompanyAnn(a) && a.sellerLevel !== 'official' && a.sellerId !== 'proveedor-materia-prima');
 
           const renderCard = (ann: RawMaterialAnnouncement) => {
             const inCartItem = cart.find(item => item.announcement.id === ann.id);
@@ -3844,10 +3825,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                 <div className="space-y-3">
                   {/* Top Badges */}
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    {ann.isDesTornillo ? (
+                    {isDesTornilloCompanyAnn(ann) ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border bg-amber-500/20 text-amber-300 border-amber-500/40">
                         <Wrench className="w-3 h-3 text-amber-400" />
-                        El Des-Tornillo
+                        Anuncio de empresa Nivel 3
                       </span>
                     ) : (
                       <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border ${
@@ -4142,10 +4123,9 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                     <div>
                       <h3 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
                         <span>El Des-Tornillo</span>
-                        <span className="bg-amber-400 text-slate-950 text-[10px] font-black px-2 py-0.5 rounded-full">Nivel 3</span>
                       </h3>
                       <p className="text-xs text-slate-300 mt-0.5">
-                        Anuncios de productos finales publicados por alumnos de Nivel 3.
+                        Sección de destornilladores terminados que reúne los anuncios del profesor (para Nivel 2) y los anuncios publicados por empresas de Nivel 3.
                       </p>
                     </div>
                   </div>
@@ -4174,11 +4154,24 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                   </div>
                 )}
 
+                {showTeacherScrewdriversInDesTornillo && (
+                  <StudentFinishedScrewdriversSection
+                    currentUser={currentUser}
+                    onRefreshUser={onRefreshUser}
+                    onUserBalanceUpdated={onUserBalanceUpdated}
+                    embeddedInDesTornillo={true}
+                    searchTerm={searchTerm}
+                    onPurchaseSuccess={() => fetchData(true)}
+                  />
+                )}
+
                 {desTornilloAnnouncements.length === 0 ? (
-                  <div className="bg-slate-900/50 border border-slate-800/80 rounded-2xl p-6 text-center space-y-2">
-                    <Wrench className="w-8 h-8 text-slate-600 mx-auto" />
-                    <p className="text-xs text-slate-400">No hay publicaciones en la sección El Des-Tornillo en este momento.</p>
-                  </div>
+                  !showTeacherScrewdriversInDesTornillo && (
+                    <div className="bg-slate-900/50 border border-slate-800/80 rounded-2xl p-6 text-center space-y-2">
+                      <Wrench className="w-8 h-8 text-slate-600 mx-auto" />
+                      <p className="text-xs text-slate-400">No hay publicaciones en la sección El Des-Tornillo en este momento.</p>
+                    </div>
+                  )
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
                     {desTornilloAnnouncements.map(renderCard)}

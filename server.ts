@@ -25987,7 +25987,9 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
     const finalSellerMun = sellerMunicipality || (userWh ? userWh.municipality : ((user as any)?.municipality || (user as any)?.city || ''));
     const finalSellerProv = sellerProvince || (userWh ? userWh.province : ((user as any)?.province || (user as any)?.provincia || ''));
 
-    const isDesTornilloVal = authUser.role !== 'teacher' ? Boolean(rawIsDesTornillo || (user && user.level === 3)) : (!!rawIsDesTornillo || (user && user.level === 3));
+    const isDesTornilloVal = authUser.role !== 'teacher'
+      ? Boolean(rawIsDesTornillo || (user && Number(user.level) === 3))
+      : Boolean(rawIsDesTornillo || (user && user.role !== 'teacher' && Number(user.level) === 3));
 
     let finalMaterialType = materialType || 'hierro';
     let annStockValue: number | 'ilimitado' = stock !== undefined ? stock : 'ilimitado';
@@ -26118,7 +26120,7 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
         const finalSellerMun = sellerMunicipality || (userWh ? userWh.municipality : ((memUser as any)?.municipality || (memUser as any)?.city || ''));
         const finalSellerProv = sellerProvince || (userWh ? userWh.province : ((memUser as any)?.province || (memUser as any)?.provincia || ''));
 
-        const isDesTornilloVal = !!rawIsDesTornillo || (sLevel === 3) || (memUser && memUser.level === 3);
+        const isDesTornilloVal = Boolean(rawIsDesTornillo) || (!isTeacher && Number(sLevel) === 3) || Boolean(memUser && memUser.role !== 'teacher' && Number(memUser.level) === 3);
 
         let finalMaterialType = materialType || 'hierro';
         let annStockValue: number | 'ilimitado' = stock !== undefined ? stock : 'ilimitado';
@@ -26364,6 +26366,20 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
       return res.status(403).json({ error: 'No tienes permisos para editar este anuncio. Solo el vendedor propietario o el profesor pueden modificarlo.' });
     }
 
+    const targetSellerId = (authUser.role === 'teacher' && sellerId !== undefined) ? String(sellerId) : String(ann.sellerId || '');
+    const canonicalSellerMeta = (targetSellerId && targetSellerId !== 'proveedor-materia-prima' && targetSellerId !== 'profesor-1')
+      ? await resolveMarketUserRecord(db, targetSellerId)
+      : null;
+    const isCanonicalLevel3Seller = canonicalSellerMeta
+      ? (canonicalSellerMeta.role !== 'teacher' && Number(canonicalSellerMeta.level) === 3)
+      : (ann.sellerLevel !== 'official' && Number((authUser.role === 'teacher' && sellerLevel !== undefined) ? sellerLevel : ann.sellerLevel) === 3);
+
+    if ((isCanonicalLevel3Seller || ann.isDesTornillo) && isDesTornillo === false) {
+      return res.status(403).json({
+        error: 'No se puede desactivar la pertenencia a "El Des-Tornillo" en anuncios de empresas de Nivel 3.'
+      });
+    }
+
     if (pricePerUnit !== undefined) ann.pricePerUnit = Number(pricePerUnit);
     if (title) ann.title = title;
     if (description !== undefined) ann.description = description;
@@ -26374,7 +26390,11 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     if (durationDays !== undefined) ann.durationDays = durationDays;
     if (stock !== undefined) ann.stock = stock;
     if (active !== undefined) ann.active = !!active;
-    if (authUser.role === 'teacher' && isDesTornillo !== undefined) ann.isDesTornillo = !!isDesTornillo;
+    if (isCanonicalLevel3Seller) {
+      ann.isDesTornillo = true;
+    } else if (authUser.role === 'teacher' && isDesTornillo !== undefined) {
+      ann.isDesTornillo = !!isDesTornillo;
+    }
     if (authUser.role === 'teacher' && sellerId !== undefined) ann.sellerId = sellerId;
     if (authUser.role === 'teacher' && sellerName !== undefined) ann.sellerName = sellerName;
     if (authUser.role === 'teacher' && sellerLevel !== undefined) ann.sellerLevel = sellerLevel;
@@ -26441,10 +26461,36 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
         const finalDescription = description !== undefined ? description : currentAnn.description;
         const finalDurationDays = durationDays !== undefined ? durationDays : currentAnn.durationDays;
         const finalIsPallet = isPallet !== undefined ? !!isPallet : currentAnn.isPallet;
-        const finalIsDesTornillo = (authUser.role === 'teacher' && isDesTornillo !== undefined) ? !!isDesTornillo : currentAnn.isDesTornillo;
         const finalSellerId = (authUser.role === 'teacher' && sellerId !== undefined) ? sellerId : currentAnn.sellerId;
         const finalSellerName = (authUser.role === 'teacher' && sellerName !== undefined) ? sellerName : currentAnn.sellerName;
         const finalSellerLevel = (authUser.role === 'teacher' && sellerLevel !== undefined) ? sellerLevel : currentAnn.sellerLevel;
+
+        let canonicalSellerIsL3 = false;
+        if (finalSellerId && finalSellerId !== 'proveedor-materia-prima' && finalSellerId !== 'profesor-1') {
+          const sellerAccRes = await client.query(
+            `SELECT id, role, level FROM cuentas WHERE id = $1 LIMIT 1`,
+            [finalSellerId]
+          );
+          if (sellerAccRes.rows.length > 0) {
+            const sr = sellerAccRes.rows[0];
+            canonicalSellerIsL3 = String(sr.role || '').toLowerCase() !== 'teacher' && Number(sr.level || 1) === 3;
+          } else {
+            const memSeller = await resolveMarketUserRecord(readDb(), String(finalSellerId));
+            canonicalSellerIsL3 = Boolean(memSeller && memSeller.role !== 'teacher' && Number(memSeller.level) === 3);
+          }
+        } else {
+          canonicalSellerIsL3 = finalSellerLevel !== 'official' && Number(finalSellerLevel) === 3;
+        }
+
+        if ((canonicalSellerIsL3 || currentAnn.isDesTornillo) && isDesTornillo === false) {
+          const err: any = new Error('No se puede desactivar la pertenencia a "El Des-Tornillo" en anuncios de empresas de Nivel 3.');
+          err.statusCode = 403;
+          throw err;
+        }
+
+        const finalIsDesTornillo = canonicalSellerIsL3
+          ? true
+          : ((authUser.role === 'teacher' && isDesTornillo !== undefined) ? !!isDesTornillo : currentAnn.isDesTornillo);
         const finalSellerLocation = sellerLocation !== undefined ? sellerLocation : currentAnn.sellerLocation;
         const finalSellerMunicipality = sellerMunicipality !== undefined ? sellerMunicipality : currentAnn.sellerMunicipality;
         const finalSellerProvince = sellerProvince !== undefined ? sellerProvince : currentAnn.sellerProvince;
@@ -28651,15 +28697,11 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
         return res.status(400).json({ error: 'No puedes realizar pedidos de compra sobre tus propios anuncios.' });
       }
 
-      if (buyerLevel === 3 && (effectiveSellerLevel === 3 || Boolean(ann.isDesTornillo))) {
+      if (Boolean(ann.isDesTornillo) || effectiveSellerLevel === 3) {
         return res.status(403).json({
-          error: 'Restricción de Mercado: Las empresas de Nivel 3 pueden consultar los anuncios de otras empresas de Nivel 3, pero no pueden comprarles.'
-        });
-      }
-
-      if (ann.isDesTornillo) {
-        return res.status(403).json({
-          error: 'Restricción de El Des-Tornillo: Solo el Profesor (cuenta "pupdaniel") puede realizar compras de los anuncios publicados en la sección El Des-Tornillo.'
+          error: buyerLevel === 3
+            ? 'Restricción de Mercado: Las empresas de Nivel 3 pueden consultar los anuncios de otras empresas de Nivel 3, pero no pueden comprarles.'
+            : 'Restricción de El Des-Tornillo: Los anuncios publicados por empresas de Nivel 3 no pueden ser comprados por alumnos; solo el Profesor (cuenta "pupdaniel") puede comprarlos.'
         });
       }
 
@@ -30501,6 +30543,64 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
           throw err;
         }
 
+        const isManualOrderNeg = Boolean(
+          order.isDirectMessageInvoice ||
+          order.announcementId === 'manual_invoice' ||
+          String(order.announcementId || '').startsWith('manual')
+        );
+        if (!isManualOrderNeg) {
+          const negAnnIds = Array.from(new Set([
+            order.announcementId,
+            ...((order.items || []).map(i => i.announcementId))
+          ].filter(Boolean).map(String)));
+
+          let negHasDesTornilloOrL3Ann = false;
+          if (negAnnIds.length > 0) {
+            const negAnnPg = await client.query(
+              `SELECT id, seller_id, seller_level, is_des_tornillo FROM anuncios_materia_prima WHERE id = ANY($1)`,
+              [negAnnIds]
+            );
+            for (const ar of (negAnnPg.rows || [])) {
+              const annSellerId = ar.seller_id ? String(ar.seller_id) : '';
+              const annSellerMeta = annSellerId && annSellerId !== 'proveedor-materia-prima' && annSellerId !== 'profesor-1'
+                ? await resolveMarketUserRecord(dbSnapshot, annSellerId)
+                : null;
+              const annSellerIsL3 = annSellerMeta
+                ? (annSellerMeta.role !== 'teacher' && Number(annSellerMeta.level) === 3)
+                : (ar.seller_level !== 'official' && Number(ar.seller_level) === 3);
+              if (Boolean(ar.is_des_tornillo) || annSellerIsL3) {
+                negHasDesTornilloOrL3Ann = true;
+                break;
+              }
+            }
+          }
+          if (!negHasDesTornilloOrL3Ann) {
+            const memMatchAnns = (dbSnapshot.rawMaterialAnnouncements || []).filter(a => negAnnIds.includes(String(a.id)));
+            for (const ma of memMatchAnns) {
+              const annSellerMeta = ma.sellerId && ma.sellerId !== 'proveedor-materia-prima' && ma.sellerId !== 'profesor-1'
+                ? await resolveMarketUserRecord(dbSnapshot, ma.sellerId)
+                : null;
+              const annSellerIsL3 = annSellerMeta
+                ? (annSellerMeta.role !== 'teacher' && Number(annSellerMeta.level) === 3)
+                : (ma.sellerLevel !== 'official' && Number(ma.sellerLevel) === 3);
+              if (Boolean(ma.isDesTornillo) || annSellerIsL3) {
+                negHasDesTornilloOrL3Ann = true;
+                break;
+              }
+            }
+          }
+          if (!negHasDesTornilloOrL3Ann && negSellerMeta && negSellerMeta.role !== 'teacher' && Number(negSellerMeta.level) === 3) {
+            negHasDesTornilloOrL3Ann = true;
+          }
+
+          const negOrderBuyerIsTeacher = isMarketTeacherIdentity(negBuyerMeta || { id: order.studentId });
+          if (negHasDesTornilloOrL3Ann && !negOrderBuyerIsTeacher) {
+            const err: any = new Error('Restricción de El Des-Tornillo: Los alumnos no pueden negociar compras sobre anuncios de El Des-Tornillo o de empresas de Nivel 3.');
+            err.statusCode = 403;
+            throw err;
+          }
+        }
+
         // 5. TURN VALIDATION (CANNOT NEGOTIATE TWICE IN A ROW)
         const hasLastTurn = order.lastTurnUserId === user.id ||
           (isTeacher && (order.lastTurnUserId === 'profesor-1' || order.lastTurnUserId === order.sellerId));
@@ -30931,6 +31031,64 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
           const err: any = new Error('Operación rechazada: No está permitida la compraventa entre empresas de Nivel 3.');
           err.statusCode = 403;
           throw err;
+        }
+
+        const isManualOrderAppr = Boolean(
+          order.isDirectMessageInvoice ||
+          order.announcementId === 'manual_invoice' ||
+          String(order.announcementId || '').startsWith('manual')
+        );
+        if (!isManualOrderAppr) {
+          const apprAnnIds = Array.from(new Set([
+            order.announcementId,
+            ...((order.items || []).map(i => i.announcementId))
+          ].filter(Boolean).map(String)));
+
+          let apprHasDesTornilloOrL3Ann = false;
+          if (apprAnnIds.length > 0) {
+            const apprAnnPg = await client.query(
+              `SELECT id, seller_id, seller_level, is_des_tornillo FROM anuncios_materia_prima WHERE id = ANY($1)`,
+              [apprAnnIds]
+            );
+            for (const ar of (apprAnnPg.rows || [])) {
+              const annSellerId = ar.seller_id ? String(ar.seller_id) : '';
+              const annSellerMeta = annSellerId && annSellerId !== 'proveedor-materia-prima' && annSellerId !== 'profesor-1'
+                ? await resolveMarketUserRecord(dbSnapshot, annSellerId)
+                : null;
+              const annSellerIsL3 = annSellerMeta
+                ? (annSellerMeta.role !== 'teacher' && Number(annSellerMeta.level) === 3)
+                : (ar.seller_level !== 'official' && Number(ar.seller_level) === 3);
+              if (Boolean(ar.is_des_tornillo) || annSellerIsL3) {
+                apprHasDesTornilloOrL3Ann = true;
+                break;
+              }
+            }
+          }
+          if (!apprHasDesTornilloOrL3Ann) {
+            const memMatchAnns = (dbSnapshot.rawMaterialAnnouncements || []).filter(a => apprAnnIds.includes(String(a.id)));
+            for (const ma of memMatchAnns) {
+              const annSellerMeta = ma.sellerId && ma.sellerId !== 'proveedor-materia-prima' && ma.sellerId !== 'profesor-1'
+                ? await resolveMarketUserRecord(dbSnapshot, ma.sellerId)
+                : null;
+              const annSellerIsL3 = annSellerMeta
+                ? (annSellerMeta.role !== 'teacher' && Number(annSellerMeta.level) === 3)
+                : (ma.sellerLevel !== 'official' && Number(ma.sellerLevel) === 3);
+              if (Boolean(ma.isDesTornillo) || annSellerIsL3) {
+                apprHasDesTornilloOrL3Ann = true;
+                break;
+              }
+            }
+          }
+          if (!apprHasDesTornilloOrL3Ann && apprSellerMeta && apprSellerMeta.role !== 'teacher' && Number(apprSellerMeta.level) === 3) {
+            apprHasDesTornilloOrL3Ann = true;
+          }
+
+          const apprOrderBuyerIsTeacher = isMarketTeacherIdentity(apprBuyerMeta || { id: buyerId });
+          if (apprHasDesTornilloOrL3Ann && !apprOrderBuyerIsTeacher) {
+            const err: any = new Error('Restricción de El Des-Tornillo: Los alumnos no pueden aprobar ni formalizar compras sobre anuncios de El Des-Tornillo o de empresas de Nivel 3.');
+            err.statusCode = 403;
+            throw err;
+          }
         }
 
         // 2. DETERMINISTIC LOCKING: INVENTORIES FIRST, THEN ACCOUNTS

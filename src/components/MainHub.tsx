@@ -20,14 +20,13 @@ interface MainHubProps {
   onSelectModule: (module: 'bank' | 'real_estate' | 'machinery' | 'jobs' | 'company' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court') => void;
   onLogout: () => void;
   onOpenDirectMessaging?: () => void;
-  onOpenFinishedScrewdrivers?: () => void;
   onOpenTeacherBackups?: () => void;
   availablePropertiesCount?: number;
 }
 
 type ModuleType = 'bank' | 'company' | 'real_estate' | 'machinery' | 'jobs' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court';
 
-export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenFinishedScrewdrivers, onOpenTeacherBackups, availablePropertiesCount = 5 }: MainHubProps) {
+export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, availablePropertiesCount = 5 }: MainHubProps) {
   const isTeacher = currentUser.role === 'teacher';
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState<number>(0);

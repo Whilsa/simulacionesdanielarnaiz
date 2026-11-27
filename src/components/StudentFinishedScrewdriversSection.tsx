@@ -17,13 +17,19 @@ interface StudentFinishedScrewdriversSectionProps {
   onRefreshUser?: () => void;
   onUserBalanceUpdated?: (newBalance: number) => void;
   onBack?: () => void;
+  embeddedInDesTornillo?: boolean;
+  searchTerm?: string;
+  onPurchaseSuccess?: () => void;
 }
 
 export default function StudentFinishedScrewdriversSection({
   currentUser,
   onRefreshUser,
   onUserBalanceUpdated,
-  onBack
+  onBack,
+  embeddedInDesTornillo = false,
+  searchTerm = '',
+  onPurchaseSuccess
 }: StudentFinishedScrewdriversSectionProps) {
   const [listings, setListings] = useState<TeacherScrewdriverListing[]>([]);
   const [loading, setLoading] = useState(true);
@@ -35,7 +41,7 @@ export default function StudentFinishedScrewdriversSection({
   const [buyQuantity, setBuyQuantity] = useState('10');
   const [submitting, setSubmitting] = useState(false);
 
-  const isLevel2 = Number(currentUser.level) === 2;
+  const isLevel2 = currentUser.role !== 'teacher' && Number(currentUser.level) === 2;
 
   useEffect(() => {
     if (isLevel2) {
@@ -43,7 +49,7 @@ export default function StudentFinishedScrewdriversSection({
     } else {
       setLoading(false);
     }
-  }, [currentUser.id, currentUser.level]);
+  }, [currentUser.id, currentUser.level, currentUser.role]);
 
   const fetchStudentListings = async () => {
     setLoading(true);
@@ -127,7 +133,7 @@ export default function StudentFinishedScrewdriversSection({
           studentId: currentUser.id || currentUser.username,
           quantity: qty
         })
-      });
+      }, currentUser.sessionToken);
 
       const data = await res.json();
       if (!res.ok) {
@@ -143,6 +149,9 @@ export default function StudentFinishedScrewdriversSection({
       if (onRefreshUser) {
         onRefreshUser();
       }
+      if (onPurchaseSuccess) {
+        onPurchaseSuccess();
+      }
 
       await fetchStudentListings();
     } catch (err: any) {
@@ -152,8 +161,11 @@ export default function StudentFinishedScrewdriversSection({
     }
   };
 
-  // 1. If not Level 2, render clear restriction notice
+  // 1. If not Level 2, never expose when embedded inside El Des-Tornillo
   if (!isLevel2) {
+    if (embeddedInDesTornillo) {
+      return null;
+    }
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
         <div className="w-16 h-16 bg-amber-500/10 text-amber-400 rounded-2xl flex items-center justify-center mx-auto border border-amber-500/20">
@@ -181,57 +193,100 @@ export default function StudentFinishedScrewdriversSection({
     Number(l.remainingQuantity) > 0
   );
 
+  const normalizedSearch = (searchTerm || '').trim().toLowerCase();
+  const visibleListings = availableListings.filter(l => {
+    if (!normalizedSearch) return true;
+    return (
+      (l.title || '').toLowerCase().includes(normalizedSearch) ||
+      (l.description || '').toLowerCase().includes(normalizedSearch) ||
+      (l.commercialConditions || '').toLowerCase().includes(normalizedSearch) ||
+      'profesor'.includes(normalizedSearch) ||
+      'bricomaster'.includes(normalizedSearch)
+    );
+  });
+
   return (
-    <div className="space-y-6">
+    <div className={embeddedInDesTornillo ? 'space-y-4' : 'space-y-6'}>
       
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-slate-900 border border-emerald-800/40 rounded-2xl p-6 shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center space-x-2">
-            {onBack && (
-              <button
-                onClick={onBack}
-                className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition mr-1 cursor-pointer border border-slate-700"
-                title="Volver"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-            )}
-            <span className="p-2 bg-emerald-500/20 text-emerald-400 rounded-xl">
-              <Store className="w-5 h-5" />
+      {embeddedInDesTornillo ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-emerald-950/30 border border-emerald-500/30 rounded-xl px-4 py-3">
+          <div className="flex items-center gap-2.5">
+            <span className="p-1.5 bg-emerald-500/20 text-emerald-400 rounded-lg border border-emerald-500/30">
+              <Store className="w-4 h-4" />
             </span>
-            <h2 className="text-xl font-bold text-white font-display">
-              Compra de destornilladores terminados
-            </h2>
-            <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">
-              Acceso Nivel 2 Verificado
-            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="text-xs font-bold text-white uppercase tracking-wider">
+                  Destornilladores terminados del profesor
+                </h4>
+                <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                  Disponible para Nivel 2
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-300 mt-0.5">
+                Lotes terminados ofertados por el docente con incorporación inmediata a tu inventario comercial.
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-            Adquiere lotes de destornilladores ya fabricados y listos para la venta ofertados directamente por el docente. Las unidades adquiridas se incorporan de forma inmediata a tu inventario de mercaderías terminadas sin necesidad de fabricarlas.
-          </p>
-        </div>
-
-        <div className="flex items-center space-x-2 self-end md:self-auto">
-          {onBack && (
-            <button
-              onClick={onBack}
-              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>Volver</span>
-            </button>
-          )}
           <button
             onClick={fetchStudentListings}
-            className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
+            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
             title="Actualizar anuncios"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className="w-3.5 h-3.5" />
             <span>Actualizar</span>
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-slate-900 border border-emerald-800/40 rounded-2xl p-6 shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center space-x-2">
+              {onBack && (
+                <button
+                  onClick={onBack}
+                  className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition mr-1 cursor-pointer border border-slate-700"
+                  title="Volver"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              )}
+              <span className="p-2 bg-emerald-500/20 text-emerald-400 rounded-xl">
+                <Store className="w-5 h-5" />
+              </span>
+              <h2 className="text-xl font-bold text-white font-display">
+                Compra de destornilladores terminados
+              </h2>
+              <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">
+                Acceso Nivel 2 Verificado
+              </span>
+            </div>
+            <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
+              Adquiere lotes de destornilladores ya fabricados y listos para la venta ofertados directamente por el docente. Las unidades adquiridas se incorporan de forma inmediata a tu inventario de mercaderías terminadas sin necesidad de fabricarlas.
+            </p>
+          </div>
+
+          <div className="flex items-center space-x-2 self-end md:self-auto">
+            {onBack && (
+              <button
+                onClick={onBack}
+                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Volver</span>
+              </button>
+            )}
+            <button
+              onClick={fetchStudentListings}
+              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
+              title="Actualizar anuncios"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>Actualizar</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="bg-rose-950/80 border-l-4 border-rose-500 p-4 rounded-r-xl text-xs font-semibold text-rose-200 flex items-center justify-between">
@@ -253,32 +308,53 @@ export default function StudentFinishedScrewdriversSection({
 
       {/* Content list */}
       {loading ? (
-        <div className="py-16 text-center text-slate-400 text-xs">
+        <div className="py-10 text-center text-slate-400 text-xs">
           Comprobando autorización y consultando anuncios disponibles...
         </div>
-      ) : availableListings.length === 0 ? (
-        /* User Requirement: "Si el profesor no tiene anuncios activos con existencias, la sección debe mostrar que no hay destornilladores terminados disponibles." */
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-4">
-          <div className="w-16 h-16 bg-slate-800 text-slate-400 rounded-2xl flex items-center justify-center mx-auto border border-slate-700">
-            <Package className="w-8 h-8" />
-          </div>
-          <div className="space-y-1">
-            <h3 className="text-lg font-bold text-white font-display">
-              No hay destornilladores terminados disponibles actualmente.
-            </h3>
-            <p className="text-xs text-slate-400 max-w-md mx-auto">
-              El profesor no tiene anuncios activos con existencias en este momento. Vuelve a consultar más adelante o avisa al docente si precisas stock de mercaderías.
+      ) : visibleListings.length === 0 ? (
+        embeddedInDesTornillo ? (
+          <div className="bg-slate-900/50 border border-slate-800/80 rounded-2xl p-6 text-center space-y-2">
+            <Package className="w-8 h-8 text-slate-600 mx-auto" />
+            <p className="text-xs text-slate-400">
+              {availableListings.length === 0
+                ? 'No hay destornilladores terminados publicados por el profesor disponibles en este momento.'
+                : 'No hay anuncios del profesor que coincidan con tu búsqueda actual.'}
             </p>
           </div>
-        </div>
+        ) : (
+          /* User Requirement: "Si el profesor no tiene anuncios activos con existencias, la sección debe mostrar que no hay destornilladores terminados disponibles." */
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-12 text-center space-y-4">
+            <div className="w-16 h-16 bg-slate-800 text-slate-400 rounded-2xl flex items-center justify-center mx-auto border border-slate-700">
+              <Package className="w-8 h-8" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-lg font-bold text-white font-display">
+                No hay destornilladores terminados disponibles actualmente.
+              </h3>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                El profesor no tiene anuncios activos con existencias en este momento. Vuelve a consultar más adelante o avisa al docente si precisas stock de mercaderías.
+              </p>
+            </div>
+          </div>
+        )
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {availableListings.map(listing => (
+        <div className={embeddedInDesTornillo ? 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5' : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6'}>
+          {visibleListings.map(listing => (
             <div 
               key={listing.id}
-              className="bg-slate-900 border border-slate-800 hover:border-emerald-500/40 rounded-2xl p-6 flex flex-col justify-between transition shadow-lg relative group"
+              className="bg-slate-900 border border-emerald-500/30 hover:border-emerald-400/60 rounded-2xl p-6 flex flex-col justify-between transition shadow-lg relative group"
             >
               <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border bg-emerald-500/20 text-emerald-300 border-emerald-500/40">
+                    <Store className="w-3 h-3 text-emerald-400" />
+                    Anuncio del profesor
+                  </span>
+                  <span className="bg-slate-800 text-slate-300 text-[9px] font-bold px-2 py-0.5 rounded border border-slate-700 uppercase">
+                    Profesor · Nivel 2
+                  </span>
+                </div>
+
                 <div className="flex items-start justify-between gap-3">
                   <div className="p-3 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
                     <Wrench className="w-6 h-6" />
