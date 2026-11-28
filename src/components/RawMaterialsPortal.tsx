@@ -431,9 +431,12 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
   // Company Profile Modal State
   const [companyProfiles, setCompanyProfiles] = useState<CompanyProfile[]>([]);
+  const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [profileDescription, setProfileDescription] = useState('');
   const [profileLogoUrl, setProfileLogoUrl] = useState('');
+  const [profileLogoError, setProfileLogoError] = useState<string | null>(null);
+  const [isProcessingLogo, setIsProcessingLogo] = useState(false);
   const [isDeletingProfile, setIsDeletingProfile] = useState(false);
   const [showDeleteProfileConfirm, setShowDeleteProfileConfirm] = useState(false);
   const [selectedProfileToDelete, setSelectedProfileToDelete] = useState<CompanyProfile | null>(null);
@@ -502,13 +505,117 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     fetchCompanyProfiles();
   }, [currentUser.id]);
 
+  const MAX_LOGO_DIMENSION_PX = 256;
+  const MAX_LOGO_FINAL_BYTES = 150 * 1024;
+  const LOGO_COMPRESSION_QUALITY = 0.82;
+  const ALLOWED_LOGO_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
+
+  const canvasToBlobAsync = (canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob | null> => {
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), type, quality);
+    });
+  };
+
+  const blobToDataUrlAsync = (blob: Blob): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string') {
+          resolve(reader.result);
+        } else {
+          reject(new Error('No se pudo convertir la imagen comprimida a Data URL.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Error leyendo la imagen procesada.'));
+      reader.readAsDataURL(blob);
+    });
+  };
+
+  const loadImageFromFileAsync = (file: File): Promise<HTMLImageElement> => {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new window.Image();
+      img.onload = () => {
+        URL.revokeObjectURL(objectUrl);
+        if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+          reject(new Error('El archivo no contiene una imagen válida.'));
+          return;
+        }
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('El archivo seleccionado no es una imagen válida o está dañado.'));
+      };
+      img.src = objectUrl;
+    });
+  };
+
+  const processCompanyLogoFile = async (file: File): Promise<string> => {
+    const fileMime = (file.type || '').toLowerCase();
+    if (fileMime === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
+      throw new Error('El formato SVG no está permitido. Utiliza una imagen JPEG, PNG, WebP o GIF.');
+    }
+    if (fileMime && !ALLOWED_LOGO_MIME_TYPES.has(fileMime)) {
+      throw new Error('Formato de archivo no válido. Selecciona una imagen JPEG, PNG, WebP o GIF.');
+    }
+    if (!fileMime && !/\.(jpe?g|png|webp|gif)$/i.test(file.name)) {
+      throw new Error('El archivo seleccionado no parece ser una imagen compatible (JPEG, PNG, WebP o GIF).');
+    }
+
+    const img = await loadImageFromFileAsync(file);
+
+    let targetWidth = img.naturalWidth;
+    let targetHeight = img.naturalHeight;
+    if (targetWidth > MAX_LOGO_DIMENSION_PX || targetHeight > MAX_LOGO_DIMENSION_PX) {
+      const ratio = Math.min(MAX_LOGO_DIMENSION_PX / targetWidth, MAX_LOGO_DIMENSION_PX / targetHeight);
+      targetWidth = Math.max(1, Math.round(targetWidth * ratio));
+      targetHeight = Math.max(1, Math.round(targetHeight * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('No se pudo inicializar el lienzo del navegador para procesar la imagen.');
+    }
+
+    ctx.clearRect(0, 0, targetWidth, targetHeight);
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+    let outputBlob = await canvasToBlobAsync(canvas, 'image/webp', LOGO_COMPRESSION_QUALITY);
+    if (!outputBlob || outputBlob.type !== 'image/webp') {
+      // Fallback a JPEG si el navegador no soporta codificación WebP
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetWidth, targetHeight);
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+      outputBlob = await canvasToBlobAsync(canvas, 'image/jpeg', LOGO_COMPRESSION_QUALITY);
+    }
+
+    if (!outputBlob || outputBlob.size === 0) {
+      throw new Error('No se pudo comprimir la imagen seleccionada.');
+    }
+
+    const dataUrl = await blobToDataUrlAsync(outputBlob);
+    if (dataUrl.length > MAX_LOGO_FINAL_BYTES || outputBlob.size > MAX_LOGO_FINAL_BYTES) {
+      const kbSize = Math.ceil(Math.max(dataUrl.length, outputBlob.size) / 1024);
+      throw new Error(`El logotipo sigue superando el límite de 150 KB tras comprimirlo (${kbSize} KB). Elige una imagen más sencilla.`);
+    }
+
+    return dataUrl;
+  };
+
   const fetchCompanyProfiles = async () => {
+    setIsRefreshingProfiles(true);
     try {
       const res = await authFetch(`/api/market/company-profiles?viewerId=${currentUser.id}`, {}, currentUser.sessionToken);
       const data = await res.json();
       if (data.companyProfiles) setCompanyProfiles(data.companyProfiles);
     } catch (e) {
       console.error('Error cargando perfiles de empresa:', e);
+    } finally {
+      setIsRefreshingProfiles(false);
     }
   };
 
@@ -516,20 +623,29 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
     setProfileDescription(myProfile?.description || '');
     setProfileLogoUrl(myProfile?.logoUrl || '');
+    setProfileLogoError(null);
     setIsProfileModalOpen(true);
   };
 
   const handleSaveCompanyProfile = async () => {
+    setProfileLogoError(null);
     setIsSubmitting(true);
     try {
+      const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
+      const previousLogoUrl = myProfile?.logoUrl || '';
+      const hasLogoChanged = profileLogoUrl !== previousLogoUrl;
+      const bodyPayload: Record<string, any> = {
+        studentId: currentUser.id,
+        description: profileDescription,
+      };
+      if (!myProfile || hasLogoChanged) {
+        bodyPayload.logoUrl = profileLogoUrl;
+      }
+
       const res = await authFetch('/api/market/company-profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          studentId: currentUser.id,
-          description: profileDescription,
-          logoUrl: profileLogoUrl
-        })
+        body: JSON.stringify(bodyPayload)
       }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
@@ -537,9 +653,12 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         setIsProfileModalOpen(false);
         fetchCompanyProfiles();
       } else {
-        setMsg({ type: 'error', text: data.error || 'Error al guardar el perfil de empresa.' });
+        const errorText = data.error || 'Error al guardar el perfil de empresa.';
+        setProfileLogoError(errorText);
+        setMsg({ type: 'error', text: errorText });
       }
     } catch (e) {
+      setProfileLogoError('Error de red al guardar el perfil de empresa.');
       setMsg({ type: 'error', text: 'Error de red al guardar el perfil de empresa.' });
     } finally {
       setIsSubmitting(false);
@@ -3516,8 +3635,9 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
               </button>
             )}
             <button
-              onClick={() => { fetchData(true); fetchCompanyProfiles(); }}
+              onClick={() => { fetchData(true); }}
               className="inline-flex items-center gap-2 text-xs font-medium text-slate-400 hover:text-white bg-slate-800 px-3 py-2 rounded-xl border border-slate-700 transition-colors"
+              title="Actualizar anuncios, pedidos, inventario y saldo de mercado"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>Actualizar</span>
@@ -3527,14 +3647,26 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
         {/* SECTION 1: PERFILES DE EMPRESA DISPONIBLES */}
         <div className="space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
               <Users className="w-4 h-4 text-indigo-400" />
               <span>Perfiles de empresa comercial ({companyProfiles.length})</span>
             </h3>
-            <span className="text-[11px] font-mono text-slate-400">
-              Visibilidad regulada por Nivel de Empresa
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] font-mono text-slate-400">
+                Visibilidad regulada por Nivel de Empresa
+              </span>
+              <button
+                type="button"
+                onClick={() => { fetchCompanyProfiles(); }}
+                disabled={isRefreshingProfiles}
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 px-2.5 py-1.5 rounded-lg border border-slate-700 transition-colors disabled:opacity-60"
+                title="Actualizar solo el directorio de perfiles de empresa"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRefreshingProfiles ? 'animate-spin' : ''}`} />
+                <span>{isRefreshingProfiles ? 'Actualizando...' : 'Actualizar perfiles'}</span>
+              </button>
+            </div>
           </div>
 
           {companyProfiles.length === 0 ? (
@@ -6398,32 +6530,51 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                     <input
                       type="text"
                       value={profileLogoUrl}
-                      onChange={(e) => setProfileLogoUrl(e.target.value)}
+                      onChange={(e) => {
+                        setProfileLogoError(null);
+                        setProfileLogoUrl(e.target.value);
+                      }}
                       placeholder="URL de imagen del logotipo (ej: https://...)"
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                     />
 
-                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-400 hover:text-indigo-300 cursor-pointer">
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Subir logotipo desde mi dispositivo</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            const reader = new FileReader();
-                            reader.onloadend = () => {
-                              if (typeof reader.result === 'string') {
-                                setProfileLogoUrl(reader.result);
-                              }
-                            };
-                            reader.readAsDataURL(file);
-                          }
-                        }}
-                      />
-                    </label>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className={`inline-flex items-center gap-1.5 text-[11px] font-bold ${isProcessingLogo ? 'text-slate-400 cursor-wait' : 'text-indigo-400 hover:text-indigo-300 cursor-pointer'}`}>
+                        {isProcessingLogo ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                        <span>{isProcessingLogo ? 'Optimizando imagen...' : 'Subir logotipo desde mi dispositivo'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          disabled={isProcessingLogo}
+                          className="hidden"
+                          onChange={async (e) => {
+                            const inputEl = e.currentTarget;
+                            const file = inputEl.files?.[0];
+                            inputEl.value = '';
+                            if (!file) return;
+                            setProfileLogoError(null);
+                            setIsProcessingLogo(true);
+                            try {
+                              const compressedDataUrl = await processCompanyLogoFile(file);
+                              setProfileLogoUrl(compressedDataUrl);
+                            } catch (err: any) {
+                              setProfileLogoError(err?.message || 'No se pudo procesar la imagen seleccionada.');
+                            } finally {
+                              setIsProcessingLogo(false);
+                            }
+                          }}
+                        />
+                      </label>
+                      <span className="text-[10px] text-slate-500">
+                        Máx. 256×256 px · 150 KB (WebP/JPEG)
+                      </span>
+                    </div>
+
+                    {profileLogoError && (
+                      <p className="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                        {profileLogoError}
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -6438,7 +6589,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                     setSelectedProfileToDelete(myProf || null);
                     setShowDeleteProfileConfirm(true);
                   }}
-                  disabled={isSubmitting || isDeletingProfile}
+                  disabled={isSubmitting || isDeletingProfile || isProcessingLogo}
                   className="py-2.5 px-3.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 font-bold text-xs transition-colors flex items-center gap-1.5"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -6456,8 +6607,8 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                 <button
                   type="button"
                   onClick={handleSaveCompanyProfile}
-                  disabled={isSubmitting || isDeletingProfile}
-                  className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-lg transition-colors flex items-center justify-center gap-1.5"
+                  disabled={isSubmitting || isDeletingProfile || isProcessingLogo}
+                  className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-lg transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
                   {isSubmitting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
                   <span>Guardar y publicar perfil</span>

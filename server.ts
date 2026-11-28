@@ -18727,37 +18727,7 @@ app.get('/api/student/session-init', async (req, res) => {
       projected30DaysTotal: Number(rawPaymentStatus.projected30DaysTotal || 0)
     };
 
-    // 5. Shared public catalogs
-    const sessionUsersById = new Map<string, { id: string; role: string; level: number; username?: string }>();
-    sessionUsersById.set(canonicalUser.id, {
-      id: canonicalUser.id,
-      role: canonicalUser.role,
-      level: Number(canonicalUser.level || 1),
-      username: canonicalUser.username
-    });
-    for (const classmate of classmates) {
-      sessionUsersById.set(classmate.id, {
-        id: classmate.id,
-        role: 'student',
-        level: Number(classmate.level || 1),
-        username: classmate.username
-      });
-    }
-    for (const u of (db.users || [])) {
-      if (!sessionUsersById.has(u.id)) {
-        sessionUsersById.set(u.id, {
-          id: u.id,
-          role: u.role,
-          level: Number(u.level || 1),
-          username: u.username
-        });
-      }
-    }
-    const visibleCompanyProfiles = (db.companyProfiles || []).filter(p => {
-      const targetUser = sessionUsersById.get(p.studentId) || (p.level ? { id: p.studentId, role: 'student', level: Number(p.level) } : null);
-      return canViewCompanyProfile(canonicalUser, targetUser);
-    });
-
+    // 5. Shared public catalogs (companyProfiles omitted from session-init to avoid redundant Base64 logo transfers; RawMaterialsPortal loads them on demand via /api/market/company-profiles)
     const catalogAnns = enrichAnnouncementsWithSellerMetadata(
       db.rawMaterialAnnouncements || [],
       db.purchasedVehicles || [],
@@ -18768,7 +18738,7 @@ app.get('/api/student/session-init', async (req, res) => {
       properties: db.properties || [],
       jobListings: (db.jobListings || []).filter(j => j.status === 'disponible'),
       rawMaterialAnnouncements: catalogAnns,
-      companyProfiles: visibleCompanyProfiles,
+      companyProfiles: [],
       screwdriverListings: canonicalUser.level === 2 ? (db.teacherScrewdriverListings || []) : undefined
     };
 
@@ -33217,6 +33187,127 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
   res.json({ success: true, companyProfiles: profiles });
 });
 
+const MAX_NEW_COMPANY_LOGO_BYTES = 200 * 1024; // 200 KB máximo decodificado para nuevas imágenes
+
+function isValidImageMagicBytes(mime: string, buf: Buffer): boolean {
+  if (mime === 'image/png') {
+    return (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    );
+  }
+  if (mime === 'image/jpeg' || mime === 'image/jpg') {
+    return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === 'image/gif') {
+    if (buf.length < 6) return false;
+    const header = buf.subarray(0, 6).toString('ascii');
+    return header === 'GIF87a' || header === 'GIF89a';
+  }
+  if (mime === 'image/webp') {
+    return (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function validateCompanyProfileLogoUpdate(
+  incomingLogoUrl: unknown,
+  existingLogoUrl?: string
+): { valid: boolean; logoUrl?: string; error?: string } {
+  // Si el campo no se envía, conservar exactamente el logotipo existente sin revalidarlo
+  if (incomingLogoUrl === undefined) {
+    return { valid: true, logoUrl: existingLogoUrl };
+  }
+
+  if (typeof incomingLogoUrl !== 'string') {
+    return { valid: false, error: 'El logotipo debe enviarse como una cadena de texto válida.' };
+  }
+
+  // Si no se ha cambiado el logotipo respecto al almacenado, conservarlo aunque sea antiguo > 200 KB
+  if (existingLogoUrl !== undefined && incomingLogoUrl === existingLogoUrl) {
+    return { valid: true, logoUrl: existingLogoUrl };
+  }
+
+  const trimmed = incomingLogoUrl.trim();
+  if (trimmed === '') {
+    return { valid: true, logoUrl: '' };
+  }
+
+  if (existingLogoUrl !== undefined && trimmed === existingLogoUrl.trim()) {
+    return { valid: true, logoUrl: existingLogoUrl };
+  }
+
+  if (trimmed.toLowerCase().startsWith('data:')) {
+    const match = trimmed.match(/^data:(image\/(?:webp|jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+    if (!match) {
+      return {
+        valid: false,
+        error: 'Formato de imagen no admitido. Solo se permiten imágenes WebP, JPEG, PNG o GIF en Base64.'
+      };
+    }
+
+    const rawMime = match[1].toLowerCase();
+    const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const cleanB64 = match[2].replace(/[\r\n\s]/g, '');
+
+    if (!cleanB64 || cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+      return { valid: false, error: 'El contenido Base64 del logotipo no es válido.' };
+    }
+
+    const decoded = Buffer.from(cleanB64, 'base64');
+    if (decoded.length === 0 || decoded.toString('base64') !== cleanB64) {
+      return { valid: false, error: 'Los datos Base64 del logotipo están corruptos o manipulados.' };
+    }
+
+    if (decoded.length > MAX_NEW_COMPANY_LOGO_BYTES) {
+      return {
+        valid: false,
+        error: `La nueva imagen supera el límite máximo permitido de 200 KB (${Math.ceil(decoded.length / 1024)} KB decodificados).`
+      };
+    }
+
+    if (!isValidImageMagicBytes(normalizedMime, decoded)) {
+      return {
+        valid: false,
+        error: 'El contenido binario no coincide con un formato de imagen válido (WebP, JPEG, PNG o GIF).'
+      };
+    }
+
+    return { valid: true, logoUrl: `data:${normalizedMime};base64,${cleanB64}` };
+  }
+
+  if (trimmed.length > 2048) {
+    return { valid: false, error: 'La URL del logotipo supera la longitud máxima permitida.' };
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password || /\s/.test(trimmed)) {
+      return {
+        valid: false,
+        error: 'URL de logotipo no admitida. Introduce una URL HTTPS válida o sube una imagen WebP, JPEG, PNG o GIF.'
+      };
+    }
+    return { valid: true, logoUrl: trimmed };
+  } catch {
+    return {
+      valid: false,
+      error: 'URL de logotipo no válida. Debe comenzar por https:// o ser una imagen válida.'
+    };
+  }
+}
+
 app.post('/api/market/company-profile', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
@@ -33239,12 +33330,17 @@ app.post('/api/market/company-profile', requireAuth, async (req, res) => {
   if (!db.companyProfiles) db.companyProfiles = [];
 
   let profile = db.companyProfiles.find(p => p.studentId === studentId);
+  const logoValidation = validateCompanyProfileLogoUpdate(logoUrl, profile?.logoUrl);
+  if (!logoValidation.valid) {
+    return res.status(400).json({ error: logoValidation.error });
+  }
+
   const now = new Date().toISOString();
 
   if (profile) {
     profile.companyName = user.name; // Mandatory account name given by teacher
-    profile.description = description !== undefined ? description : profile.description;
-    profile.logoUrl = logoUrl !== undefined ? logoUrl : profile.logoUrl;
+    profile.description = description !== undefined ? String(description) : profile.description;
+    profile.logoUrl = logoValidation.logoUrl;
     profile.level = user.level || 1;
     profile.updatedAt = now;
   } else {
@@ -33252,8 +33348,8 @@ app.post('/api/market/company-profile', requireAuth, async (req, res) => {
       id: `profile-${studentId}`,
       studentId: user.id,
       companyName: user.name, // Mandatory account name given by teacher
-      description: description || '',
-      logoUrl: logoUrl || '',
+      description: description !== undefined ? String(description) : '',
+      logoUrl: logoValidation.logoUrl || '',
       level: user.level || 1,
       updatedAt: now
     };
