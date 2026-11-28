@@ -33120,7 +33120,209 @@ app.post('/api/raw-materials/orders/:id/send-invoice', requireAuth, async (req, 
   }
 });
 
-// Company Profiles Endpoints
+// Company Profiles Endpoints & Signed Binary Logo Delivery (H4.4)
+const COMPANY_LOGO_CACHE_SECONDS = 2592000; // 30 días
+const COMPANY_LOGO_EPOCH_MS = 30 * 24 * 60 * 60 * 1000; // Ventana determinista de 30 días
+const COMPANY_LOGO_SIGNING_KEY = crypto
+  .createHmac('sha256', SESSION_AUTH_SECRET)
+  .update('contalab:company-logo-url:v1')
+  .digest();
+
+const MAX_LOGO_BUFFER_CACHE_ENTRIES = 64;
+const MAX_LOGO_BUFFER_CACHE_BYTES = 25 * 1024 * 1024; // 25 MB máximo en memoria
+const companyLogoBufferCache = new Map<string, { mime: string; buffer: Buffer }>();
+let companyLogoBufferCacheBytes = 0;
+
+interface SignedCompanyLogoPayload {
+  pid: string;
+  uid: string;
+  v: string;
+  exp: number;
+}
+
+function computeCompanyLogoVersionHash(rawLogoUrl: string): string {
+  return crypto.createHash('sha256').update(rawLogoUrl).digest('hex');
+}
+
+function getViewerCanonicalLogoId(authUser: AuthenticatedUser): string {
+  return authUser.role === 'teacher' ? `teacher:${authUser.id}` : authUser.id;
+}
+
+function buildSignedCompanyLogoUrl(
+  profileStudentId: string,
+  viewerCanonicalId: string,
+  rawLogoUrl: string,
+  nowMs = Date.now()
+): string {
+  const versionHash = computeCompanyLogoVersionHash(rawLogoUrl);
+  // Época determinista de 30 días con 2 bloques al alza -> garantiza entre 30 y 60 días de validez
+  const exp = (Math.floor(nowMs / COMPANY_LOGO_EPOCH_MS) + 2) * COMPANY_LOGO_EPOCH_MS;
+  const payload: SignedCompanyLogoPayload = {
+    pid: String(profileStudentId),
+    uid: String(viewerCanonicalId),
+    v: versionHash,
+    exp
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', COMPANY_LOGO_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+
+  return `/api/market/company-profiles/${encodeURIComponent(String(profileStudentId))}/logo?v=${versionHash}&t=${payloadB64}.${sigB64}`;
+}
+
+function verifySignedCompanyLogoToken(
+  token: string,
+  expectedStudentId: string,
+  expectedVersionHash: string,
+  nowMs = Date.now()
+): { valid: boolean; payload?: SignedCompanyLogoPayload; reason?: string } {
+  if (!token || typeof token !== 'string') {
+    return { valid: false, reason: 'Token ausente' };
+  }
+  const parts = token.trim().split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { valid: false, reason: 'Formato de token inválido' };
+  }
+  const [payloadB64, providedSig] = parts;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', COMPANY_LOGO_SIGNING_KEY)
+      .update(payloadB64)
+      .digest('base64url');
+    const providedBuf = Buffer.from(providedSig, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      return { valid: false, reason: 'Firma HMAC inválida' };
+    }
+
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<SignedCompanyLogoPayload>;
+    if (
+      !parsed ||
+      typeof parsed.pid !== 'string' ||
+      typeof parsed.uid !== 'string' ||
+      typeof parsed.v !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp)
+    ) {
+      return { valid: false, reason: 'Payload incompleto' };
+    }
+
+    if (parsed.pid !== expectedStudentId) {
+      return { valid: false, reason: 'El perfil no coincide con el token' };
+    }
+    if (!parsed.uid.trim()) {
+      return { valid: false, reason: 'Identidad inválida en token' };
+    }
+    if (!/^[a-f0-9]{64}$/i.test(parsed.v) || parsed.v !== expectedVersionHash) {
+      return { valid: false, reason: 'Versión no coincide con el token' };
+    }
+    if (nowMs > parsed.exp) {
+      return { valid: false, reason: 'Token caducado' };
+    }
+
+    return {
+      valid: true,
+      payload: {
+        pid: parsed.pid,
+        uid: parsed.uid,
+        v: parsed.v,
+        exp: parsed.exp
+      }
+    };
+  } catch {
+    return { valid: false, reason: 'Error verificando token' };
+  }
+}
+
+function serializeCompanyProfileForViewer(profile: CompanyProfile, viewerCanonicalId: string): CompanyProfile {
+  if (!profile.logoUrl) {
+    return { ...profile };
+  }
+  const trimmed = profile.logoUrl.trim();
+  if (/^data:image\//i.test(trimmed)) {
+    return {
+      ...profile,
+      logoUrl: buildSignedCompanyLogoUrl(profile.studentId, viewerCanonicalId, profile.logoUrl)
+    };
+  }
+  return { ...profile };
+}
+
+function decodeRasterLogoDataUri(rawLogoUrl: string): { mime: string; buffer: Buffer } | null {
+  const match = rawLogoUrl.trim().match(/^data:(image\/(?:webp|jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) return null;
+  const rawMime = match[1].toLowerCase();
+  const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const cleanB64 = match[2].replace(/[\r\n\s]/g, '');
+  if (!cleanB64 || cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+    return null;
+  }
+  const buffer = Buffer.from(cleanB64, 'base64');
+  if (buffer.length === 0 || !isValidImageMagicBytes(normalizedMime, buffer)) {
+    return null;
+  }
+  return { mime: normalizedMime, buffer };
+}
+
+function getCachedOrDecodeCompanyLogo(
+  studentId: string,
+  versionHash: string,
+  rawLogoUrl: string
+): { mime: string; buffer: Buffer } | null {
+  const cacheKey = `${studentId}:${versionHash}`;
+  const existing = companyLogoBufferCache.get(cacheKey);
+  if (existing) {
+    // Refrescar orden LRU
+    companyLogoBufferCache.delete(cacheKey);
+    companyLogoBufferCache.set(cacheKey, existing);
+    return existing;
+  }
+
+  const decoded = decodeRasterLogoDataUri(rawLogoUrl);
+  if (!decoded) return null;
+
+  // Purgar versiones antiguas del mismo perfil en memoria
+  const prefix = `${studentId}:`;
+  for (const [k, v] of companyLogoBufferCache.entries()) {
+    if (k.startsWith(prefix) && k !== cacheKey) {
+      companyLogoBufferCache.delete(k);
+      companyLogoBufferCacheBytes -= v.buffer.length;
+    }
+  }
+
+  if (decoded.buffer.length <= MAX_LOGO_BUFFER_CACHE_BYTES) {
+    while (
+      (companyLogoBufferCache.size >= MAX_LOGO_BUFFER_CACHE_ENTRIES ||
+        companyLogoBufferCacheBytes + decoded.buffer.length > MAX_LOGO_BUFFER_CACHE_BYTES) &&
+      companyLogoBufferCache.size > 0
+    ) {
+      const oldestKey = companyLogoBufferCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldestVal = companyLogoBufferCache.get(oldestKey);
+      companyLogoBufferCache.delete(oldestKey);
+      if (oldestVal) companyLogoBufferCacheBytes -= oldestVal.buffer.length;
+    }
+    companyLogoBufferCache.set(cacheKey, decoded);
+    companyLogoBufferCacheBytes += decoded.buffer.length;
+  }
+
+  return decoded;
+}
+
+function isIfNoneMatchSatisfied(ifNoneMatchHeader: string | undefined, expectedEtag: string): boolean {
+  if (!ifNoneMatchHeader) return false;
+  const trimmedHeader = ifNoneMatchHeader.trim();
+  if (trimmedHeader === '*') return true;
+  const candidates = trimmedHeader.split(',').map(tag => tag.trim());
+  return candidates.some(tag => {
+    const normalized = tag.startsWith('W/') ? tag.slice(2).trim() : tag;
+    return normalized === expectedEtag;
+  });
+}
+
 app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
@@ -33184,7 +33386,88 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
     });
   }
 
-  res.json({ success: true, companyProfiles: profiles });
+  const viewerCanonicalId = getViewerCanonicalLogoId(authUser);
+  const serializedProfiles = profiles.map(p => serializeCompanyProfileForViewer(p, viewerCanonicalId));
+
+  res.json({ success: true, companyProfiles: serializedProfiles });
+});
+
+app.get('/api/market/company-profiles/:studentId/logo', async (req, res) => {
+  const studentId = String(req.params.studentId || '').trim();
+  const versionParam = typeof req.query.v === 'string' ? req.query.v.trim() : '';
+  const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+
+  if (!studentId || !versionParam || !tokenParam || !/^[a-f0-9]{64}$/i.test(versionParam)) {
+    return res.status(400).json({ error: 'Parámetros de solicitud de logotipo inválidos.' });
+  }
+
+  const tokenCheck = verifySignedCompanyLogoToken(tokenParam, studentId, versionParam);
+  if (!tokenCheck.valid || !tokenCheck.payload) {
+    return res.status(403).json({ error: 'Enlace de logotipo no autorizado o caducado.' });
+  }
+
+  const db = readDb();
+  let profile = (db.companyProfiles || []).find(p => p.studentId === studentId);
+  if (!profile && dbPool) {
+    try {
+      const resProf = await safeDbQuery(
+        'SELECT id, student_id, company_name, description, logo_url, level, updated_at FROM perfiles_empresa WHERE student_id = $1 LIMIT 1',
+        [studentId]
+      );
+      const row = resProf?.rows?.[0];
+      if (row) {
+        profile = {
+          id: String(row.id),
+          studentId: String(row.student_id),
+          companyName: String(row.company_name),
+          description: String(row.description || ''),
+          logoUrl: row.logo_url ? String(row.logo_url) : undefined,
+          level: Number(row.level || 1),
+          updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
+        };
+      }
+    } catch {
+      // Silenciar error interno sin filtrar secretos ni URLs
+    }
+  }
+
+  if (!profile || !profile.logoUrl) {
+    return res.status(404).json({ error: 'Logotipo de empresa no encontrado.' });
+  }
+
+  if (!/^data:/i.test(profile.logoUrl.trim())) {
+    return res.status(404).json({ error: 'El perfil no utiliza una imagen almacenada internamente.' });
+  }
+
+  const currentHash = computeCompanyLogoVersionHash(profile.logoUrl);
+  if (currentHash !== versionParam) {
+    return res.status(403).json({ error: 'La versión solicitada ya no coincide con el logotipo actual.' });
+  }
+
+  const decoded = getCachedOrDecodeCompanyLogo(studentId, currentHash, profile.logoUrl);
+  if (!decoded) {
+    return res.status(415).json({ error: 'Formato de logotipo no admitido.' });
+  }
+
+  const etag = `"${currentHash}"`;
+  const remainingSeconds = Math.floor((tokenCheck.payload.exp - Date.now()) / 1000);
+  const maxAgeSeconds = Math.min(COMPANY_LOGO_CACHE_SECONDS, Math.max(0, remainingSeconds));
+
+  res.setHeader('Cache-Control', `private, max-age=${maxAgeSeconds}`);
+  res.setHeader('ETag', etag);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.removeHeader('Pragma');
+  res.removeHeader('Expires');
+
+  const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+  if (isIfNoneMatchSatisfied(ifNoneMatch, etag)) {
+    return res.status(304).end();
+  }
+
+  res.setHeader('Content-Type', decoded.mime);
+  res.setHeader('Content-Length', String(decoded.buffer.length));
+  res.setHeader('Content-Disposition', 'inline');
+  return res.status(200).send(decoded.buffer);
 });
 
 const MAX_NEW_COMPANY_LOGO_BYTES = 200 * 1024; // 200 KB máximo decodificado para nuevas imágenes
@@ -33359,7 +33642,10 @@ app.post('/api/market/company-profile', requireAuth, async (req, res) => {
   await syncCompanyProfileToSupabase(profile);
   writeDb(db);
 
-  res.json({ success: true, profile, message: 'Perfil de empresa guardado correctamente.' });
+  const viewerCanonicalId = getViewerCanonicalLogoId(authUser);
+  const serializedProfile = serializeCompanyProfileForViewer(profile, viewerCanonicalId);
+
+  res.json({ success: true, profile: serializedProfile, message: 'Perfil de empresa guardado correctamente.' });
 });
 
 app.delete('/api/market/company-profile/:studentId', requireAuth, async (req, res) => {

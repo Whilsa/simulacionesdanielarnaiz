@@ -434,7 +434,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [profileDescription, setProfileDescription] = useState('');
-  const [profileLogoUrl, setProfileLogoUrl] = useState('');
+  const [profileLogoPreviewUrl, setProfileLogoPreviewUrl] = useState('');
+  const [profileExternalLogoUrl, setProfileExternalLogoUrl] = useState('');
+  const [profileLogoAction, setProfileLogoAction] = useState<'keep' | 'replace' | 'clear'>('keep');
+  const [profileLogoNewValue, setProfileLogoNewValue] = useState('');
   const [profileLogoError, setProfileLogoError] = useState<string | null>(null);
   const [isProcessingLogo, setIsProcessingLogo] = useState(false);
   const [isDeletingProfile, setIsDeletingProfile] = useState(false);
@@ -619,10 +622,23 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     }
   };
 
+  const isInternalSignedLogoUrl = (url?: string | null): boolean => {
+    if (!url) return false;
+    return url.trim().startsWith('/api/market/company-profiles/');
+  };
+
   const handleOpenMyProfileModal = () => {
     const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
+    const currentLogo = myProfile?.logoUrl || '';
     setProfileDescription(myProfile?.description || '');
-    setProfileLogoUrl(myProfile?.logoUrl || '');
+    setProfileLogoPreviewUrl(currentLogo);
+    setProfileExternalLogoUrl(
+      currentLogo && !isInternalSignedLogoUrl(currentLogo) && !/^data:/i.test(currentLogo)
+        ? currentLogo
+        : ''
+    );
+    setProfileLogoAction('keep');
+    setProfileLogoNewValue('');
     setProfileLogoError(null);
     setIsProfileModalOpen(true);
   };
@@ -631,15 +647,14 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     setProfileLogoError(null);
     setIsSubmitting(true);
     try {
-      const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
-      const previousLogoUrl = myProfile?.logoUrl || '';
-      const hasLogoChanged = profileLogoUrl !== previousLogoUrl;
       const bodyPayload: Record<string, any> = {
         studentId: currentUser.id,
         description: profileDescription,
       };
-      if (!myProfile || hasLogoChanged) {
-        bodyPayload.logoUrl = profileLogoUrl;
+      if (profileLogoAction === 'replace') {
+        bodyPayload.logoUrl = profileLogoNewValue;
+      } else if (profileLogoAction === 'clear') {
+        bodyPayload.logoUrl = '';
       }
 
       const res = await authFetch('/api/market/company-profile', {
@@ -681,7 +696,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         setShowDeleteProfileConfirm(false);
         setSelectedProfileToDelete(null);
         setProfileDescription('');
-        setProfileLogoUrl('');
+        setProfileLogoPreviewUrl('');
+        setProfileExternalLogoUrl('');
+        setProfileLogoAction('keep');
+        setProfileLogoNewValue('');
         fetchCompanyProfiles();
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al eliminar el perfil de empresa.' });
@@ -6513,9 +6531,9 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                 </label>
                 <div className="flex gap-3 items-center">
                   <div className="w-14 h-14 rounded-xl border border-slate-700 bg-slate-950 flex items-center justify-center shrink-0 overflow-hidden">
-                    {profileLogoUrl ? (
+                    {profileLogoPreviewUrl ? (
                       <img
-                        src={profileLogoUrl}
+                        src={profileLogoPreviewUrl}
                         alt="Logo Preview"
                         className="w-full h-full object-cover"
                         referrerPolicy="no-referrer"
@@ -6529,12 +6547,37 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                   <div className="flex-1 space-y-2">
                     <input
                       type="text"
-                      value={profileLogoUrl}
+                      value={profileExternalLogoUrl}
                       onChange={(e) => {
+                        const nextVal = e.target.value;
+                        const trimmedVal = nextVal.trim();
+                        const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
+                        const savedLogo = myProfile?.logoUrl || '';
                         setProfileLogoError(null);
-                        setProfileLogoUrl(e.target.value);
+                        setProfileExternalLogoUrl(nextVal);
+                        if (trimmedVal !== '') {
+                          setProfileLogoAction('replace');
+                          setProfileLogoNewValue(trimmedVal);
+                          setProfileLogoPreviewUrl(trimmedVal);
+                        } else if (savedLogo && (isInternalSignedLogoUrl(savedLogo) || /^data:/i.test(savedLogo))) {
+                          setProfileLogoAction('keep');
+                          setProfileLogoNewValue('');
+                          setProfileLogoPreviewUrl(savedLogo);
+                        } else if (savedLogo) {
+                          setProfileLogoAction('clear');
+                          setProfileLogoNewValue('');
+                          setProfileLogoPreviewUrl('');
+                        } else {
+                          setProfileLogoAction('keep');
+                          setProfileLogoNewValue('');
+                          setProfileLogoPreviewUrl('');
+                        }
                       }}
-                      placeholder="URL de imagen del logotipo (ej: https://...)"
+                      placeholder={
+                        profileLogoPreviewUrl && isInternalSignedLogoUrl(profileLogoPreviewUrl)
+                          ? 'Logotipo subido activo (pega una URL https://... solo para sustituirlo)'
+                          : 'URL de imagen del logotipo (ej: https://...)'
+                      }
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                     />
 
@@ -6556,7 +6599,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                             setIsProcessingLogo(true);
                             try {
                               const compressedDataUrl = await processCompanyLogoFile(file);
-                              setProfileLogoUrl(compressedDataUrl);
+                              setProfileExternalLogoUrl('');
+                              setProfileLogoNewValue(compressedDataUrl);
+                              setProfileLogoAction('replace');
+                              setProfileLogoPreviewUrl(compressedDataUrl);
                             } catch (err: any) {
                               setProfileLogoError(err?.message || 'No se pudo procesar la imagen seleccionada.');
                             } finally {
@@ -6565,6 +6611,23 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
                           }}
                         />
                       </label>
+                      {profileLogoPreviewUrl && (
+                        <button
+                          type="button"
+                          disabled={isProcessingLogo}
+                          onClick={() => {
+                            setProfileLogoError(null);
+                            setProfileExternalLogoUrl('');
+                            setProfileLogoNewValue('');
+                            setProfileLogoPreviewUrl('');
+                            setProfileLogoAction('clear');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-400 hover:text-rose-300 transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Quitar logotipo</span>
+                        </button>
+                      )}
                       <span className="text-[10px] text-slate-500">
                         Máx. 256×256 px · 150 KB (WebP/JPEG)
                       </span>
