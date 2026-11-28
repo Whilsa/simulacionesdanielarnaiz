@@ -59,6 +59,50 @@ const TEACHER_PRODUCT_PRESETS = {
   }
 };
 
+type TeacherSyncResource = 'users' | 'transfers' | 'logs' | 'supabaseStatus' | 'rmAnnouncements' | 'rmOrders';
+
+const TEACHER_POLL_TICK_MS = 5000;
+const TEACHER_RESOURCE_INTERVALS_MS = {
+  users: 30000,
+  transfersActive: 15000,
+  transfersBackground: 30000,
+  rmOrdersActive: 15000,
+  rmOrdersBackground: 30000,
+  rmAnnouncements: 30000,
+  logs: 45000,
+  supabaseStatus: 90000,
+} as const;
+
+const ALL_TEACHER_SYNC_RESOURCES: TeacherSyncResource[] = [
+  'users',
+  'transfers',
+  'rmOrders',
+  'rmAnnouncements',
+  'logs',
+  'supabaseStatus',
+];
+
+function getTeacherResourceIntervalMs(resource: TeacherSyncResource, tab: TeacherDashboardTab): number | null {
+  switch (resource) {
+    case 'users':
+      return TEACHER_RESOURCE_INTERVALS_MS.users;
+    case 'transfers':
+      return tab === 'transfers'
+        ? TEACHER_RESOURCE_INTERVALS_MS.transfersActive
+        : TEACHER_RESOURCE_INTERVALS_MS.transfersBackground;
+    case 'rmOrders':
+      return tab === 'raw_materials'
+        ? TEACHER_RESOURCE_INTERVALS_MS.rmOrdersActive
+        : TEACHER_RESOURCE_INTERVALS_MS.rmOrdersBackground;
+    case 'rmAnnouncements':
+      return tab === 'raw_materials' ? TEACHER_RESOURCE_INTERVALS_MS.rmAnnouncements : null;
+    case 'logs':
+      return tab === 'logs' ? TEACHER_RESOURCE_INTERVALS_MS.logs : null;
+    case 'supabaseStatus':
+      return tab === 'reset' ? TEACHER_RESOURCE_INTERVALS_MS.supabaseStatus : null;
+  }
+}
+
 export default function TeacherDashboard({ currentUser, initialTab, onLogout, onBackToHub }: TeacherDashboardProps) {
   const [activeTab, setActiveTab] = useState<TeacherDashboardTab>(initialTab || 'students');
   useEffect(() => {
@@ -172,14 +216,36 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [supabaseMsg, setSupabaseMsg] = useState('');
   const [supabaseErr, setSupabaseErr] = useState('');
 
+  const activeTabRef = useRef<TeacherDashboardTab>(activeTab);
+  activeTabRef.current = activeTab;
+
+  const currentUserRef = useRef<User>(currentUser);
+  currentUserRef.current = currentUser;
+
+  const isMountedRef = useRef(true);
+  const isCycleRunningRef = useRef(false);
+  const pendingRecheckRef = useRef(false);
+  const pendingMutationRefreshRef = useRef(false);
+  const cacheEpochRef = useRef(0);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lastFetchedAtRef = useRef<Record<TeacherSyncResource, number>>({
+    users: 0,
+    transfers: 0,
+    logs: 0,
+    supabaseStatus: 0,
+    rmAnnouncements: 0,
+    rmOrders: 0,
+  });
+
   const getTeacherAuthHeaders = (includeJson = false): Record<string, string> => {
     const headers: Record<string, string> = {};
     if (includeJson) {
       headers['Content-Type'] = 'application/json';
     }
-    if (currentUser?.sessionToken) {
-      headers['Authorization'] = `Bearer ${currentUser.sessionToken}`;
-      headers['x-session-token'] = currentUser.sessionToken;
+    const token = currentUserRef.current?.sessionToken;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+      headers['x-session-token'] = token;
     }
     return headers;
   };
@@ -255,76 +321,209 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     }
   };
 
-  useEffect(() => {
-    fetchData();
-    // Poll dashboard data every 4 seconds to maintain real-time sync with student activities
-    const interval = setInterval(fetchData, 4000);
-    return () => clearInterval(interval);
-  }, [activeTab]);
+  const fetchSingleResource = async (
+    resource: TeacherSyncResource,
+    authHeaders: Record<string, string>,
+    startEpoch: number
+  ): Promise<boolean> => {
+    const endpointMap: Record<TeacherSyncResource, string> = {
+      users: '/api/users?role=teacher',
+      transfers: '/api/transfers?role=teacher',
+      logs: '/api/logs',
+      supabaseStatus: '/api/supabase-status',
+      rmAnnouncements: '/api/raw-materials/announcements',
+      rmOrders: '/api/raw-materials/orders?studentId=profesor-1',
+    };
 
-  const fetchData = async () => {
     try {
-      const authHeaders = getTeacherAuthHeaders();
-      const [usersRes, transfersRes, logsRes, supabaseRes, annRes, ordRes] = await Promise.all([
-        fetch('/api/users?role=teacher', { headers: authHeaders }),
-        fetch('/api/transfers?role=teacher', { headers: authHeaders }),
-        fetch('/api/logs', { headers: authHeaders }),
-        fetch('/api/supabase-status', { headers: authHeaders }).catch(() => null),
-        fetch('/api/raw-materials/announcements', { headers: authHeaders }).catch(() => null),
-        fetch('/api/raw-materials/orders?studentId=profesor-1', { headers: authHeaders }).catch(() => null)
-      ]);
+      const res = await fetch(endpointMap[resource], { headers: authHeaders });
+      if (!isMountedRef.current) return false;
 
-      if (usersRes.status === 401 || transfersRes.status === 401 || logsRes.status === 401) {
-        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
-        return;
+      if (res.status === 401) {
+        return true;
       }
 
-      let usersList: User[] = [];
-      let transfersList: Transfer[] = [];
-      let logsList: SystemLog[] = [];
+      if (!res.ok) {
+        return false;
+      }
 
-      if (usersRes.ok && usersRes.headers.get('content-type')?.includes('application/json')) {
-        const usersData = await usersRes.json();
-        usersList = usersData.users || [];
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (
+        (resource === 'users' || resource === 'transfers' || resource === 'logs') &&
+        !isJson
+      ) {
+        return false;
       }
-      if (transfersRes.ok && transfersRes.headers.get('content-type')?.includes('application/json')) {
-        const transfersData = await transfersRes.json();
-        transfersList = (transfersData.transfers || []).sort((a: Transfer, b: Transfer) => {
-          const timeA = new Date(a.timestamp || (a as any).fecha || (a as any).date || 0).getTime();
-          const timeB = new Date(b.timestamp || (b as any).fecha || (b as any).date || 0).getTime();
-          if (timeA !== timeB) {
-            return timeB - timeA;
-          }
-          return String(b.id || '').localeCompare(String(a.id || ''));
-        });
+
+      const data = await res.json();
+      if (!isMountedRef.current || cacheEpochRef.current !== startEpoch) {
+        return false;
       }
-      if (logsRes.ok && logsRes.headers.get('content-type')?.includes('application/json')) {
-        const logsData = await logsRes.json();
-        logsList = logsData.logs || [];
-      }
-      if (supabaseRes && supabaseRes.ok) {
-        const sbData = await supabaseRes.json();
-        setSupabaseStatus(sbData);
-        if (sbData.dbUrlMasked && !supabaseUrlInput) {
-          setSupabaseUrlInput(sbData.dbUrlMasked);
+
+      switch (resource) {
+        case 'users':
+          setUsers(data.users || []);
+          break;
+        case 'transfers': {
+          const sortedTransfers = (data.transfers || []).sort((a: Transfer, b: Transfer) => {
+            const timeA = new Date(a.timestamp || (a as any).fecha || (a as any).date || 0).getTime();
+            const timeB = new Date(b.timestamp || (b as any).fecha || (b as any).date || 0).getTime();
+            if (timeA !== timeB) {
+              return timeB - timeA;
+            }
+            return String(b.id || '').localeCompare(String(a.id || ''));
+          });
+          setTransfers(sortedTransfers);
+          break;
         }
-      }
-      if (annRes && annRes.ok) {
-        const annData = await annRes.json();
-        if (annData.announcements) setRmAnnouncements(annData.announcements);
-      }
-      if (ordRes && ordRes.ok) {
-        const ordData = await ordRes.json();
-        if (ordData.orders) setRmOrders(ordData.orders);
+        case 'logs':
+          setLogs(data.logs || []);
+          break;
+        case 'supabaseStatus':
+          setSupabaseStatus(data);
+          if (data.dbUrlMasked) {
+            setSupabaseUrlInput((prev) => prev || data.dbUrlMasked);
+          }
+          break;
+        case 'rmAnnouncements':
+          if (data.announcements) setRmAnnouncements(data.announcements);
+          break;
+        case 'rmOrders':
+          if (data.orders) setRmOrders(data.orders);
+          break;
       }
 
-      setUsers(usersList);
-      setTransfers(transfersList);
-      setLogs(logsList);
+      return false;
     } catch (err) {
-      console.error('Error fetching dashboard data:', err);
+      console.error(`Error fetching dashboard resource (${resource}):`, err);
+      return false;
+    } finally {
+      if (isMountedRef.current && cacheEpochRef.current === startEpoch) {
+        lastFetchedAtRef.current[resource] = Date.now();
+      }
     }
   };
+
+  const runSyncCycle = async (options: { force?: boolean; allowWhenHidden?: boolean } = {}) => {
+    const { force = false, allowWhenHidden = false } = options;
+    if (!isMountedRef.current) return;
+    if (!allowWhenHidden && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+
+    if (isCycleRunningRef.current) {
+      if (force) {
+        pendingMutationRefreshRef.current = true;
+      } else {
+        pendingRecheckRef.current = true;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const tab = activeTabRef.current;
+    const dueResources = ALL_TEACHER_SYNC_RESOURCES.filter((resource) => {
+      const intervalMs = getTeacherResourceIntervalMs(resource, tab);
+      if (intervalMs === null) return false;
+      const lastFetched = lastFetchedAtRef.current[resource];
+      return force || lastFetched === 0 || now - lastFetched >= intervalMs;
+    });
+
+    if (dueResources.length === 0) {
+      return;
+    }
+
+    isCycleRunningRef.current = true;
+    const startEpoch = cacheEpochRef.current;
+
+    try {
+      const authHeaders = getTeacherAuthHeaders();
+      const results = await Promise.allSettled(
+        dueResources.map((resource) => fetchSingleResource(resource, authHeaders, startEpoch))
+      );
+
+      if (!isMountedRef.current) return;
+
+      const hasUnauthorized = results.some(
+        (result) => result.status === 'fulfilled' && result.value === true
+      );
+      if (hasUnauthorized) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+      }
+    } catch (err) {
+      console.error('Error in dashboard sync cycle:', err);
+    } finally {
+      isCycleRunningRef.current = false;
+      if (isMountedRef.current) {
+        const shouldForceFollowUp = pendingMutationRefreshRef.current;
+        const shouldRecheckFollowUp = pendingRecheckRef.current;
+        pendingMutationRefreshRef.current = false;
+        pendingRecheckRef.current = false;
+
+        if (shouldForceFollowUp) {
+          void runSyncCycle({ force: true });
+        } else if (shouldRecheckFollowUp && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+          void runSyncCycle();
+        }
+      }
+    }
+  };
+
+  const fetchData = async () => {
+    cacheEpochRef.current += 1;
+    ALL_TEACHER_SYNC_RESOURCES.forEach((resource) => {
+      lastFetchedAtRef.current[resource] = 0;
+    });
+    await runSyncCycle({ force: true, allowWhenHidden: true });
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    const stopPollingInterval = () => {
+      if (pollIntervalRef.current !== null) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+    };
+
+    const startPollingInterval = () => {
+      stopPollingInterval();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      pollIntervalRef.current = setInterval(() => {
+        void runSyncCycle();
+      }, TEACHER_POLL_TICK_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (!isMountedRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        stopPollingInterval();
+      } else {
+        startPollingInterval();
+        void runSyncCycle();
+      }
+    };
+
+    startPollingInterval();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      isMountedRef.current = false;
+      stopPollingInterval();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    void runSyncCycle();
+  }, [activeTab]);
 
   const handleManualExport = async () => {
     setBackupError('');
@@ -1041,7 +1240,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             }`}
           >
             <Package className="w-4 h-4" />
-            <span>Materias primas ({rmOrders.filter(o => o.status === 'pending').length})</span>
+            <span>Materias primas ({rmOrders.filter(o => (o.status as string) === 'pending' || o.status === 'pendiente').length})</span>
           </button>
           <button 
             onClick={() => setActiveTab('screwdriver_listings')}
@@ -1340,7 +1539,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                                   </div>
                                 ) : (
                                   <span className="text-lg font-bold font-mono text-emerald-700">
-                                    {ann.pricePerUnit.toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
+                                    {Number(ann.pricePerUnit ?? 0).toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
                                   </span>
                                 )}
                               </div>
@@ -1375,7 +1574,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                               <button
                                 onClick={() => {
                                   setEditingAnnId(ann.id);
-                                  setEditPriceInput(ann.pricePerUnit.toString());
+                                  setEditPriceInput(String(ann.pricePerUnit ?? 0));
                                 }}
                                 className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1"
                                 title="Editar precio rápidamente"
@@ -1413,7 +1612,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                       </p>
                     </div>
                     <span className="px-3 py-1 bg-amber-100 text-amber-800 text-xs font-bold rounded-full border border-amber-200">
-                      {rmOrders.filter(o => o.status === 'pending').length} pendientes
+                      {rmOrders.filter(o => (o.status as string) === 'pending' || o.status === 'pendiente').length} pendientes
                     </span>
                   </div>
 
@@ -1439,43 +1638,60 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                           {rmOrders.map((ord) => {
                             const student = users.find(u => u.id === ord.studentId);
                             const ann = rmAnnouncements.find(a => a.id === ord.announcementId);
+                            const orderAny = ord as any;
+                            const orderDateRaw = ord.requestedAt || orderAny.createdAt;
+                            const orderDateFormatted = orderDateRaw
+                              ? new Date(orderDateRaw).toLocaleString('es-ES')
+                              : 'Sin fecha';
+                            const orderMaterial = ord.materialTitle || orderAny.materialName || ann?.title || 'Materia prima';
+                            const orderUnit = orderAny.unit || (ann as any)?.unit || (ann?.isPallet ? 'Pallet' : 'u.');
+                            const orderTotal = Number(ord.totalAmount ?? orderAny.totalPrice ?? 0);
+                            const statusStr = String(ord.status || '');
+                            const isPending = statusStr === 'pending' || statusStr === 'pendiente';
+                            const isApproved = statusStr === 'approved' || statusStr === 'aprobado';
+                            const isRejected = statusStr === 'rejected' || statusStr === 'rechazado';
                             return (
                               <tr key={ord.id} className="hover:bg-slate-50">
                                 <td className="py-3 px-3">
                                   <div className="font-bold text-slate-900">{ord.studentName}</div>
                                   <div className="text-[11px] text-slate-400">
-                                    Nivel: {student?.level || 1} • {new Date(ord.createdAt).toLocaleString('es-ES')}
+                                    Nivel: {student?.level || 1} • {orderDateFormatted}
                                   </div>
                                 </td>
                                 <td className="py-3 px-3">
-                                  <div className="font-semibold text-slate-800">{ord.materialName}</div>
+                                  <div className="font-semibold text-slate-800">{orderMaterial}</div>
                                   <div className="text-[11px] text-slate-500">{ann?.presentation || ''}</div>
                                 </td>
                                 <td className="py-3 px-3 text-center font-bold font-mono text-slate-800">
-                                  {ord.quantity} {ord.unit}
+                                  {ord.quantity ?? 0} {orderUnit}
                                 </td>
                                 <td className="py-3 px-3 text-right font-bold font-mono text-emerald-700">
-                                  {ord.totalPrice.toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
+                                  {orderTotal.toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
                                 </td>
                                 <td className="py-3 px-3 text-center">
-                                  {ord.status === 'pending' && (
+                                  {isPending && (
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
                                       Pendiente
                                     </span>
                                   )}
-                                  {ord.status === 'approved' && (
+                                  {isApproved && (
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                       Aprobada
                                     </span>
                                   )}
-                                  {ord.status === 'rejected' && (
+                                  {isRejected && (
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
                                       Rechazada
                                     </span>
                                   )}
+                                  {!isPending && !isApproved && !isRejected && statusStr && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 capitalize">
+                                      {statusStr.replace(/_/g, ' ')}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="py-3 px-3 text-center">
-                                  {ord.status === 'pending' ? (
+                                  {isPending ? (
                                     <div className="flex justify-center gap-1.5">
                                       <button
                                         onClick={() => handleApproveOrder(ord.id)}
@@ -1569,7 +1785,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                                 <div>
                                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Precio unitario</span>
                                   <span className="text-lg font-bold font-mono text-emerald-700">
-                                    {ann.pricePerUnit.toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
+                                    {Number(ann.pricePerUnit ?? 0).toLocaleString('es-ES', { minimumFractionDigits: 2 })} €
                                   </span>
                                 </div>
 
@@ -3169,7 +3385,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                     <div className="text-slate-600">Vendedor: <strong className="text-slate-800">{deletingAnn.sellerName}</strong> (Nivel {deletingAnn.sellerLevel || 3})</div>
                   )}
                   <div className="text-slate-500">{deletingAnn.presentation}</div>
-                  <div className="font-mono font-bold text-emerald-700">{deletingAnn.pricePerUnit.toLocaleString('es-ES', { minimumFractionDigits: 2 })} € / ud</div>
+                  <div className="font-mono font-bold text-emerald-700">{Number(deletingAnn.pricePerUnit ?? 0).toLocaleString('es-ES', { minimumFractionDigits: 2 })} € / ud</div>
                 </div>
 
                 <div className="pt-2 flex space-x-3">
