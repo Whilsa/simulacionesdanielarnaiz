@@ -41874,7 +41874,13 @@ async function startServer() {
 
   // Serve static assets from public/ folder directly via Express
   const publicPath = path.join(process.cwd(), 'public');
-  app.use('/images', express.static(path.join(publicPath, 'images')));
+  app.use('/images', express.static(path.join(publicPath, 'images'), {
+    setHeaders: (res) => {
+      res.setHeader('Cache-Control', 'public, max-age=2592000');
+      res.removeHeader('Pragma');
+      res.removeHeader('Expires');
+    }
+  }));
   app.use(express.static(publicPath));
 
   // Vite integration for development
@@ -41886,6 +41892,15 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    app.use('/assets', express.static(path.join(distPath, 'assets'), {
+      setHeaders: (res, filePath) => {
+        if (!filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.removeHeader('Pragma');
+          res.removeHeader('Expires');
+        }
+      }
+    }));
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

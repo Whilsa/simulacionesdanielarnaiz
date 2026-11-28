@@ -27,7 +27,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isInitializing, setIsInitializing] = useState(true);
   const [activeModule, setActiveModule] = useState<'hub' | 'bank' | 'real_estate' | 'machinery' | 'jobs' | 'company' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court'>('hub');
-  const [rawMaterialsTab, setRawMaterialsTab] = useState<'catalogo' | 'mensajeria' | 'facturacion' | 'destornilladores_terminados'>('catalogo');
+  const [rawMaterialsTab, setRawMaterialsTab] = useState<'catalogo' | 'mensajeria' | 'facturacion'>('catalogo');
   const [teacherBankTab, setTeacherBankTab] = useState<'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings'>('students');
   const [availablePropertiesCount, setAvailablePropertiesCount] = useState<number>(5);
 
@@ -37,11 +37,6 @@ export default function App() {
 
   const handleOpenDirectMessaging = () => {
     setRawMaterialsTab('mensajeria');
-    setActiveModule('raw_materials');
-  };
-
-  const handleOpenFinishedScrewdrivers = () => {
-    setRawMaterialsTab('destornilladores_terminados');
     setActiveModule('raw_materials');
   };
 
@@ -305,7 +300,6 @@ export default function App() {
           currentUser={currentUser}
           onLogout={handleLogout}
           onBackToHub={() => setActiveModule('hub')}
-          onOpenFinishedScrewdrivers={handleOpenFinishedScrewdrivers}
         />
       );
     }
@@ -460,7 +454,6 @@ export default function App() {
           setActiveModule(module);
         }}
         onOpenDirectMessaging={handleOpenDirectMessaging}
-        onOpenFinishedScrewdrivers={handleOpenFinishedScrewdrivers}
         onOpenTeacherBackups={handleOpenTeacherBackups}
         onLogout={handleLogout}
         availablePropertiesCount={availablePropertiesCount}
