@@ -187,8 +187,8 @@ export default function App() {
   }, [activeModule]);
 
   useEffect(() => {
-    if (currentUser?.id) {
-      // Fetch property count for hub badge
+    if (currentUser?.id && activeModule === 'hub') {
+      // Fetch property count for hub badge only when MainHub is active
       authFetch('/api/properties', {}, currentUser.sessionToken)
         .then(res => (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : null)
         .then(data => {

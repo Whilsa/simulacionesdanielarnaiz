@@ -1369,5 +1369,4 @@ export interface StudentSessionData {
   officeOrders: OfficePurchaseOrder[];
   courtLawsuits: CourtLawsuit[];
   classmates: PublicClassmate[];
-  catalogs: StudentCatalogsData;
 }

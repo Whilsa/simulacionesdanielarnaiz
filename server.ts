@@ -13,7 +13,7 @@ import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
 import tls from 'tls';
-import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentCatalogsData, StudentSessionData } from './src/types.js';
+import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
 import { TELECOM_PLANS, OFFICE_STORE_CATALOG } from './src/lib/officeStoreData.js';
@@ -18727,21 +18727,7 @@ app.get('/api/student/session-init', async (req, res) => {
       projected30DaysTotal: Number(rawPaymentStatus.projected30DaysTotal || 0)
     };
 
-    // 5. Shared public catalogs (companyProfiles omitted from session-init to avoid redundant Base64 logo transfers; RawMaterialsPortal loads them on demand via /api/market/company-profiles)
-    const catalogAnns = enrichAnnouncementsWithSellerMetadata(
-      db.rawMaterialAnnouncements || [],
-      db.purchasedVehicles || [],
-      db.hiredEmployees || [],
-      db.acquisitions || []
-    );
-    const catalogs: StudentCatalogsData = {
-      properties: db.properties || [],
-      jobListings: (db.jobListings || []).filter(j => j.status === 'disponible'),
-      rawMaterialAnnouncements: catalogAnns,
-      companyProfiles: [],
-      screwdriverListings: canonicalUser.level === 2 ? (db.teacherScrewdriverListings || []) : undefined
-    };
-
+    // 5. Shared public catalogs omitted from session-init (unused by frontend; portals load their own catalogs on demand)
     const sessionData: StudentSessionData = {
       user: canonicalUser,
       transfers: studentTransfers,
@@ -18768,8 +18754,7 @@ app.get('/api/student/session-init', async (req, res) => {
       },
       officeOrders: studentOfficeOrders,
       courtLawsuits: studentCourtLawsuits,
-      classmates,
-      catalogs
+      classmates
     };
 
     res.json({
