@@ -34,6 +34,11 @@ export default function App() {
   // Price Alert Popup State for Student
   const [pendingPriceAlertAnn, setPendingPriceAlertAnn] = useState<RawMaterialAnnouncement | null>(null);
   const [showPriceAlertModal, setShowPriceAlertModal] = useState(false);
+  const [prefetchedAnnouncements, setPrefetchedAnnouncements] = useState<{
+    userId: string;
+    items: RawMaterialAnnouncement[];
+    fetchedAt: number;
+  } | null>(null);
 
   const handleOpenDirectMessaging = () => {
     setRawMaterialsTab('mensajeria');
@@ -113,6 +118,7 @@ export default function App() {
       console.warn('[Session Auth] Sesión no autorizada o token inválido. Redirigiendo al formulario de inicio de sesión.');
       localStorage.removeItem('bes_sim_user');
       setCurrentUser(null);
+      setPrefetchedAnnouncements(null);
     };
     window.addEventListener('auth:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
@@ -123,6 +129,7 @@ export default function App() {
     if (!currentUser || currentUser.role === 'teacher' || currentUser.username === 'pupdaniel') {
       setPendingPriceAlertAnn(null);
       setShowPriceAlertModal(false);
+      setPrefetchedAnnouncements(null);
       return;
     }
 
@@ -132,6 +139,11 @@ export default function App() {
         if (!res.ok) return;
         const data = await res.json();
         if (data && Array.isArray(data.announcements)) {
+          setPrefetchedAnnouncements({
+            userId: currentUser.id,
+            items: data.announcements,
+            fetchedAt: Date.now()
+          });
           const myAnnouncementsWithAlert = data.announcements.filter(
             (a: RawMaterialAnnouncement) =>
               a.sellerId === currentUser.id &&
@@ -215,6 +227,7 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     setCurrentUser(null);
+    setPrefetchedAnnouncements(null);
     setActiveModule('hub');
     try {
       localStorage.removeItem('bes_sim_user');
@@ -425,6 +438,23 @@ export default function App() {
               initialTab={rawMaterialsTab}
               onUserBalanceUpdated={handleUserBalanceUpdated}
               onRefreshUser={handleRefreshUser}
+              initialAnnouncements={
+                prefetchedAnnouncements && prefetchedAnnouncements.userId === currentUser.id
+                  ? prefetchedAnnouncements.items
+                  : undefined
+              }
+              initialAnnouncementsFetchedAt={
+                prefetchedAnnouncements && prefetchedAnnouncements.userId === currentUser.id
+                  ? prefetchedAnnouncements.fetchedAt
+                  : undefined
+              }
+              onAnnouncementsUpdated={(items) => {
+                setPrefetchedAnnouncements({
+                  userId: currentUser.id,
+                  items,
+                  fetchedAt: Date.now()
+                });
+              }}
             />
           </main>
         </div>

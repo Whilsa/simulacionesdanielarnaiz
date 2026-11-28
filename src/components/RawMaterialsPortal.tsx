@@ -78,6 +78,9 @@ interface RawMaterialsPortalProps {
   initialTab?: 'catalogo' | 'mensajeria' | 'facturacion';
   onRefreshUser?: () => void;
   onUserBalanceUpdated?: (newBalance: number) => void;
+  initialAnnouncements?: RawMaterialAnnouncement[];
+  initialAnnouncementsFetchedAt?: number;
+  onAnnouncementsUpdated?: (items: RawMaterialAnnouncement[]) => void;
 }
 
 interface RawMaterialCartItem {
@@ -138,7 +141,15 @@ const REALISTIC_PRICE_ALERT_TEMPLATES = [
   }
 ];
 
-export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshUser, onUserBalanceUpdated }: RawMaterialsPortalProps) {
+export default function RawMaterialsPortal({
+  currentUser,
+  initialTab,
+  onRefreshUser,
+  onUserBalanceUpdated,
+  initialAnnouncements,
+  initialAnnouncementsFetchedAt,
+  onAnnouncementsUpdated
+}: RawMaterialsPortalProps) {
   const isTeacher = currentUser.role === 'teacher' || currentUser.username === 'pupdaniel';
   const studentLevel = currentUser.level || 1;
   const isLevel1 = studentLevel === 1;
@@ -351,6 +362,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
   const isFetchingChatRef = useRef<string | null>(null);
   const inFlightChatPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const queuedChatPartnerRef = useRef<{ partnerId: string; isInitial: boolean } | null>(null);
+  const tradingPartnersRef = useRef<TradingPartner[]>(tradingPartners);
+  tradingPartnersRef.current = tradingPartners;
+  const onAnnouncementsUpdatedRef = useRef(onAnnouncementsUpdated);
+  onAnnouncementsUpdatedRef.current = onAnnouncementsUpdated;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -504,7 +519,17 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
 
   useEffect(() => {
     partnersLoadedRef.current = false;
-    fetchData();
+    const isFreshPrefetch =
+      Array.isArray(initialAnnouncements) &&
+      typeof initialAnnouncementsFetchedAt === 'number' &&
+      Date.now() - initialAnnouncementsFetchedAt < 60 * 1000;
+
+    if (isFreshPrefetch && !isTeacher) {
+      setAnnouncements(initialAnnouncements);
+      setLoading(false);
+    } else {
+      fetchData();
+    }
     fetchCompanyProfiles();
   }, [currentUser.id]);
 
@@ -966,10 +991,17 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
     }
   }, [activeMainTab]);
 
-  // Carga de la conversación al seleccionar o cambiar de interlocutor (sin polling periódico)
+  const selectedPartnerObj = selectedPartnerId
+    ? tradingPartners.find(p => p.id === selectedPartnerId)
+    : undefined;
+  const isSelectedPartnerContactAllowed = !selectedPartnerId || selectedPartnerId === currentUser.id
+    ? false
+    : (selectedPartnerObj ? getMarketContactPermission(selectedPartnerObj).allowed : true);
+
+  // Carga de la conversación al seleccionar o cambiar de interlocutor (sin re-dispararse al actualizar unreadCount en tradingPartners)
   useEffect(() => {
     if (activeMainTab === 'mensajeria' && selectedPartnerId) {
-      const partnerObj = tradingPartners.find(p => p.id === selectedPartnerId);
+      const partnerObj = tradingPartnersRef.current.find(p => p.id === selectedPartnerId);
       const perm = selectedPartnerId === currentUser.id
         ? { allowed: false, reason: 'No puedes consultar una conversación contigo mismo.' }
         : (partnerObj ? getMarketContactPermission(partnerObj) : { allowed: true });
@@ -980,7 +1012,23 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       }
       fetchChatMessages(selectedPartnerId, true).catch(() => {});
     }
-  }, [activeMainTab, selectedPartnerId, tradingPartners]);
+  }, [activeMainTab, selectedPartnerId, currentUser.id, isSelectedPartnerContactAllowed]);
+
+  const syncOrdersAndSessionAfterMessagingAction = async () => {
+    try {
+      if (isTeacher) {
+        const ordRes = await authFetch('/api/raw-materials/orders', {}, currentUser.sessionToken);
+        if (ordRes.ok) {
+          const ordData = await ordRes.json();
+          if (ordData.orders) setOrders(ordData.orders);
+        }
+      } else {
+        await refreshSession();
+      }
+    } catch (e) {
+      console.error('Error sincronizando sesión/pedidos tras acción de mensajería:', e);
+    }
+  };
 
   const handleSendMessage = async () => {
     const trimmed = chatInputText.trim();
@@ -1134,7 +1182,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
       setTimeout(() => scrollToBottom(true), 50);
-      fetchData(true);
+      syncOrdersAndSessionAfterMessagingAction();
     } catch (err: any) {
       setMsg({ type: 'error', text: err.message || 'Error al enviar la factura.' });
     } finally {
@@ -1246,7 +1294,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
       setTimeout(() => scrollToBottom(true), 50);
-      fetchData(true);
+      syncOrdersAndSessionAfterMessagingAction();
     } catch (err: any) {
       setMsg({ type: 'error', text: err.message || 'Error al firmar el pagaré.' });
     } finally {
@@ -1291,7 +1339,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      fetchData(true);
+      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -1341,7 +1389,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      fetchData(true);
+      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -1398,7 +1446,7 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      fetchData(true);
+      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -2284,7 +2332,10 @@ export default function RawMaterialsPortal({ currentUser, initialTab, onRefreshU
       const annRes = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
       if (annRes.ok) {
         const annData = await annRes.json();
-        if (annData.announcements) setAnnouncements(annData.announcements);
+        if (annData.announcements) {
+          setAnnouncements(annData.announcements);
+          onAnnouncementsUpdatedRef.current?.(annData.announcements);
+        }
       }
 
       if (isTeacher) {
