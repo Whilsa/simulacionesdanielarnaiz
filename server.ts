@@ -13,7 +13,7 @@ import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
 import tls from 'tls';
-import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData } from './src/types.js';
+import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
 import { TELECOM_PLANS, OFFICE_STORE_CATALOG } from './src/lib/officeStoreData.js';
@@ -5396,6 +5396,204 @@ function mapElectricityContractRowFromPg(row: any): ElectricityContract {
   };
 }
 
+function safeParseJsonField<T>(value: any, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return value as T;
+}
+
+async function resolveStudentFilterIdInPg(rawId: string): Promise<string> {
+  const cleanId = String(rawId || '').trim();
+  if (!cleanId || !dbPool) return cleanId;
+  const studentRes = await safeDbQuery(
+    `SELECT id FROM cuentas WHERE id = $1 OR LOWER(usuario) = LOWER($1) LIMIT 1`,
+    [cleanId]
+  );
+  if (studentRes && studentRes.rows && studentRes.rows.length > 0 && studentRes.rows[0].id) {
+    return String(studentRes.rows[0].id);
+  }
+  return cleanId;
+}
+
+function mapElectricityBillRowFromPg(row: any): ElectricityBill {
+  const parsedBreakdown = safeParseJsonField<any[]>(row.desglose_inmuebles, []);
+  const breakdown = Array.isArray(parsedBreakdown) ? parsedBreakdown : [];
+  return {
+    id: String(row.id),
+    billNumber: String(row.numero_factura || row.id),
+    studentId: String(row.alumno_id),
+    studentName: String(row.alumno_nombre || ''),
+    companyName: String(row.empresa_nombre || ''),
+    cifNif: String(row.cif_nif || ''),
+    contractId: String(row.contrato_id || ''),
+    cupsCode: String(row.cups_code || ''),
+    periodMonth: Number(row.mes || row.mes_periodo || 1),
+    periodYear: Number(row.anio || row.ano_periodo || new Date().getFullYear()),
+    startDate: String(row.fecha_inicio || ''),
+    endDate: String(row.fecha_fin || ''),
+    daysCount: Number(row.dias_facturados || 30),
+    contractedPowerKw: Number(row.potencia_contratada_kw || 15),
+    pricePerKwDay: Number(row.precio_kw_dia || 0.11),
+    powerAmount: Number(row.importe_potencia || 0),
+    totalKwh: Number(row.total_kwh || 0),
+    pricePerKwh: Number(row.precio_kwh || 0.14),
+    energyAmount: Number(row.importe_energia || 0),
+    equipmentRental: Number(row.alquiler_equipos || 0.85),
+    taxableBase: Number(row.base_imponible || 0),
+    electricityTax: Number(row.impuesto_electricidad || 0),
+    subtotalWithTax: Number((Number(row.base_imponible || 0) + Number(row.impuesto_electricidad || 0)).toFixed(2)),
+    ivaRate: Number(row.tipo_iva || 21),
+    ivaAmount: Number(row.importe_iva || 0),
+    totalAmount: Number(row.importe_total || row.importe || 0),
+    dueDate: new Date(row.fecha_vencimiento).toISOString(),
+    status: String(row.estado || 'pending') as any,
+    paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+    createdAt: row.creado_en
+      ? new Date(row.creado_en).toISOString()
+      : new Date(row.fecha_vencimiento || row.fecha_inicio || '2026-09-01T00:00:00.000Z').toISOString(),
+    propertyBreakdown: breakdown
+  };
+}
+
+function mapTelecomContractRowFromPg(row: any): TelecomContract {
+  return {
+    id: String(row.id),
+    studentId: String(row.alumno_id),
+    studentName: String(row.alumno_nombre),
+    planId: String(row.plan_id),
+    planName: String(row.plan_nombre || row.nombre_plan || ''),
+    provider: String(row.proveedor || 'IberTelecom Empresas'),
+    monthlyPrice: Number(row.precio_mensual || 0),
+    speedMbps: Number(row.velocidad_mbps || 0),
+    mobileLinesCount: Number(row.lineas_moviles || 0),
+    propertyId: row.inmueble_id ? String(row.inmueble_id) : '',
+    propertyTitle: row.inmueble_titulo ? String(row.inmueble_titulo) : '',
+    phoneNumber: row.numero_telefono ? String(row.numero_telefono) : undefined,
+    status: String(row.estado || 'active') as 'active' | 'cancelled',
+    contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : new Date().toISOString()
+  };
+}
+
+function mapTelecomInvoiceRowFromPg(row: any): TelecomInvoice {
+  const parsedItems = safeParseJsonField<any[]>(row.conceptos, []);
+  return {
+    id: String(row.id),
+    invoiceNumber: String(row.numero_factura || row.id),
+    studentId: String(row.alumno_id),
+    studentName: String(row.alumno_nombre),
+    companyName: String(row.empresa_nombre || row.alumno_nombre),
+    nifCif: String(row.nif_cif || ''),
+    contractId: String(row.contrato_id || ''),
+    planName: String(row.plan_nombre || ''),
+    provider: String(row.proveedor || 'IberTelecom'),
+    periodMonth: Number(row.mes || row.mes_periodo || 1),
+    periodYear: Number(row.anio || row.ano_periodo || new Date().getFullYear()),
+    issueDate: new Date(row.fecha_emision).toISOString(),
+    dueDate: new Date(row.fecha_vencimiento).toISOString(),
+    subtotal: Number(row.subtotal || 0),
+    ivaRate: Number(row.tipo_iva || 21),
+    ivaAmount: Number(row.importe_iva || 0),
+    totalAmount: Number(row.importe_total || row.importe || 0),
+    status: String(row.estado || 'pendiente') as 'pagado' | 'pendiente',
+    paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+    items: Array.isArray(parsedItems) ? parsedItems : [],
+    paymentMethod: row.metodo_pago ? String(row.metodo_pago) : 'Transferencia bancaria directa'
+  };
+}
+
+function mapOfficeOrderRowFromPg(row: any): OfficePurchaseOrder {
+  const parsedItems = safeParseJsonField<any[]>(row.items, []);
+  return {
+    id: String(row.id),
+    orderNumber: String(row.numero_pedido || row.id),
+    studentId: String(row.alumno_id),
+    studentName: String(row.alumno_nombre),
+    companyName: String(row.empresa_nombre || row.alumno_nombre),
+    nifCif: String(row.nif_cif || ''),
+    purchaseDate: new Date(row.fecha_compra).toISOString(),
+    items: Array.isArray(parsedItems) ? parsedItems : [],
+    subtotal: Number(row.subtotal || 0),
+    ivaRate: Number(row.tipo_iva || 21),
+    ivaAmount: Number(row.importe_iva || 0),
+    totalAmount: Number(row.importe_total || row.total || 0),
+    status: String(row.estado || 'completado_pagado') as 'completado_pagado',
+    paymentMethod: row.metodo_pago ? String(row.metodo_pago) : 'banco'
+  };
+}
+
+function mapCourtLawsuitRowFromPg(row: any): CourtLawsuit {
+  const atts = safeParseJsonField<any[]>(row.archivos_adjuntos, []);
+  const pnData = row.pagare_datos ? safeParseJsonField<any>(row.pagare_datos, undefined) : undefined;
+  const defAtts = row.contestacion_adjuntos ? safeParseJsonField<any[]>(row.contestacion_adjuntos, undefined as any) : undefined;
+  return {
+    id: String(row.id),
+    caseNumber: String(row.numero_autos || row.id),
+    courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
+    type: String(row.tipo) as any,
+    subtype: row.subtipo ? String(row.subtipo) as any : undefined,
+    plaintiffId: String(row.demandante_id),
+    plaintiffName: String(row.demandante_nombre),
+    plaintiffNif: rOrUndef(row.demandante_nif),
+    plaintiffIban: rOrUndef(row.demandante_iban),
+    defendantId: String(row.demandado_id),
+    defendantName: String(row.demandado_nombre),
+    defendantNif: rOrUndef(row.demandado_nif),
+    defendantIban: rOrUndef(row.demandado_iban),
+    claimedAmount: Number(row.cuantia_reclamada || 0),
+    interestAndCostsAmount: Number(row.intereses_costas || 0),
+    totalClaimAmount: Number(row.cuantia_total || row.cuantia_reclamada || 0),
+    contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : undefined,
+    goodsDescription: String(row.descripcion_bienes || ''),
+    facts: String(row.hechos || ''),
+    legalBasis: String(row.fundamentos_derecho || ''),
+    petitum: String(row.petitum || ''),
+    evidenceSummary: String(row.resumen_prueba || ''),
+    attachments: Array.isArray(atts) ? atts : [],
+    relatedOrderId: rOrUndef(row.pedido_relacionado_id),
+    promissoryNoteNumber: rOrUndef(row.pagare_numero),
+    promissoryNoteId: rOrUndef(row.pagare_id),
+    promissoryNoteDueDate: row.pagare_vencimiento ? new Date(row.pagare_vencimiento).toISOString() : undefined,
+    promissoryNoteData: pnData,
+    status: String(row.estado) as any,
+    createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
+    updatedAt: new Date(row.fecha_actualizacion || row.fecha_creacion || new Date()).toISOString(),
+    admissionDate: row.fecha_admision ? new Date(row.fecha_admision).toISOString() : undefined,
+    admissionNotes: rOrUndef(row.notas_admision),
+    resolutionDate: row.fecha_resolucion ? new Date(row.fecha_resolucion).toISOString() : undefined,
+    resolutionNotes: rOrUndef(row.notas_resolucion),
+    judgeComments: rOrUndef(row.comentarios_juez),
+    executionTransferId: rOrUndef(row.transferencia_ejecucion_id),
+    lawyerFeeAmount: row.minuta_abogado !== null && row.minuta_abogado !== undefined ? Number(row.minuta_abogado) : undefined,
+    lawyerFeeIva: row.minuta_iva !== null && row.minuta_iva !== undefined ? Number(row.minuta_iva) : undefined,
+    lawyerFeeTotal: row.minuta_total !== null && row.minuta_total !== undefined ? Number(row.minuta_total) : undefined,
+    lawyerFeeInvoiceNumber: rOrUndef(row.minuta_factura_num),
+    embargoDate: row.embargo_fecha ? new Date(row.embargo_fecha).toISOString() : undefined,
+    embargoAmount: row.embargo_importe !== null && row.embargo_importe !== undefined ? Number(row.embargo_importe) : undefined,
+    embargoTransferId: rOrUndef(row.embargo_transfer_id),
+    embargoNotes: rOrUndef(row.embargo_notas),
+    defendantAnswered: Boolean(row.contestacion_realizada),
+    defendantAnswerDate: row.contestacion_fecha ? new Date(row.contestacion_fecha).toISOString() : undefined,
+    defendantAnswerType: row.contestacion_tipo ? String(row.contestacion_tipo) as any : undefined,
+    defendantAnswerFacts: rOrUndef(row.contestacion_hechos),
+    defendantAnswerAttachments: Array.isArray(defAtts) ? defAtts : undefined,
+    defendantDeadlineDate: row.plazo_limite_contestacion ? new Date(row.plazo_limite_contestacion).toISOString() : undefined,
+    defendantLawyerFeeAmount: row.minuta_demandado_base !== null && row.minuta_demandado_base !== undefined ? Number(row.minuta_demandado_base) : undefined,
+    defendantLawyerFeeIva: row.minuta_demandado_iva !== null && row.minuta_demandado_iva !== undefined ? Number(row.minuta_demandado_iva) : undefined,
+    defendantLawyerFeeTotal: row.minuta_demandado_total !== null && row.minuta_demandado_total !== undefined ? Number(row.minuta_demandado_total) : undefined,
+    defendantLawyerFeeInvoiceNumber: rOrUndef(row.minuta_demandado_factura_num)
+  };
+}
+
+function rOrUndef(val: any): string | undefined {
+  return val !== null && val !== undefined && String(val) !== '' ? String(val) : undefined;
+}
+
 function buildProducedGoodsPayload(inv: any) {
   return {
     rodProductionMode: inv.rodProductionMode || null,
@@ -10740,37 +10938,56 @@ app.get('/api/properties', requireAuth, async (req, res) => {
   res.json({ properties });
 });
 
-// Get acquisitions (filtered by studentId if query parameter provided)
-app.get('/api/acquisitions', requireAuth, (req, res) => {
+// Get acquisitions (filtered by studentId; PostgreSQL as source of truth when configured)
+app.get('/api/acquisitions', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
-  if (!authUser) {
+  if (!authUser || !authUser.id) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
-  const requestedStudentId = req.query.studentId ? String(req.query.studentId).trim() : '';
-  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
     console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar adquisiciones de ${requestedStudentId}`);
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los inmuebles de otro alumno.' });
   }
   const sId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
-  const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
-  const now = Date.now();
-  if (sId) {
-    const session = getStudentSession(sId);
-    if (!bypass && session.acquisitions && (now - session.acquisitions.cachedAt < SESSION_CACHE_TTL_MS)) {
-      totalSessionCacheHits++;
-      return res.json(session.acquisitions.data);
+
+  if (dbPool) {
+    try {
+      let acqRes;
+      if (sId) {
+        const canonicalId = await resolveStudentFilterIdInPg(sId);
+        acqRes = await safeDbQuery(
+          `SELECT * FROM adquisiciones WHERE alumno_id = $1 ORDER BY fecha_compra DESC`,
+          [canonicalId]
+        );
+      } else {
+        acqRes = await safeDbQuery(
+          `SELECT * FROM adquisiciones ORDER BY fecha_compra DESC`
+        );
+      }
+      if (!acqRes || !Array.isArray(acqRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las adquisiciones en la base de datos.' });
+      }
+      const acquisitions = acqRes.rows.map(mapAcquisitionRowFromPg);
+      return res.json({ success: true, acquisitions });
+    } catch (err) {
+      console.error('[GET /api/acquisitions PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar las adquisiciones en la base de datos.' });
     }
   }
-  totalSessionCacheMisses++;
 
   const db = readDb();
-  let acquisitions = db.acquisitions || [];
+  let acquisitions = (db.acquisitions || []).slice();
   if (sId) {
-    acquisitions = acquisitions.filter(a => a.studentId === sId);
-    const session = getStudentSession(sId);
-    session.acquisitions = { data: { success: true, acquisitions }, cachedAt: Date.now() };
+    acquisitions = acquisitions.filter(a => String(a.studentId) === sId);
   }
-  res.json({ success: true, acquisitions });
+  acquisitions.sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+  return res.json({ success: true, acquisitions });
 });
 
 // Publish single property or batch/group of properties (Teacher only)
@@ -11660,6 +11877,57 @@ function updateFloorPlanAfterMachineryAcquisition(db: any, studentId: string, ta
 // GET machinery catalog
 app.get('/api/machinery/catalog', requireAuth, (req, res) => {
   res.json({ success: true, catalog: MACHINERY_CATALOG });
+});
+
+// GET student machinery acquisitions (strictly read-only; PG + memory parity)
+app.get('/api/student/machinery', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.query.userId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert Machinery] Usuario ${authUser.id} intentó consultar maquinaria de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar la maquinaria de otro alumno.' });
+  }
+
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let machRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        machRes = await safeDbQuery(
+          `SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 ORDER BY fecha_compra DESC`,
+          [canonicalId]
+        );
+      } else {
+        machRes = await safeDbQuery(
+          `SELECT * FROM maquinaria_adquisiciones ORDER BY fecha_compra DESC`
+        );
+      }
+      if (!machRes || !Array.isArray(machRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar la maquinaria en la base de datos.' });
+      }
+      const machinery = machRes.rows.map(mapMachineryRowFromPg);
+      return res.json({ success: true, machinery });
+    } catch (err) {
+      console.error('[GET /api/student/machinery PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar la maquinaria en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  const machinery = (db.machineryAcquisitions || [])
+    .filter(m => effectiveStudentId ? String(m.studentId) === effectiveStudentId : authUser.role === 'teacher')
+    .sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+  return res.json({ success: true, machinery });
 });
 
 // BUY machinery line
@@ -12958,8 +13226,6 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
         }
       }
       if (pgOblRes && pgOblRes.rows) {
-        const rentalMap = new Map<string, RentalInstallmentInvoice>();
-        for (const inv of rentalInvoices) rentalMap.set(inv.obligationId, inv);
         obligations = pgOblRes.rows
           .filter(row => !String(row.adquisicion_id || '').startsWith('promissory_'))
           .map(row => ({
@@ -12976,20 +13242,12 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
             installmentNumber: Number(row.numero_cuota || 1),
             totalInstallments: Number(row.total_cuotas || 1),
             penaltyInterest: row.intereses_demora !== null && row.intereses_demora !== undefined ? Number(row.intereses_demora) : 0,
-            penaltyPaid: Boolean(row.intereses_demora_pagados),
-            rentalInvoice: rentalMap.get(String(row.id))
+            penaltyPaid: Boolean(row.intereses_demora_pagados)
           }));
       }
     } catch (pgCompErr) {
       console.warn('[API Company] Error loading rental invoices/obligations from PG, using snapshot:', pgCompErr);
     }
-  } else {
-    const rentalMap = new Map<string, RentalInstallmentInvoice>();
-    for (const inv of rentalInvoices) rentalMap.set(inv.obligationId, inv);
-    obligations = obligations.map(o => ({
-      ...o,
-      rentalInvoice: o.rentalInvoice || rentalMap.get(o.id)
-    }));
   }
 
   const loans = (db.loans || []).filter(l => l.studentId === studentId && l.status === 'active');
@@ -13093,6 +13351,22 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
 
   const totalMonthlyRentCommitments = Number(rentedProperties.reduce((acc, r) => acc + (r.monthlyRent || 0), 0).toFixed(2));
 
+  const mergedRentalInvoices: RentalInstallmentInvoice[] = [];
+  const seenRentalIds = new Set<string>();
+  for (const inv of rentalInvoices) {
+    if (inv && !seenRentalIds.has(inv.id)) {
+      seenRentalIds.add(inv.id);
+      mergedRentalInvoices.push(inv);
+    }
+  }
+  for (const ob of obligations) {
+    if (ob.rentalInvoice && !seenRentalIds.has(ob.rentalInvoice.id)) {
+      seenRentalIds.add(ob.rentalInvoice.id);
+      mergedRentalInvoices.push(ob.rentalInvoice);
+    }
+  }
+  const serializedObligations = obligations.map(stripEmbeddedRentalInvoice);
+
   const companyResult = {
     company: {
       id: user.id,
@@ -13123,9 +13397,9 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
       purchasedVehiclesCount: (db.purchasedVehicles || []).filter(v => v.studentId === studentId).length
     },
     acquisitions,
-    obligations,
-    rentalInvoices,
-    loans,
+    obligations: serializedObligations,
+    rentalInvoices: mergedRentalInvoices,
+    loans: loans.map(stripLoanSchedule),
     machineryAcquisitions,
     naveFloorPlans: await getStudentFloorPlansAsync(studentId, db),
     hiredEmployees: studentHiredEmployees,
@@ -13726,6 +14000,59 @@ function addSafeMonths(baseDate: Date, monthsToAdd: number): Date {
   const maxDaysInTargetMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
   d.setDate(Math.min(targetDay, maxDaysInTargetMonth));
   return d;
+}
+
+function computeLoanScheduleSummary(schedule?: AmortizationRow[] | null): LoanScheduleSummary {
+  const rows = Array.isArray(schedule) ? schedule : [];
+  let paidInstallments = 0;
+  let unpaidInstallments = 0;
+  let unpaidAmountSum = 0;
+  let unpaidPrincipalSum = 0;
+
+  for (const row of rows) {
+    if (row && row.paid) {
+      paidInstallments += 1;
+    } else if (row) {
+      unpaidInstallments += 1;
+      unpaidAmountSum += Number(row.payment || 0);
+      unpaidPrincipalSum += Number(row.principal || 0);
+    }
+  }
+
+  return {
+    totalInstallments: rows.length,
+    paidInstallments,
+    unpaidInstallments,
+    unpaidAmountSum: Number(unpaidAmountSum.toFixed(2)),
+    unpaidPrincipalSum: Number(unpaidPrincipalSum.toFixed(2))
+  };
+}
+
+function stripLoanSchedule(loan: BankLoan): BankLoan {
+  const summary = Array.isArray(loan.schedule)
+    ? computeLoanScheduleSummary(loan.schedule)
+    : (loan.scheduleSummary || computeLoanScheduleSummary([]));
+  const { schedule: _omittedSchedule, ...rest } = loan;
+  return {
+    ...rest,
+    scheduleSummary: summary
+  };
+}
+
+function stripEmbeddedRentalInvoice(ob: PaymentObligation): PaymentObligation {
+  if (!ob || !('rentalInvoice' in ob) || ob.rentalInvoice === undefined) {
+    return ob;
+  }
+  const { rentalInvoice: _omittedRentalInvoice, ...rest } = ob;
+  return rest;
+}
+
+function stripOrderNegotiationHistory(order: RawMaterialOrder): RawMaterialOrder {
+  if (!order || !('negotiationHistory' in order) || order.negotiationHistory === undefined) {
+    return order;
+  }
+  const { negotiationHistory: _omittedHistory, ...rest } = order;
+  return rest;
 }
 
 function calculateFrenchAmortization(
@@ -18072,6 +18399,322 @@ app.get('/api/teacher/deferred-payments-audit', requireTeacher, (req, res) => {
 });
 
 // ============================================================================
+// FASE H5.3D.1: LIGHTWEIGHT HUB BOOTSTRAP ENDPOINT (STRICTLY READ-ONLY)
+// ============================================================================
+function computeStudentMarketGate(params: {
+  level: number;
+  telecomContracts: Array<{ status?: string }>;
+  officeOrders: Array<{ items?: any[]; cartItems?: any[] }>;
+  acquisitions: Array<{ id?: string; propertyId?: string; type?: string; propertyType?: string; title?: string; propertyTitle?: string; status?: string }>;
+  electricityContracts: Array<{ status?: string; propertyId?: string }>;
+  purchasedVehicles: Array<{ vehicleType?: string }>;
+  employees: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }>;
+}) {
+  const hasTelecomContract = params.telecomContracts.some((c) => c.status === 'active');
+
+  const hasOfficeDevice = params.officeOrders.some((order) => {
+    const items = order.items || order.cartItems || [];
+    return Array.isArray(items) && items.some((item: any) => {
+      const cat = item?.category || '';
+      const name = String(item?.itemName || item?.name || '').toLowerCase();
+      return (
+        ['sobremesa', 'portatiles', 'telefonos_fijos', 'telefonos_moviles'].includes(cat) ||
+        name.includes('ordenador') || name.includes('portátil') || name.includes('portatil') ||
+        name.includes('teléfono') || name.includes('telefono') || name.includes('pc') ||
+        name.includes('laptop') || name.includes('smartphone')
+      );
+    });
+  });
+
+  const warehouseAcquisitions = params.acquisitions.filter((a) => {
+    const t = String(a.type || a.propertyType || '').toLowerCase();
+    const title = String(a.propertyTitle || a.title || '').toLowerCase();
+    return a.status !== 'cancelado' && (
+      t === 'almacen' || t === 'almacén' || t === 'nave_industrial' ||
+      title.includes('almacen') || title.includes('almacén') || title.includes('nave')
+    );
+  });
+  const hasWarehouse = warehouseAcquisitions.length > 0;
+
+  const hasElectricityInWarehouse = params.electricityContracts.some((ec) => {
+    if (ec.status !== 'active') return false;
+    return warehouseAcquisitions.some((a) => a.propertyId === ec.propertyId || a.id === ec.propertyId);
+  });
+
+  const hasForklift = params.purchasedVehicles.some((v) => v.vehicleType === 'carretilla_elevadora');
+
+  const hasWarehouseWorker = params.employees.some((e) => {
+    if (e.status === 'despedido') return false;
+    const role = String(e.role || '').toLowerCase();
+    const title = String(e.title || e.jobTitle || '').toLowerCase();
+    return role === 'mozo_almacen' || role === 'mozo' || title.includes('mozo');
+  });
+
+  const userLevel = Number(params.level || 1);
+  const canAccessMarket = userLevel === 1
+    ? (hasTelecomContract && hasOfficeDevice)
+    : (hasTelecomContract && hasOfficeDevice && hasWarehouse && hasElectricityInWarehouse && hasForklift && hasWarehouseWorker);
+
+  return {
+    canAccessMarket,
+    hasTelecomContract,
+    hasOfficeDevice,
+    hasWarehouse,
+    hasElectricityInWarehouse,
+    hasForklift,
+    hasWarehouseWorker
+  };
+}
+
+app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  if (authUser.role !== 'student') {
+    return res.status(403).json({ error: 'Acceso denegado: este endpoint es exclusivo para alumnos.' });
+  }
+
+  // Identity is taken exclusively from the verified HMAC token (authUser.id).
+  // Reject explicit attempts to inspect another student's hub data.
+  const requestedId = String((req.headers['x-student-id'] as string) || (req.query.studentId as string) || (req.query.userId as string) || '').trim();
+  if (requestedId && requestedId !== authUser.id) {
+    console.warn(`[Security Alert HubBootstrap] Alumno ${authUser.id} intentó consultar el Hub de ${requestedId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los datos de otro alumno.' });
+  }
+
+  const cleanId = authUser.id;
+  let canonicalUser: User | null = null;
+  let usedPg = false;
+
+  if (dbPool) {
+    try {
+      const userRes = await safeDbQuery(
+        `SELECT id, alumno, saldo, usuario, account_number, role, level
+         FROM cuentas
+         WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
+         LIMIT 1`,
+        [cleanId]
+      );
+      if (userRes && Array.isArray(userRes.rows)) {
+        usedPg = true;
+        if (userRes.rows.length === 0) {
+          return res.status(404).json({ error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' });
+        }
+        const row = userRes.rows[0];
+        canonicalUser = {
+          id: String(row.id),
+          name: String(row.alumno),
+          username: row.usuario ? String(row.usuario) : cleanId,
+          accountNumber: String(row.account_number || ''),
+          balance: Number(row.saldo || 0),
+          role: 'student',
+          level: (Number(row.level || 1) as 1 | 2 | 3)
+        };
+      }
+    } catch (dbErr) {
+      console.warn('[Hub Bootstrap] Error consultando alumno en PostgreSQL:', dbErr);
+    }
+  }
+
+  let db: DatabaseSchema | null = null;
+  if (!canonicalUser) {
+    db = readDb();
+    const memUser = (db.users || []).find(
+      (u) => (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
+    );
+    if (!memUser) {
+      return res.status(404).json({ error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' });
+    }
+    canonicalUser = {
+      id: memUser.id,
+      name: memUser.name,
+      username: memUser.username,
+      accountNumber: memUser.accountNumber,
+      balance: Number(memUser.balance || 0),
+      role: 'student',
+      level: (Number(memUser.level || 1) as 1 | 2 | 3)
+    };
+  }
+
+  const sId = canonicalUser.id;
+  const userLevel = Number(canonicalUser.level || 1);
+
+  try {
+    let telecomContracts: Array<{ status?: string }> = [];
+    let officeOrders: Array<{ items?: any[]; cartItems?: any[] }> = [];
+    let acquisitions: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }> = [];
+    let electricityContracts: Array<{ status?: string; propertyId?: string }> = [];
+    let purchasedVehicles: Array<{ vehicleType?: string }> = [];
+    let employees: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }> = [];
+    let pendingPriceAlerts: RawMaterialAnnouncement[] = [];
+
+    if (dbPool && usedPg) {
+      const [
+        telConRes,
+        offOrdRes,
+        acqRes,
+        elecConRes,
+        vehRes,
+        empRes,
+        alertRes
+      ] = await Promise.all([
+        safeDbQuery(
+          `SELECT estado FROM contratos_telecom WHERE alumno_id = $1 AND estado = 'active' LIMIT 1`,
+          [sId]
+        ),
+        safeDbQuery(
+          `SELECT items FROM pedidos_oficina WHERE alumno_id = $1`,
+          [sId]
+        ),
+        userLevel >= 2
+          ? safeDbQuery(`SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo FROM adquisiciones WHERE alumno_id = $1`, [sId])
+          : Promise.resolve(null),
+        userLevel >= 2
+          ? safeDbQuery(`SELECT inmueble_id, estado FROM contratos_electricos WHERE alumno_id = $1 AND estado = 'active'`, [sId])
+          : Promise.resolve(null),
+        userLevel >= 2
+          ? safeDbQuery(`SELECT vehiculo_tipo FROM vehiculos_comprados WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' LIMIT 1`, [sId])
+          : Promise.resolve(null),
+        userLevel >= 2
+          ? safeDbQuery(`SELECT puesto, estado FROM empleados_contratados WHERE alumno_id = $1`, [sId])
+          : Promise.resolve(null),
+        safeDbQuery(
+          `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
+           FROM anuncios_materia_prima
+           WHERE seller_id = $1 AND price_alert IS NOT NULL
+           ORDER BY updated_at DESC`,
+          [sId]
+        )
+      ]);
+
+      if (telConRes?.rows) {
+        telecomContracts = telConRes.rows.map((r: any) => ({ status: String(r.estado || '') }));
+      }
+      if (offOrdRes?.rows) {
+        officeOrders = offOrdRes.rows.map((r: any) => {
+          let parsedItems: any[] = [];
+          if (r.items) {
+            try {
+              parsedItems = typeof r.items === 'string' ? JSON.parse(r.items) : r.items;
+            } catch {
+              parsedItems = [];
+            }
+          }
+          return { items: Array.isArray(parsedItems) ? parsedItems : [] };
+        });
+      }
+      if (acqRes?.rows) {
+        acquisitions = acqRes.rows.map((r: any) => ({
+          id: String(r.id),
+          propertyId: String(r.inmueble_id || ''),
+          propertyType: String(r.inmueble_tipo || ''),
+          propertyTitle: String(r.inmueble_titulo || '')
+        }));
+      }
+      if (elecConRes?.rows) {
+        electricityContracts = elecConRes.rows.map((r: any) => ({
+          propertyId: r.inmueble_id ? String(r.inmueble_id) : undefined,
+          status: String(r.estado || '')
+        }));
+      }
+      if (vehRes?.rows) {
+        purchasedVehicles = vehRes.rows.map((r: any) => ({
+          vehicleType: String(r.vehiculo_tipo || '')
+        }));
+      }
+      if (empRes?.rows) {
+        employees = empRes.rows.map((r: any) => ({
+          role: String(r.puesto || ''),
+          status: String(r.estado || 'activo')
+        }));
+      }
+      if (alertRes?.rows) {
+        pendingPriceAlerts = alertRes.rows
+          .map((row: any) => {
+            let parsedPriceAlert: any = undefined;
+            if (row.price_alert) {
+              try {
+                parsedPriceAlert = typeof row.price_alert === 'string' ? JSON.parse(row.price_alert) : row.price_alert;
+              } catch {
+                parsedPriceAlert = undefined;
+              }
+            }
+            return {
+              id: String(row.id),
+              materialType: String(row.material_type || 'hierro') as any,
+              title: String(row.title || ''),
+              presentation: String(row.presentation || 'Unidades'),
+              unitWeightKg: Number(row.unit_weight_kg || 0),
+              isPallet: Boolean(row.is_pallet),
+              pricePerUnit: Number(row.price_per_unit || 0),
+              description: '',
+              updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+              durationDays: 'indefinido' as const,
+              stock: 'ilimitado' as const,
+              active: Boolean(row.active),
+              sellerId: row.seller_id ? String(row.seller_id) : undefined,
+              isDesTornillo: Boolean(row.is_des_tornillo),
+              priceAlert: parsedPriceAlert
+            };
+          })
+          .filter((a: RawMaterialAnnouncement) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true);
+      }
+    } else {
+      const memDb = db || readDb();
+      telecomContracts = (memDb.telecomContracts || []).filter((c) => c.studentId === sId);
+      officeOrders = (memDb.officeOrders || []).filter((o) => o.studentId === sId);
+      if (userLevel >= 2) {
+        acquisitions = (memDb.acquisitions || []).filter((a) => a.studentId === sId);
+        electricityContracts = (memDb.electricityContracts || []).filter((ec) => ec.studentId === sId);
+        purchasedVehicles = (memDb.purchasedVehicles || []).filter((v) => v.studentId === sId);
+        employees = (memDb.hiredEmployees || []).filter((e) => e.studentId === sId);
+      }
+      pendingPriceAlerts = (memDb.rawMaterialAnnouncements || [])
+        .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
+        .map((a) => ({
+          id: a.id,
+          materialType: a.materialType,
+          title: a.title,
+          presentation: a.presentation,
+          unitWeightKg: a.unitWeightKg,
+          isPallet: a.isPallet,
+          pricePerUnit: a.pricePerUnit,
+          description: '',
+          updatedAt: a.updatedAt,
+          durationDays: 'indefinido' as const,
+          stock: 'ilimitado' as const,
+          active: a.active,
+          sellerId: a.sellerId,
+          isDesTornillo: a.isDesTornillo,
+          priceAlert: a.priceAlert
+        }));
+    }
+
+    const marketGate = computeStudentMarketGate({
+      level: userLevel,
+      telecomContracts,
+      officeOrders,
+      acquisitions,
+      electricityContracts,
+      purchasedVehicles,
+      employees
+    });
+
+    return res.json({
+      success: true,
+      user: sanitizeUserRecord(canonicalUser, true),
+      marketGate,
+      pendingPriceAlerts
+    });
+  } catch (err: any) {
+    console.error('[Hub Bootstrap Error]:', err);
+    return res.status(500).json({ error: 'Error al cargar la inicialización ligera del Hub.' });
+  }
+});
+
+// ============================================================================
 // FASE 2: CONSOLIDATED STUDENT SESSION INITIAL LOAD ENDPOINT (STRICTLY READ-ONLY)
 // ============================================================================
 app.get('/api/student/session-init', async (req, res) => {
@@ -18426,7 +19069,6 @@ app.get('/api/student/session-init', async (req, res) => {
             insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
             transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
             lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-            negotiationHistory: row.negotiation_history ? (typeof row.negotiation_history === 'string' ? JSON.parse(row.negotiation_history) : row.negotiation_history) : undefined,
             inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
             destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined
           };
@@ -18434,43 +19076,52 @@ app.get('/api/student/session-init', async (req, res) => {
       }
 
       if (loansRes && loansRes.rows) {
-        studentLoans = loansRes.rows.map(row => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre || ''),
-          studentAccount: String(row.alumno_cuenta || ''),
-          requestedAmount: Number(row.importe_solicitado || 0),
-          offeredAmount: Number(row.importe_ofrecido || 0),
-          approvedAmount: row.importe_concedido ? Number(row.importe_concedido) : undefined,
-          termMonths: Number(row.plazo_meses || 12),
-          annualInterestRate: Number(row.tipo_interes || 4.5),
-          euriborRate: Number(row.euribor || 3.50),
-          spread: Number(row.diferencial || 1.00),
-          openingFee: Number(row.comision_apertura || 0),
-          monthlyPayment: Number(row.cuota_mensual || 0),
-          amortizationFrequency: (row.modalidad as 'monthly' | 'annual') || 'monthly',
-          installmentPayment: row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0),
-          collateral: {
-            type: String(row.garantia_tipo || 'property') as ('property' | 'private_residence'),
-            propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
-            propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
-            surfaceM2: Number(row.garantia_superficie_m2 || 0),
-            appraisalValue: Number(row.garantia_valor_tasacion || 0)
-          },
-          status: String(row.estado) as any,
-          requiresTeacherApproval: Boolean(row.requiere_profesor),
-          teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
-          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-          acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
-          schedule: row.tabla_amortizacion ? (typeof row.tabla_amortizacion === 'string' ? JSON.parse(row.tabla_amortizacion) : row.tabla_amortizacion) : []
-        }));
+        studentLoans = loansRes.rows.map(row => {
+          let parsedSchedule: AmortizationRow[] = [];
+          if (typeof row.tabla_amortizacion === 'string') {
+            try {
+              parsedSchedule = JSON.parse(row.tabla_amortizacion);
+            } catch {
+              parsedSchedule = [];
+            }
+          } else if (Array.isArray(row.tabla_amortizacion)) {
+            parsedSchedule = row.tabla_amortizacion;
+          }
+
+          return {
+            id: String(row.id),
+            studentId: String(row.alumno_id),
+            studentName: String(row.alumno_nombre || ''),
+            studentAccount: String(row.alumno_cuenta || ''),
+            requestedAmount: Number(row.importe_solicitado || 0),
+            offeredAmount: Number(row.importe_ofrecido || 0),
+            approvedAmount: row.importe_concedido ? Number(row.importe_concedido) : undefined,
+            termMonths: Number(row.plazo_meses || 12),
+            annualInterestRate: Number(row.tipo_interes || 4.5),
+            euriborRate: Number(row.euribor || 3.50),
+            spread: Number(row.diferencial || 1.00),
+            openingFee: Number(row.comision_apertura || 0),
+            monthlyPayment: Number(row.cuota_mensual || 0),
+            amortizationFrequency: (row.modalidad as 'monthly' | 'annual') || 'monthly',
+            installmentPayment: row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0),
+            collateral: {
+              type: String(row.garantia_tipo || 'property') as ('property' | 'private_residence'),
+              propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
+              propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
+              surfaceM2: Number(row.garantia_superficie_m2 || 0),
+              appraisalValue: Number(row.garantia_valor_tasacion || 0)
+            },
+            status: String(row.estado) as any,
+            requiresTeacherApproval: Boolean(row.requiere_profesor),
+            teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
+            createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
+            acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
+            scheduleSummary: computeLoanScheduleSummary(parsedSchedule)
+          };
+        });
       }
 
       if (oblRes && oblRes.rows) {
-        const rentalMap = new Map<string, RentalInstallmentInvoice>();
-        for (const rInv of studentRentalInvoices) {
-          rentalMap.set(rInv.obligationId, rInv);
-        }
         studentObligations = oblRes.rows
           .filter(r => !String(r.adquisicion_id || '').startsWith('promissory_'))
           .map(r => ({
@@ -18487,8 +19138,7 @@ app.get('/api/student/session-init', async (req, res) => {
             installmentNumber: r.numero_cuota ? Number(r.numero_cuota) : undefined,
             totalInstallments: r.total_cuotas ? Number(r.total_cuotas) : undefined,
             penaltyInterest: r.intereses_demora ? Number(r.intereses_demora) : 0,
-            penaltyPaid: Boolean(r.intereses_demora_pagados),
-            rentalInvoice: rentalMap.get(String(r.id))
+            penaltyPaid: Boolean(r.intereses_demora_pagados)
           }));
       }
 
@@ -18681,14 +19331,10 @@ app.get('/api/student/session-init', async (req, res) => {
       studentFloorPlans = (db.naveFloorPlans || []).filter(f => f.studentId === sId);
       studentInventory = (db.rawMaterialInventories || []).find(i => i.studentId === sId) || null;
       studentRawOrders = (db.rawMaterialOrders || []).filter(o => o.studentId === sId || o.sellerId === sId);
-      studentLoans = (db.loans || []).filter(l => l.studentId === sId);
+      studentLoans = (db.loans || []).filter(l => l.studentId === sId).map(stripLoanSchedule);
       const memRentalInvoices = (db.rentalInvoices || []).filter(inv => inv.studentId === sId);
       studentRentalInvoices = memRentalInvoices;
-      const memRentalMap = new Map<string, RentalInstallmentInvoice>();
-      for (const rInv of memRentalInvoices) memRentalMap.set(rInv.obligationId, rInv);
-      studentObligations = (db.paymentObligations || [])
-        .filter(o => o.studentId === sId)
-        .map(o => ({ ...o, rentalInvoice: o.rentalInvoice || memRentalMap.get(o.id) }));
+      studentObligations = (db.paymentObligations || []).filter(o => o.studentId === sId);
       studentElecContracts = (db.electricityContracts || []).filter(c => c.studentId === sId);
       studentElecBills = (db.electricityBills || []).filter(b => b.studentId === sId);
       studentTelContracts = (db.telecomContracts || []).filter(c => c.studentId === sId);
@@ -18702,18 +19348,19 @@ app.get('/api/student/session-init', async (req, res) => {
 
     const sessionRentalInvoices: RentalInstallmentInvoice[] = [];
     const seenRentalIds = new Set<string>();
+    for (const rInv of studentRentalInvoices) {
+      if (rInv && !seenRentalIds.has(rInv.id)) {
+        seenRentalIds.add(rInv.id);
+        sessionRentalInvoices.push(rInv);
+      }
+    }
     for (const ob of studentObligations) {
       if (ob.rentalInvoice && !seenRentalIds.has(ob.rentalInvoice.id)) {
         seenRentalIds.add(ob.rentalInvoice.id);
         sessionRentalInvoices.push(ob.rentalInvoice);
       }
     }
-    for (const rInv of studentRentalInvoices) {
-      if (!seenRentalIds.has(rInv.id)) {
-        seenRentalIds.add(rInv.id);
-        sessionRentalInvoices.push(rInv);
-      }
-    }
+    const serializedStudentObligations = studentObligations.map(stripEmbeddedRentalInvoice);
 
     // 4. Calculate read-only student payment status without mutations
     const rawPaymentStatus = getStudentPaymentStatus(db, sId);
@@ -18740,9 +19387,9 @@ app.get('/api/student/session-init', async (req, res) => {
         rentalInvoices: sessionRentalInvoices
       },
       inventory: studentInventory,
-      rawMaterialOrders: studentRawOrders,
+      rawMaterialOrders: studentRawOrders.map(stripOrderNegotiationHistory),
       loans: studentLoans,
-      paymentObligations: studentObligations,
+      paymentObligations: serializedStudentObligations,
       paymentStatus,
       electricity: {
         contracts: studentElecContracts,
@@ -18928,7 +19575,7 @@ app.get('/api/loans', requireAuth, async (req, res) => {
           console.warn('[GET /api/loans Cache Sync Warning]:', cacheErr);
         }
 
-        return res.json({ success: true, loans: mappedLoans });
+        return res.json({ success: true, loans: mappedLoans.map(stripLoanSchedule) });
       }
     } catch (pgErr) {
       console.error('[GET /api/loans PostgreSQL Error]:', pgErr);
@@ -18954,7 +19601,135 @@ app.get('/api/loans', requireAuth, async (req, res) => {
     loans = loans.filter(l => targetIds.has(l.studentId?.toLowerCase()));
   }
 
-  res.json({ success: true, loans });
+  res.json({ success: true, loans: loans.map(stripLoanSchedule) });
+});
+
+// GET single loan full amortization schedule on demand (purely read-only, strict ownership check)
+app.get('/api/loans/:loanId/schedule', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const loanId = String(req.params.loanId || '').trim();
+  if (!loanId) {
+    return res.status(400).json({ error: 'El identificador del préstamo es requerido.' });
+  }
+
+  const checkLoanOwnership = async (loanOwnerId: string): Promise<boolean> => {
+    if (authUser.role === 'teacher') return true;
+    const normOwner = String(loanOwnerId || '').trim().toLowerCase();
+    if (!normOwner) return false;
+
+    const uid = String(authUser.id || '').trim().toLowerCase();
+    const uname = String(authUser.username || '').trim().toLowerCase();
+    if (normOwner === uid || (uname !== '' && normOwner === uname)) {
+      return true;
+    }
+
+    if (dbPool) {
+      try {
+        const studentRes = await safeDbQuery(
+          `SELECT id, usuario, account_number FROM cuentas
+           WHERE id = $1 OR LOWER(usuario) = LOWER($1)
+           LIMIT 1`,
+          [authUser.id]
+        );
+        const sRow = studentRes?.rows?.[0];
+        if (sRow) {
+          const allowed = new Set(
+            [sRow.id, sRow.usuario, sRow.account_number]
+              .filter(Boolean)
+              .map((v: any) => String(v).trim().toLowerCase())
+          );
+          if (allowed.has(normOwner)) return true;
+        }
+      } catch (lookupErr) {
+        console.warn('[GET /api/loans/:loanId/schedule] Error verificando titularidad en cuentas:', lookupErr);
+      }
+    } else {
+      const memDb = readDb();
+      const memUser = (memDb.users || []).find(
+        u => u.id === authUser.id || (uname !== '' && u.username?.toLowerCase() === uname)
+      );
+      if (memUser) {
+        const allowed = new Set(
+          [memUser.id, memUser.username, memUser.accountNumber]
+            .filter(Boolean)
+            .map(v => String(v).trim().toLowerCase())
+        );
+        if (allowed.has(normOwner)) return true;
+      }
+    }
+
+    return false;
+  };
+
+  if (dbPool) {
+    try {
+      const pgRes = await safeDbQuery(
+        `SELECT id, alumno_id, tabla_amortizacion
+         FROM prestamos
+         WHERE id = $1
+         LIMIT 1`,
+        [loanId]
+      );
+      if (!pgRes || !pgRes.rows || pgRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Préstamo no encontrado.' });
+      }
+
+      const row = pgRes.rows[0];
+      const ownerId = String(row.alumno_id || '');
+      const allowed = await checkLoanOwnership(ownerId);
+      if (!allowed) {
+        console.warn(`[Security Alert H5.3B.1] Usuario ${authUser.id} intentó consultar el cuadro de amortización del préstamo ${loanId} perteneciente a ${ownerId}`);
+        return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar el cuadro de amortización de otra empresa.' });
+      }
+
+      let schedule: AmortizationRow[] = [];
+      if (typeof row.tabla_amortizacion === 'string') {
+        try {
+          const parsed = JSON.parse(row.tabla_amortizacion);
+          schedule = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          schedule = [];
+        }
+      } else if (Array.isArray(row.tabla_amortizacion)) {
+        schedule = row.tabla_amortizacion;
+      }
+
+      return res.json({
+        success: true,
+        loanId: String(row.id),
+        schedule,
+        scheduleSummary: computeLoanScheduleSummary(schedule)
+      });
+    } catch (pgErr: any) {
+      console.error('[GET /api/loans/:loanId/schedule PostgreSQL Error]:', pgErr);
+      return res.status(500).json({ error: 'Error interno al consultar el cuadro de amortización.' });
+    }
+  }
+
+  // Fallback in-memory if PostgreSQL is unavailable
+  const db = readDb();
+  const loan = (db.loans || []).find(l => String(l.id) === loanId);
+  if (!loan) {
+    return res.status(404).json({ error: 'Préstamo no encontrado.' });
+  }
+
+  const allowed = await checkLoanOwnership(loan.studentId);
+  if (!allowed) {
+    console.warn(`[Security Alert H5.3B.1] Usuario ${authUser.id} intentó consultar el cuadro de amortización del préstamo ${loanId} perteneciente a ${loan.studentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar el cuadro de amortización de otra empresa.' });
+  }
+
+  const schedule = Array.isArray(loan.schedule) ? loan.schedule : [];
+  return res.json({
+    success: true,
+    loanId: String(loan.id),
+    schedule,
+    scheduleSummary: computeLoanScheduleSummary(schedule)
+  });
 });
 
 // Student requests a loan
@@ -22903,12 +23678,54 @@ app.post('/api/electricity/contract', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/electricity/bills', requireAuth, (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/electricity/bills', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert ElectricityBills] Usuario ${authUser.id} intentó consultar facturas eléctricas de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar las facturas eléctricas de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let billRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        billRes = await safeDbQuery(
+          `SELECT * FROM facturas_electricidad WHERE alumno_id = $1 ORDER BY COALESCE(creado_en, fecha_vencimiento) DESC, id DESC`,
+          [canonicalId]
+        );
+      } else {
+        billRes = await safeDbQuery(
+          `SELECT * FROM facturas_electricidad ORDER BY COALESCE(creado_en, fecha_vencimiento) DESC, id DESC`
+        );
+      }
+      if (!billRes || !Array.isArray(billRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las facturas eléctricas en la base de datos.' });
+      }
+      const bills = billRes.rows.map(mapElectricityBillRowFromPg);
+      bills.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      return res.json({ success: true, bills });
+    } catch (err) {
+      console.error('[GET /api/electricity/bills PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar las facturas eléctricas en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  const bills = (db.electricityBills || []).filter(b => b.studentId === studentId);
+  const bills = (db.electricityBills || [])
+    .filter(b => effectiveStudentId ? String(b.studentId) === effectiveStudentId : authUser.role === 'teacher');
   bills.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  res.json({ success: true, bills });
+  return res.json({ success: true, bills });
 });
 
 function getStudentFloorPlans(db: any, studentId: string): NaveFloorPlan[] {
@@ -23389,19 +24206,104 @@ app.get('/api/telecom/plans', requireAuth, (req, res) => {
   res.json({ success: true, plans: TELECOM_PLANS });
 });
 
-app.get('/api/telecom/contracts', requireAuth, (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/telecom/contracts', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert TelecomContracts] Usuario ${authUser.id} intentó consultar contratos telecom de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los contratos de telecomunicaciones de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let contractRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        contractRes = await safeDbQuery(
+          `SELECT * FROM contratos_telecom WHERE alumno_id = $1 AND estado = 'active' ORDER BY fecha_contrato DESC`,
+          [canonicalId]
+        );
+      } else {
+        contractRes = await safeDbQuery(
+          `SELECT * FROM contratos_telecom WHERE estado = 'active' ORDER BY fecha_contrato DESC`
+        );
+      }
+      if (!contractRes || !Array.isArray(contractRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los contratos de telecomunicaciones en la base de datos.' });
+      }
+      const contracts = contractRes.rows.map(mapTelecomContractRowFromPg);
+      return res.json({ success: true, contracts });
+    } catch (err) {
+      console.error('[GET /api/telecom/contracts PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar los contratos de telecomunicaciones en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  const contracts = (db.telecomContracts || []).filter(c => c.studentId === studentId && c.status === 'active');
-  res.json({ success: true, contracts });
+  const contracts = (db.telecomContracts || []).filter(
+    c => (effectiveStudentId ? String(c.studentId) === effectiveStudentId : authUser.role === 'teacher') && c.status === 'active'
+  );
+  return res.json({ success: true, contracts });
 });
 
-app.get('/api/telecom/invoices', requireAuth, (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/telecom/invoices', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert TelecomInvoices] Usuario ${authUser.id} intentó consultar facturas telecom de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar las facturas de telecomunicaciones de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let invRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        invRes = await safeDbQuery(
+          `SELECT * FROM facturas_telecom WHERE alumno_id = $1 ORDER BY fecha_emision DESC`,
+          [canonicalId]
+        );
+      } else {
+        invRes = await safeDbQuery(
+          `SELECT * FROM facturas_telecom ORDER BY fecha_emision DESC`
+        );
+      }
+      if (!invRes || !Array.isArray(invRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las facturas de telecomunicaciones en la base de datos.' });
+      }
+      const invoices = invRes.rows.map(mapTelecomInvoiceRowFromPg);
+      invoices.sort((a, b) => new Date(b.issueDate).getTime() - new Date(a.issueDate).getTime());
+      return res.json({ success: true, invoices });
+    } catch (err) {
+      console.error('[GET /api/telecom/invoices PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar las facturas de telecomunicaciones en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  const invoices = (db.telecomInvoices || []).filter(i => i.studentId === studentId);
+  const invoices = (db.telecomInvoices || []).filter(
+    i => effectiveStudentId ? String(i.studentId) === effectiveStudentId : authUser.role === 'teacher'
+  );
   invoices.sort((a, b) => new Date(b.issueDate).getTime() - new Date(a.issueDate).getTime());
-  res.json({ success: true, invoices });
+  return res.json({ success: true, invoices });
 });
 
 app.post('/api/telecom/contract', requireAuth, async (req, res) => {
@@ -23647,12 +24549,55 @@ app.post('/api/telecom/contract', requireAuth, async (req, res) => {
 });
 
 // OFFICE STORE API ENDPOINTS
-app.get('/api/office-store/orders', requireAuth, (req, res) => {
-  const { studentId } = req.query;
+app.get('/api/office-store/orders', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    console.warn(`[Security Alert OfficeOrders] Usuario ${authUser.id} intentó consultar pedidos de oficina de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los pedidos de equipamiento de otro alumno.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let ordRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        ordRes = await safeDbQuery(
+          `SELECT * FROM pedidos_oficina WHERE alumno_id = $1 ORDER BY fecha_compra DESC`,
+          [canonicalId]
+        );
+      } else {
+        ordRes = await safeDbQuery(
+          `SELECT * FROM pedidos_oficina ORDER BY fecha_compra DESC`
+        );
+      }
+      if (!ordRes || !Array.isArray(ordRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los pedidos de equipamiento en la base de datos.' });
+      }
+      const orders = ordRes.rows.map(mapOfficeOrderRowFromPg);
+      orders.sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+      return res.json({ success: true, orders });
+    } catch (err) {
+      console.error('[GET /api/office-store/orders PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar los pedidos de equipamiento en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  const orders = (db.officeOrders || []).filter((o: any) => o.studentId === studentId || String(o.studentId) === String(studentId));
+  const orders = (db.officeOrders || []).filter((o: any) =>
+    effectiveStudentId ? String(o.studentId) === effectiveStudentId : authUser.role === 'teacher'
+  );
   orders.sort((a: any, b: any) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
-  res.json({ success: true, orders });
+  return res.json({ success: true, orders });
 });
 
 app.post('/api/office-store/checkout', requireAuth, async (req, res) => {
@@ -24062,20 +25007,53 @@ function autoAssignForkliftsForStudent(db: any, studentId: string) {
 }
 
 // ================= VEHICLE DEALERSHIP ENDPOINTS =================
-app.get('/api/student/vehicles', requireAuth, (req, res) => {
+app.get('/api/student/vehicles', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
-  if (!authUser) {
+  if (!authUser || !authUser.id) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
-  const requestedStudentId = req.query.studentId ? String(req.query.studentId).trim() : '';
-  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
     console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó consultar los vehículos de ${requestedStudentId}`);
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los vehículos de otro alumno.' });
   }
   const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let vehRes;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        vehRes = await safeDbQuery(
+          `SELECT * FROM vehiculos_comprados WHERE alumno_id = $1 ORDER BY fecha_compra DESC`,
+          [canonicalId]
+        );
+      } else {
+        vehRes = await safeDbQuery(
+          `SELECT * FROM vehiculos_comprados ORDER BY fecha_compra DESC`
+        );
+      }
+      if (!vehRes || !Array.isArray(vehRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los vehículos en la base de datos.' });
+      }
+      const vehicles = vehRes.rows.map(mapVehicleRowFromPg);
+      return res.json({ success: true, vehicles });
+    } catch (err) {
+      console.error('[GET /api/student/vehicles PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar los vehículos en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  const list = (db.purchasedVehicles || []).filter(v => effectiveStudentId ? String(v.studentId) === effectiveStudentId : false);
-  res.json({ success: true, vehicles: list });
+  const list = (db.purchasedVehicles || [])
+    .filter(v => effectiveStudentId ? String(v.studentId) === effectiveStudentId : authUser.role === 'teacher')
+    .sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+  return res.json({ success: true, vehicles: list });
 });
 
 app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
@@ -28453,7 +29431,138 @@ app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
     );
   }
   orders.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
-  res.json({ success: true, orders });
+  res.json({ success: true, orders: orders.map(stripOrderNegotiationHistory) });
+});
+
+// GET single raw material order full negotiation history on demand (purely read-only, strict buyer/seller/teacher check)
+app.get('/api/raw-materials/orders/:orderId/negotiation-history', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const orderId = String(req.params.orderId || '').trim();
+  if (!orderId) {
+    return res.status(400).json({ error: 'El identificador del pedido es requerido.' });
+  }
+
+  const parseNegotiationHistoryValue = (raw: any): NegotiationHistoryEntry[] => {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
+  const canAccessOrder = async (buyerId?: string, sellerId?: string): Promise<boolean> => {
+    if (authUser.role === 'teacher') return true;
+
+    const normBuyer = String(buyerId || '').trim().toLowerCase();
+    const normSeller = String(sellerId || '').trim().toLowerCase();
+    const allowed = new Set<string>(
+      [authUser.id, authUser.username]
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase())
+    );
+
+    if ((normBuyer && allowed.has(normBuyer)) || (normSeller && allowed.has(normSeller))) {
+      return true;
+    }
+
+    if (dbPool) {
+      try {
+        const studentRes = await safeDbQuery(
+          `SELECT id, usuario, account_number FROM cuentas
+           WHERE id = $1 OR LOWER(usuario) = LOWER($1)
+           LIMIT 1`,
+          [authUser.id]
+        );
+        const sRow = studentRes?.rows?.[0];
+        if (sRow) {
+          for (const candidate of [sRow.id, sRow.usuario, sRow.account_number]) {
+            if (candidate) allowed.add(String(candidate).trim().toLowerCase());
+          }
+          if ((normBuyer && allowed.has(normBuyer)) || (normSeller && allowed.has(normSeller))) {
+            return true;
+          }
+        }
+      } catch (lookupErr) {
+        console.warn('[GET /api/raw-materials/orders/:orderId/negotiation-history] Error verificando permisos en cuentas:', lookupErr);
+      }
+    } else {
+      const memDb = readDb();
+      const uname = String(authUser.username || '').trim().toLowerCase();
+      const memUser = (memDb.users || []).find(
+        u => u.id === authUser.id || (uname !== '' && u.username?.toLowerCase() === uname)
+      );
+      if (memUser) {
+        for (const candidate of [memUser.id, memUser.username, memUser.accountNumber]) {
+          if (candidate) allowed.add(String(candidate).trim().toLowerCase());
+        }
+        if ((normBuyer && allowed.has(normBuyer)) || (normSeller && allowed.has(normSeller))) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  };
+
+  if (dbPool) {
+    try {
+      const pgRes = await safeDbQuery(
+        `SELECT id, alumno_id, seller_id, estado, last_turn_user_id, negotiation_history
+         FROM materias_primas_pedidos
+         WHERE id = $1
+         LIMIT 1`,
+        [orderId]
+      );
+      const row = pgRes?.rows?.[0];
+      if (row) {
+        const authorized = await canAccessOrder(String(row.alumno_id || ''), row.seller_id ? String(row.seller_id) : '');
+        if (!authorized) {
+          return res.status(403).json({
+            error: 'Acceso denegado: no tienes permiso para consultar el historial de negociación de este pedido.'
+          });
+        }
+        return res.json({
+          success: true,
+          orderId: String(row.id),
+          status: row.estado ? String(row.estado) : undefined,
+          lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
+          negotiationHistory: parseNegotiationHistoryValue(row.negotiation_history)
+        });
+      }
+    } catch (pgErr) {
+      console.warn('[GET /api/raw-materials/orders/:orderId/negotiation-history] Error consultando PostgreSQL, intentando fallback en memoria:', pgErr);
+    }
+  }
+
+  const db = readDb();
+  const memOrder = (db.rawMaterialOrders || []).find(o => o.id === orderId);
+  if (!memOrder) {
+    return res.status(404).json({ error: 'Pedido de materias primas no encontrado.' });
+  }
+
+  const authorized = await canAccessOrder(memOrder.studentId, memOrder.sellerId);
+  if (!authorized) {
+    return res.status(403).json({
+      error: 'Acceso denegado: no tienes permiso para consultar el historial de negociación de este pedido.'
+    });
+  }
+
+  return res.json({
+    success: true,
+    orderId: memOrder.id,
+    status: memOrder.status,
+    lastTurnUserId: memOrder.lastTurnUserId,
+    negotiationHistory: Array.isArray(memOrder.negotiationHistory) ? memOrder.negotiationHistory : []
+  });
 });
 
 function getRandomSpanishCommercialBuyerName(): string {
@@ -38989,13 +40098,13 @@ function addBusinessDays(startDate: Date, days: number): Date {
   return curDate;
 }
 
-// Get all lawsuits for a user (or all if teacher/judge)
-app.get('/api/court/lawsuits', requireAuth, (req, res) => {
+// Get all lawsuits for a user (or all if teacher/judge; PostgreSQL as source of truth when configured)
+app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
-  if (!authUser) {
+  if (!authUser || !authUser.id) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
-  const requestedUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+  const requestedUserId = String(req.query.userId || req.query.studentId || req.headers['x-student-id'] || '').trim();
   if (
     authUser.role !== 'teacher' &&
     requestedUserId &&
@@ -39006,15 +40115,85 @@ app.get('/api/court/lawsuits', requireAuth, (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los procedimientos judiciales de otro usuario.' });
   }
 
+  if (dbPool) {
+    try {
+      if (authUser.role === 'teacher') {
+        if (!requestedUserId) {
+          const allRes = await safeDbQuery(`SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
+          if (!allRes || !Array.isArray(allRes.rows)) {
+            return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
+          }
+          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg) });
+        }
+
+        const userLookup = await safeDbQuery(
+          `SELECT id, usuario, role FROM cuentas WHERE id = $1 OR LOWER(usuario) = LOWER($1) LIMIT 1`,
+          [requestedUserId]
+        );
+        if (!userLookup || !Array.isArray(userLookup.rows)) {
+          return res.status(503).json({ error: 'Error al verificar usuario en la base de datos.' });
+        }
+        const targetRow = userLookup.rows[0];
+        const isJudgeTarget = targetRow
+          ? (
+              String(targetRow.role || '') === 'teacher' ||
+              String(targetRow.usuario || '').toLowerCase() === 'pupdaniel' ||
+              String(targetRow.id || '') === 'pupdaniel' ||
+              String(targetRow.id || '').toLowerCase().includes('pupdaniel')
+            )
+          : (
+              requestedUserId === authUser.id ||
+              requestedUserId === 'profesor-1' ||
+              requestedUserId === 'pupdaniel' ||
+              requestedUserId.toLowerCase().includes('pupdaniel')
+            );
+
+        if (!targetRow && !isJudgeTarget) {
+          return res.status(404).json({ error: 'Usuario no encontrado' });
+        }
+
+        if (isJudgeTarget) {
+          const allRes = await safeDbQuery(`SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
+          if (!allRes || !Array.isArray(allRes.rows)) {
+            return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
+          }
+          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg) });
+        }
+
+        const canonicalTargetId = String(targetRow.id);
+        const targetRes = await safeDbQuery(
+          `SELECT * FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
+          [canonicalTargetId]
+        );
+        if (!targetRes || !Array.isArray(targetRes.rows)) {
+          return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
+        }
+        return res.json({ success: true, lawsuits: targetRes.rows.map(mapCourtLawsuitRowFromPg) });
+      }
+
+      const studentLawsuitsRes = await safeDbQuery(
+        `SELECT * FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
+        [authUser.id]
+      );
+      if (!studentLawsuitsRes || !Array.isArray(studentLawsuitsRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
+      }
+      return res.json({ success: true, lawsuits: studentLawsuitsRes.rows.map(mapCourtLawsuitRowFromPg) });
+    } catch (err) {
+      console.error('[GET /api/court/lawsuits PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  if (!db.courtLawsuits) db.courtLawsuits = [];
+  const allLawsuits = (db.courtLawsuits || []).slice();
 
   if (authUser.role === 'teacher') {
     if (!requestedUserId) {
-      return res.json({ success: true, lawsuits: db.courtLawsuits });
+      return res.json({ success: true, lawsuits: allLawsuits });
     }
 
-    const user = db.users.find(u => u.id === requestedUserId);
+    const user = (db.users || []).find(u => u.id === requestedUserId || u.username?.toLowerCase() === requestedUserId.toLowerCase());
     const isJudgeTarget = user
       ? (
           user.role === 'teacher' ||
@@ -39034,16 +40213,17 @@ app.get('/api/court/lawsuits', requireAuth, (req, res) => {
     }
 
     if (isJudgeTarget) {
-      return res.json({ success: true, lawsuits: db.courtLawsuits });
+      return res.json({ success: true, lawsuits: allLawsuits });
     }
 
-    const targetLawsuits = db.courtLawsuits.filter(
-      l => l.plaintiffId === requestedUserId || l.defendantId === requestedUserId
+    const canonicalTargetId = user ? user.id : requestedUserId;
+    const targetLawsuits = allLawsuits.filter(
+      l => l.plaintiffId === canonicalTargetId || l.defendantId === canonicalTargetId
     );
     return res.json({ success: true, lawsuits: targetLawsuits });
   }
 
-  const userLawsuits = db.courtLawsuits.filter(
+  const userLawsuits = allLawsuits.filter(
     l => l.plaintiffId === authUser.id || l.defendantId === authUser.id
   );
 

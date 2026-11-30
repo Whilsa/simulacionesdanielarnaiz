@@ -8,7 +8,7 @@ import { User, RawMaterialAnnouncement } from './types.js';
 import LoginForm from './components/LoginForm.js';
 import TeacherDashboard from './components/TeacherDashboard.js';
 import StudentDashboard from './components/StudentDashboard.js';
-import MainHub from './components/MainHub.js';
+import MainHub, { HubMarketGate } from './components/MainHub.js';
 import RealEstatePortal from './components/RealEstatePortal.js';
 import CompanyDashboard from './components/CompanyDashboard.js';
 import MachineryPortal from './components/MachineryPortal.js';
@@ -22,6 +22,8 @@ import PriceAlertModal from './components/PriceAlertModal.js';
 import { ArrowLeft, Landmark } from 'lucide-react';
 import { StudentSessionProvider } from './context/StudentSessionContext.js';
 import { authFetch } from './lib/authHeaders.js';
+import { clearLoanScheduleCache } from './lib/loanSchedule.js';
+import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory.js';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -29,16 +31,63 @@ export default function App() {
   const [activeModule, setActiveModule] = useState<'hub' | 'bank' | 'real_estate' | 'machinery' | 'jobs' | 'company' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court'>('hub');
   const [rawMaterialsTab, setRawMaterialsTab] = useState<'catalogo' | 'mensajeria' | 'facturacion'>('catalogo');
   const [teacherBankTab, setTeacherBankTab] = useState<'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings'>('students');
-  const [availablePropertiesCount, setAvailablePropertiesCount] = useState<number>(5);
 
-  // Price Alert Popup State for Student
+  // Price Alert Popup State & Lightweight Hub Bootstrap for Student
   const [pendingPriceAlertAnn, setPendingPriceAlertAnn] = useState<RawMaterialAnnouncement | null>(null);
   const [showPriceAlertModal, setShowPriceAlertModal] = useState(false);
-  const [prefetchedAnnouncements, setPrefetchedAnnouncements] = useState<{
+  const [hubBootstrap, setHubBootstrap] = useState<{
     userId: string;
-    items: RawMaterialAnnouncement[];
-    fetchedAt: number;
+    marketGate: HubMarketGate | null;
+    pendingPriceAlerts: RawMaterialAnnouncement[];
   } | null>(null);
+
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const restoredBootstrapUserRef = useRef<string | null>(null);
+  const prevActiveModuleRef = useRef<string>('hub');
+
+  const isStudentAccount = (u: Partial<User> | null | undefined): boolean => {
+    if (!u) return false;
+    return u.role === 'student' && String(u.username || '').toLowerCase() !== 'pupdaniel' && u.id !== 'profesor-1';
+  };
+
+  const applyPendingPriceAlerts = useCallback((user: User, alerts?: RawMaterialAnnouncement[]) => {
+    if (!alerts || !Array.isArray(alerts)) {
+      setPendingPriceAlertAnn(null);
+      setShowPriceAlertModal(false);
+      return;
+    }
+
+    const myAnnouncementsWithAlert = alerts.filter(
+      (a: RawMaterialAnnouncement) =>
+        a.sellerId === user.id &&
+        a.priceAlert &&
+        a.priceAlert.active === true
+    );
+
+    let selectedAnn: RawMaterialAnnouncement | null = null;
+    for (const ann of myAnnouncementsWithAlert) {
+      const dismissedKey = `seen_price_alert_${user.id}_${ann.id}_${ann.priceAlert!.timestamp}`;
+      let seen = false;
+      try {
+        seen = localStorage.getItem(dismissedKey) === 'true';
+      } catch {
+        seen = false;
+      }
+      if (!seen) {
+        selectedAnn = ann;
+        break;
+      }
+    }
+
+    if (selectedAnn) {
+      setPendingPriceAlertAnn(selectedAnn);
+      setShowPriceAlertModal(true);
+    } else {
+      setPendingPriceAlertAnn(null);
+      setShowPriceAlertModal(false);
+    }
+  }, []);
 
   const handleOpenDirectMessaging = () => {
     setRawMaterialsTab('mensajeria');
@@ -66,107 +115,184 @@ export default function App() {
           return;
         }
 
-        fetch('/api/users', {
-          headers: {
-            'Authorization': `Bearer ${parsed.sessionToken}`,
-            'x-session-token': parsed.sessionToken
-          }
-        })
-          .then(async res => {
-            if (res.status === 401 || res.status === 403) {
-              localStorage.removeItem('bes_sim_user');
-              setCurrentUser(null);
-              return null;
+        if (isStudentAccount(parsed)) {
+          fetch('/api/student/hub-bootstrap', {
+            headers: {
+              'Authorization': `Bearer ${parsed.sessionToken}`,
+              'x-session-token': parsed.sessionToken
             }
-            return (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : { _fallback: true };
           })
-          .then(data => {
-            if (!data) return;
-            if (data._fallback) {
-              setCurrentUser(parsed);
-              return;
-            }
-            if (data && Array.isArray(data.users)) {
-              const exists = data.users.some((u: User) => u.id === parsed.id || u.username?.toLowerCase() === parsed.username?.toLowerCase());
-              if (exists) {
-                const freshUser = data.users.find((u: User) => u.id === parsed.id || u.username?.toLowerCase() === parsed.username?.toLowerCase());
-                const mergedUser = freshUser ? { ...freshUser, sessionToken: parsed.sessionToken } : parsed;
-                setCurrentUser(mergedUser);
-              } else {
-                console.warn('Session user no longer exists on server, clearing session');
+            .then(async res => {
+              if (res.status === 401 || res.status === 403 || res.status === 404) {
                 localStorage.removeItem('bes_sim_user');
                 setCurrentUser(null);
+                setHubBootstrap(null);
+                setPendingPriceAlertAnn(null);
+                setShowPriceAlertModal(false);
+                return null;
               }
-            } else {
+              return (res.ok && res.headers.get('content-type')?.includes('application/json'))
+                ? res.json()
+                : { _fallback: true };
+            })
+            .then(data => {
+              if (!data) return;
+              if (data._fallback || !data.success || !data.user) {
+                setCurrentUser(parsed);
+                return;
+              }
+              const mergedUser: User = { ...data.user, sessionToken: parsed.sessionToken };
+              restoredBootstrapUserRef.current = mergedUser.id;
+              try {
+                localStorage.setItem('bes_sim_user', JSON.stringify(mergedUser));
+              } catch (e) {
+                console.warn('Storage unavailable', e);
+              }
+              setCurrentUser(mergedUser);
+              setHubBootstrap({
+                userId: mergedUser.id,
+                marketGate: data.marketGate || null,
+                pendingPriceAlerts: Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : []
+              });
+              applyPendingPriceAlerts(mergedUser, data.pendingPriceAlerts);
+            })
+            .catch(() => {
               setCurrentUser(parsed);
+            });
+        } else {
+          fetch('/api/users', {
+            headers: {
+              'Authorization': `Bearer ${parsed.sessionToken}`,
+              'x-session-token': parsed.sessionToken
             }
           })
-          .catch(() => {
-            setCurrentUser(parsed);
-          });
+            .then(async res => {
+              if (res.status === 401 || res.status === 403) {
+                localStorage.removeItem('bes_sim_user');
+                setCurrentUser(null);
+                return null;
+              }
+              return (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : { _fallback: true };
+            })
+            .then(data => {
+              if (!data) return;
+              if (data._fallback) {
+                setCurrentUser(parsed);
+                return;
+              }
+              if (data && Array.isArray(data.users)) {
+                const exists = data.users.some((u: User) => u.id === parsed.id || u.username?.toLowerCase() === parsed.username?.toLowerCase());
+                if (exists) {
+                  const freshUser = data.users.find((u: User) => u.id === parsed.id || u.username?.toLowerCase() === parsed.username?.toLowerCase());
+                  const mergedUser = freshUser ? { ...freshUser, sessionToken: parsed.sessionToken } : parsed;
+                  setCurrentUser(mergedUser);
+                } else {
+                  console.warn('Session user no longer exists on server, clearing session');
+                  localStorage.removeItem('bes_sim_user');
+                  setCurrentUser(null);
+                }
+              } else {
+                setCurrentUser(parsed);
+              }
+            })
+            .catch(() => {
+              setCurrentUser(parsed);
+            });
+        }
       } catch (e) {
         console.error('Failed to restore user session', e);
         localStorage.removeItem('bes_sim_user');
       }
     }
     setIsInitializing(false);
-  }, []);
+  }, [applyPendingPriceAlerts]);
 
   // Listen for unauthorized session expiration / invalidation events
   useEffect(() => {
     const handleUnauthorized = () => {
       console.warn('[Session Auth] Sesión no autorizada o token inválido. Redirigiendo al formulario de inicio de sesión.');
+      clearLoanScheduleCache();
+      clearOrderNegotiationHistoryCache();
       localStorage.removeItem('bes_sim_user');
+      restoredBootstrapUserRef.current = null;
+      prevActiveModuleRef.current = 'hub';
       setCurrentUser(null);
-      setPrefetchedAnnouncements(null);
+      setHubBootstrap(null);
+      setPendingPriceAlertAnn(null);
+      setShowPriceAlertModal(false);
     };
     window.addEventListener('auth:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
   }, []);
 
-  // Check for active price alerts when student enters
+  // Load lightweight Hub bootstrap (balance, marketGate, active price alerts) on student login / return to Hub
   useEffect(() => {
-    if (!currentUser || currentUser.role === 'teacher' || currentUser.username === 'pupdaniel') {
+    const prevModule = prevActiveModuleRef.current;
+    prevActiveModuleRef.current = activeModule;
+
+    if (!currentUser || !isStudentAccount(currentUser)) {
+      restoredBootstrapUserRef.current = null;
       setPendingPriceAlertAnn(null);
       setShowPriceAlertModal(false);
-      setPrefetchedAnnouncements(null);
+      setHubBootstrap(null);
       return;
     }
 
-    const checkStudentPriceAlerts = async () => {
-      try {
-        const res = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && Array.isArray(data.announcements)) {
-          setPrefetchedAnnouncements({
-            userId: currentUser.id,
-            items: data.announcements,
-            fetchedAt: Date.now()
-          });
-          const myAnnouncementsWithAlert = data.announcements.filter(
-            (a: RawMaterialAnnouncement) =>
-              a.sellerId === currentUser.id &&
-              a.priceAlert &&
-              a.priceAlert.active === true
-          );
+    if (activeModule !== 'hub') {
+      return;
+    }
 
-          for (const ann of myAnnouncementsWithAlert) {
-            const dismissedKey = `seen_price_alert_${currentUser.id}_${ann.id}_${ann.priceAlert!.timestamp}`;
-            if (localStorage.getItem(dismissedKey) !== 'true') {
-              setPendingPriceAlertAnn(ann);
-              setShowPriceAlertModal(true);
-              break;
+    if (restoredBootstrapUserRef.current === currentUser.id && prevModule === 'hub') {
+      restoredBootstrapUserRef.current = null;
+      return;
+    }
+    restoredBootstrapUserRef.current = null;
+
+    let cancelled = false;
+    const targetUserId = currentUser.id;
+    const sessionToken = currentUser.sessionToken;
+
+    const loadHubBootstrap = async () => {
+      try {
+        const res = await authFetch('/api/student/hub-bootstrap', {}, sessionToken);
+        if (cancelled || currentUserRef.current?.id !== targetUserId) return;
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          return;
+        }
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
+        const data = await res.json();
+        if (cancelled || currentUserRef.current?.id !== targetUserId) return;
+        if (data && data.success && data.user) {
+          const mergedUser: User = { ...data.user, sessionToken };
+          setCurrentUser((prev) => {
+            if (!prev || prev.id !== mergedUser.id) return prev;
+            const updated = { ...prev, ...data.user, sessionToken: prev.sessionToken };
+            try {
+              localStorage.setItem('bes_sim_user', JSON.stringify(updated));
+            } catch (e) {
+              console.warn('Storage unavailable', e);
             }
-          }
+            return updated;
+          });
+          setHubBootstrap({
+            userId: mergedUser.id,
+            marketGate: data.marketGate || null,
+            pendingPriceAlerts: Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : []
+          });
+          applyPendingPriceAlerts(mergedUser, data.pendingPriceAlerts);
         }
       } catch (err) {
-        console.error('Error checking price alerts for student:', err);
+        console.error('Error cargando hub-bootstrap del alumno:', err);
       }
     };
 
-    checkStudentPriceAlerts();
-  }, [currentUser?.id]);
+    loadHubBootstrap();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, currentUser?.role, currentUser?.username, activeModule, applyPendingPriceAlerts]);
 
   const handleDismissPriceAlert = () => {
     if (pendingPriceAlertAnn && pendingPriceAlertAnn.priceAlert && currentUser) {
@@ -198,21 +324,14 @@ export default function App() {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
   }, [activeModule]);
 
-  useEffect(() => {
-    if (currentUser?.id && activeModule === 'hub') {
-      // Fetch property count for hub badge only when MainHub is active
-      authFetch('/api/properties', {}, currentUser.sessionToken)
-        .then(res => (res.ok && res.headers.get('content-type')?.includes('application/json')) ? res.json() : null)
-        .then(data => {
-          if (data && data.properties) {
-            setAvailablePropertiesCount(data.properties.length);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [currentUser?.id, activeModule]);
-
   const handleLoginSuccess = (user: User) => {
+    clearLoanScheduleCache();
+    clearOrderNegotiationHistoryCache();
+    restoredBootstrapUserRef.current = null;
+    prevActiveModuleRef.current = 'hub';
+    setHubBootstrap(null);
+    setPendingPriceAlertAnn(null);
+    setShowPriceAlertModal(false);
     setCurrentUser(user);
     setActiveModule('hub');
     try {
@@ -222,12 +341,15 @@ export default function App() {
     }
   };
 
-  const currentUserRef = useRef<User | null>(currentUser);
-  currentUserRef.current = currentUser;
-
   const handleLogout = useCallback(() => {
+    clearLoanScheduleCache();
+    clearOrderNegotiationHistoryCache();
+    restoredBootstrapUserRef.current = null;
+    prevActiveModuleRef.current = 'hub';
     setCurrentUser(null);
-    setPrefetchedAnnouncements(null);
+    setHubBootstrap(null);
+    setPendingPriceAlertAnn(null);
+    setShowPriceAlertModal(false);
     setActiveModule('hub');
     try {
       localStorage.removeItem('bes_sim_user');
@@ -438,23 +560,6 @@ export default function App() {
               initialTab={rawMaterialsTab}
               onUserBalanceUpdated={handleUserBalanceUpdated}
               onRefreshUser={handleRefreshUser}
-              initialAnnouncements={
-                prefetchedAnnouncements && prefetchedAnnouncements.userId === currentUser.id
-                  ? prefetchedAnnouncements.items
-                  : undefined
-              }
-              initialAnnouncementsFetchedAt={
-                prefetchedAnnouncements && prefetchedAnnouncements.userId === currentUser.id
-                  ? prefetchedAnnouncements.fetchedAt
-                  : undefined
-              }
-              onAnnouncementsUpdated={(items) => {
-                setPrefetchedAnnouncements({
-                  userId: currentUser.id,
-                  items,
-                  fetchedAt: Date.now()
-                });
-              }}
             />
           </main>
         </div>
@@ -486,7 +591,7 @@ export default function App() {
         onOpenDirectMessaging={handleOpenDirectMessaging}
         onOpenTeacherBackups={handleOpenTeacherBackups}
         onLogout={handleLogout}
-        availablePropertiesCount={availablePropertiesCount}
+        marketGate={hubBootstrap && currentUser && hubBootstrap.userId === currentUser.id ? hubBootstrap.marketGate : null}
       />
     );
   };

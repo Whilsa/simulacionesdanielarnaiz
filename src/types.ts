@@ -389,6 +389,14 @@ export type LoanStatus =
   | 'paid_off'
   | string;
 
+export interface LoanScheduleSummary {
+  totalInstallments: number;
+  paidInstallments: number;
+  unpaidInstallments: number;
+  unpaidAmountSum: number;
+  unpaidPrincipalSum: number;
+}
+
 export interface BankLoan {
   id: string;
   studentId: string;
@@ -411,7 +419,8 @@ export interface BankLoan {
   teacherNotes?: string;
   createdAt: string;
   acceptedAt?: string;
-  schedule: AmortizationRow[];
+  schedule?: AmortizationRow[];
+  scheduleSummary?: LoanScheduleSummary;
 }
 
 export type RawMaterialType = 'hierro' | 'metal' | 'plastico' | 'epoxi' | 'producto_final' | 'transporte' | 'combustible';

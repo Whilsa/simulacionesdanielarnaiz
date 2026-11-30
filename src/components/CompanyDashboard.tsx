@@ -3,13 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import { useStudentSession } from "../context/StudentSessionContext.js";
 import {
   User,
   PropertyAcquisition,
   PaymentObligation,
   BankLoan,
+  AmortizationRow,
   MachineryAcquisition,
   PurchasedVehicle,
   HiredEmployee,
@@ -88,6 +89,11 @@ import { OFFICE_STORE_CATALOG } from "../lib/officeStoreData.js";
 import { resolveImageUrl, SVG_FALLBACK } from "../lib/imageAssets.js";
 import { computeRentalInstallmentPeriod } from "../lib/rentalInvoicing.js";
 import { authFetch } from "../lib/authHeaders.js";
+import {
+  getLoanScheduleSummary,
+  getCachedLoanSchedule,
+  fetchLoanScheduleOnDemand,
+} from "../lib/loanSchedule.js";
 
 interface CompanyDashboardProps {
   currentUser: User;
@@ -229,17 +235,9 @@ function buildCompanyDataFromSession(
   let totalLoansPendingAmount = 0;
   let totalLoansPendingPrincipal = 0;
   for (const loan of loans) {
-    const unpaidRows = (loan.schedule || []).filter((r) => !r.paid);
-    const pendingPaymentsSum = unpaidRows.reduce(
-      (acc, r) => acc + (r.payment || 0),
-      0,
-    );
-    const pendingPrincipalSum = unpaidRows.reduce(
-      (acc, r) => acc + (r.principal || 0),
-      0,
-    );
-    totalLoansPendingAmount += pendingPaymentsSum;
-    totalLoansPendingPrincipal += pendingPrincipalSum;
+    const loanSummary = getLoanScheduleSummary(loan);
+    totalLoansPendingAmount += loanSummary.unpaidAmountSum;
+    totalLoansPendingPrincipal += loanSummary.unpaidPrincipalSum;
   }
   totalLoansPendingAmount = Number(totalLoansPendingAmount.toFixed(2));
   totalLoansPendingPrincipal = Number(totalLoansPendingPrincipal.toFixed(2));
@@ -315,6 +313,15 @@ export default function CompanyDashboard({
     return null;
   });
   const [loading, setLoading] = useState<boolean>(!sessionData && isSessionLoading);
+  const rentalInvoiceByObligationId = useMemo(() => {
+    const map = new Map<string, RentalInstallmentInvoice>();
+    for (const inv of data?.rentalInvoices || []) {
+      if (inv?.obligationId && !map.has(inv.obligationId)) {
+        map.set(inv.obligationId, inv);
+      }
+    }
+    return map;
+  }, [data?.rentalInvoices]);
   const fallbackAttemptedRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -797,8 +804,90 @@ export default function CompanyDashboard({
   >("all");
   const [selectedLoanForTable, setSelectedLoanForTable] =
     useState<BankLoan | null>(null);
+  const [loadedLoanSchedules, setLoadedLoanSchedules] = useState<
+    Record<string, AmortizationRow[]>
+  >({});
+  const [isLoadingLoanSchedules, setIsLoadingLoanSchedules] = useState(false);
+  const [loanSchedulesError, setLoanSchedulesError] = useState<string | null>(null);
+  const [loanSchedulesRetryTick, setLoanSchedulesRetryTick] = useState(0);
   const [selectedPropertyForPayments, setSelectedPropertyForPayments] =
     useState<PropertyAcquisition | null>(null);
+
+  useEffect(() => {
+    setLoadedLoanSchedules({});
+    setIsLoadingLoanSchedules(false);
+    setLoanSchedulesError(null);
+  }, [currentUser.id]);
+
+  useEffect(() => {
+    if (activeTab !== "obligations") return;
+    const activeLoans = (data?.loans || []).filter((l) => l.status === "active");
+    if (activeLoans.length === 0) {
+      setIsLoadingLoanSchedules(false);
+      setLoanSchedulesError(null);
+      return;
+    }
+
+    const cachedUpdates: Record<string, AmortizationRow[]> = {};
+    const missingLoans: BankLoan[] = [];
+
+    for (const loan of activeLoans) {
+      if (Array.isArray(loan.schedule)) {
+        cachedUpdates[loan.id] = loan.schedule;
+        continue;
+      }
+      const cached = getCachedLoanSchedule(loan, currentUser.sessionToken);
+      if (cached) {
+        cachedUpdates[loan.id] = cached;
+        continue;
+      }
+      missingLoans.push(loan);
+    }
+
+    if (Object.keys(cachedUpdates).length > 0) {
+      setLoadedLoanSchedules((prev) => ({ ...prev, ...cachedUpdates }));
+    }
+
+    if (missingLoans.length === 0) {
+      setIsLoadingLoanSchedules(false);
+      setLoanSchedulesError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingLoanSchedules(true);
+    setLoanSchedulesError(null);
+
+    Promise.all(
+      missingLoans.map(async (loan) => {
+        const rows = await fetchLoanScheduleOnDemand(loan, currentUser.sessionToken);
+        return { loanId: loan.id, rows };
+      })
+    )
+      .then((results) => {
+        if (cancelled) return;
+        setLoadedLoanSchedules((prev) => {
+          const next = { ...prev };
+          for (const item of results) {
+            next[item.loanId] = item.rows;
+          }
+          return next;
+        });
+        setIsLoadingLoanSchedules(false);
+        setLoanSchedulesError(null);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setIsLoadingLoanSchedules(false);
+        setLoanSchedulesError(
+          err?.message || "No se pudieron cargar todas las cuotas de los préstamos."
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, data?.loans, currentUser.id, currentUser.sessionToken, loanSchedulesRetryTick]);
 
   // Electricity & Floor Plan State
   const [selectedNaveForFloorPlan, setSelectedNaveForFloorPlan] =
@@ -1335,7 +1424,12 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     (data.loans || [])
       .filter((l) => l.status === "active")
       .forEach((loan) => {
-        (loan.schedule || []).forEach((row) => {
+        const loanSchedule = Array.isArray(loan.schedule)
+          ? loan.schedule
+          : loadedLoanSchedules[loan.id] ||
+            getCachedLoanSchedule(loan, currentUser.sessionToken) ||
+            [];
+        loanSchedule.forEach((row) => {
           const d = new Date(row.dueDate);
           if (d <= maxDate && !row.paid) {
             const installmentNum =
@@ -5238,12 +5332,31 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                       </p>
                     </div>
                     <span className="text-xs font-mono font-bold bg-purple-50 text-purple-900 border border-purple-200 px-3 py-1 rounded-full self-start sm:self-auto">
-                      Proyección 24 meses:{" "}
-                      {getUpcoming24MonthsPayments().length} pagos
+                      {isLoadingLoanSchedules
+                        ? "Sincronizando cuotas de préstamos..."
+                        : `Proyección 24 meses: ${getUpcoming24MonthsPayments().length} pagos`}
                     </span>
                   </div>
 
-                  {getUpcoming24MonthsPayments().length === 0 ? (
+                  {loanSchedulesError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-800">
+                      <span className="font-semibold">{loanSchedulesError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setLoanSchedulesRetryTick((t) => t + 1)}
+                        className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold transition cursor-pointer self-start sm:self-auto"
+                      >
+                        Reintentar carga de préstamos
+                      </button>
+                    </div>
+                  )}
+
+                  {isLoadingLoanSchedules ? (
+                    <div className="p-8 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-purple-600" />
+                      <span>Cargando proyección completa de vencimientos...</span>
+                    </div>
+                  ) : getUpcoming24MonthsPayments().length === 0 ? (
                     <div className="p-8 text-center text-xs text-slate-500">
                       No hay pagos programados para los próximos 24 meses.
                     </div>
@@ -5371,17 +5484,10 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                       {data.loans
                         .filter((l) => l.status === "active")
                         .map((loan) => {
-                          const unpaidRows = (loan.schedule || []).filter(
-                            (r) => !r.paid,
-                          );
-                          const unpaidSum = unpaidRows.reduce(
-                            (acc, r) => acc + r.payment,
-                            0,
-                          );
-                          const unpaidPrincipal = unpaidRows.reduce(
-                            (acc, r) => acc + r.principal,
-                            0,
-                          );
+                          const loanSummary = getLoanScheduleSummary(loan);
+                          const unpaidSum = loanSummary.unpaidAmountSum;
+                          const unpaidPrincipal = loanSummary.unpaidPrincipalSum;
+                          const unpaidCount = loanSummary.unpaidInstallments;
 
                           return (
                             <div
@@ -5456,7 +5562,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                     {loan.annualInterestRate}% interés
                                   </span>
                                   <span>
-                                    {unpaidRows.length} cuotas restantes
+                                    {unpaidCount} cuotas restantes
                                   </span>
                                 </div>
                               </div>
@@ -6315,18 +6421,10 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                     ) : (
                       <div className="space-y-3">
                         {data.loans.map((loan) => {
-                          const unpaidRows = (loan.schedule || []).filter(
-                            (r) => !r.paid,
-                          );
-                          const unpaidSum = unpaidRows.reduce(
-                            (acc, r) => acc + r.payment,
-                            0,
-                          );
-                          const unpaidPrincipal = unpaidRows.reduce(
-                            (acc, r) => acc + r.principal,
-                            0,
-                          );
-                          const paidCount = loan.termMonths - unpaidRows.length;
+                          const loanSummary = getLoanScheduleSummary(loan);
+                          const unpaidSum = loanSummary.unpaidAmountSum;
+                          const unpaidPrincipal = loanSummary.unpaidPrincipalSum;
+                          const paidCount = loanSummary.paidInstallments;
 
                           return (
                             <div
@@ -6586,10 +6684,8 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                   (a) => a.id === ob.acquisitionId,
                                 );
                                 const matchedRentalInvoice =
-                                  ob.rentalInvoice ||
-                                  (data.rentalInvoices || []).find(
-                                    (inv) => inv.obligationId === ob.id,
-                                  );
+                                  rentalInvoiceByObligationId.get(ob.id) ||
+                                  ob.rentalInvoice;
                                 const periodInfo = computeRentalInstallmentPeriod(
                                   ob.dueDate,
                                   linkedAcq?.purchaseDate,
@@ -6883,10 +6979,8 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                 const isOverdue = ob.status === "vencido";
                                 const isRentObligation = ob.type === "cuota_alquiler" || item.operation === "alquiler";
                                 const matchedRentalInvoice = isRentObligation
-                                  ? (ob.rentalInvoice ||
-                                      (data.rentalInvoices || []).find(
-                                        (inv) => inv.obligationId === ob.id,
-                                      ))
+                                  ? (rentalInvoiceByObligationId.get(ob.id) ||
+                                      ob.rentalInvoice)
                                   : undefined;
                                 const periodInfo = isRentObligation
                                   ? computeRentalInstallmentPeriod(
@@ -7043,6 +7137,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
       {selectedLoanForTable && (
         <LoanAmortizationTable
           loan={selectedLoanForTable}
+          sessionToken={currentUser.sessionToken}
           onClose={() => setSelectedLoanForTable(null)}
         />
       )}

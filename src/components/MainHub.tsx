@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { User, PropertyAcquisition, MachineryAcquisition, HiredEmployee, ElectricityContract, NaveFloorPlan, PurchasedVehicle } from '../types.js';
+import { User, PropertyAcquisition, HiredEmployee, ElectricityContract, PurchasedVehicle } from '../types.js';
 import { 
   Landmark, Building2, Briefcase, ArrowRight, LogOut, ShieldCheck, Sparkles, 
   Wrench, Users, KeyRound, GripVertical, RotateCcw, Zap, PhoneCall, ShoppingBag, Truck, Package, Lock, MessageSquare, Scale, Store, RefreshCw, Database
@@ -15,18 +15,28 @@ import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
 
+export interface HubMarketGate {
+  canAccessMarket: boolean;
+  hasTelecomContract: boolean;
+  hasOfficeDevice: boolean;
+  hasWarehouse: boolean;
+  hasElectricityInWarehouse: boolean;
+  hasForklift: boolean;
+  hasWarehouseWorker: boolean;
+}
+
 interface MainHubProps {
   currentUser: User;
   onSelectModule: (module: 'bank' | 'real_estate' | 'machinery' | 'jobs' | 'company' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court') => void;
   onLogout: () => void;
   onOpenDirectMessaging?: () => void;
   onOpenTeacherBackups?: () => void;
-  availablePropertiesCount?: number;
+  marketGate?: HubMarketGate | null;
 }
 
 type ModuleType = 'bank' | 'company' | 'real_estate' | 'machinery' | 'jobs' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court';
 
-export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, availablePropertiesCount = 5 }: MainHubProps) {
+export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, marketGate = null }: MainHubProps) {
   const isTeacher = currentUser.role === 'teacher';
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState<number>(0);
@@ -102,13 +112,11 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
 
   const { sessionData, isLoaded, isLoading: isSessionLoading, error: sessionError } = useStudentSession();
 
-  // Electricity & Asset State (synchronized with StudentSessionContext in memory)
+  // Electricity & Asset State (fallback only when lightweight marketGate is unavailable)
   const [acquisitions, setAcquisitions] = useState<PropertyAcquisition[]>(() => sessionData?.company?.acquisitions || []);
-  const [machinery, setMachinery] = useState<MachineryAcquisition[]>(() => sessionData?.company?.machinery || []);
   const [employees, setEmployees] = useState<HiredEmployee[]>(() => sessionData?.company?.employees || []);
   const [purchasedVehicles, setPurchasedVehicles] = useState<PurchasedVehicle[]>(() => sessionData?.company?.vehicles || []);
   const [electricityContracts, setElectricityContracts] = useState<ElectricityContract[]>(() => sessionData?.electricity?.contracts || []);
-  const [floorPlans, setFloorPlans] = useState<NaveFloorPlan[]>(() => sessionData?.company?.floorPlans || []);
   const [telecomContracts, setTelecomContracts] = useState<any[]>(() => sessionData?.telecom?.contracts || []);
   const [officeOrders, setOfficeOrders] = useState<any[]>(() => sessionData?.officeOrders || []);
   const [showMarketLockModal, setShowMarketLockModal] = useState(false);
@@ -118,50 +126,42 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
     hubFallbackAttemptedRef.current = false;
   }, [currentUser.id]);
 
-  // Synchronize assets and company state directly from StudentSessionContext when sessionData updates
+  // Synchronize fallback market-gate state only when lightweight hubBootstrap marketGate is not present
   useEffect(() => {
-    if (isTeacher) return;
+    if (isTeacher || marketGate) return;
 
     if (sessionData) {
       setAcquisitions(sessionData.company?.acquisitions || []);
-      setMachinery(sessionData.company?.machinery || []);
       setEmployees(sessionData.company?.employees || []);
       setPurchasedVehicles(sessionData.company?.vehicles || []);
       setElectricityContracts(sessionData.electricity?.contracts || []);
-      setFloorPlans(sessionData.company?.floorPlans || []);
       setTelecomContracts(sessionData.telecom?.contracts || []);
       setOfficeOrders(sessionData.officeOrders || []);
     } else if (!isSessionLoading && !isLoaded && sessionError && !hubFallbackAttemptedRef.current) {
-      // Safe fallback executed ONLY if sessionData genuinely failed to load with an error and loading is finished
+      // Safe fallback executed ONLY if both marketGate and sessionData genuinely failed to load
       hubFallbackAttemptedRef.current = true;
       fetchFallbackHubData();
     }
-  }, [sessionData, isSessionLoading, isLoaded, sessionError, isTeacher]);
+  }, [marketGate, sessionData, isSessionLoading, isLoaded, sessionError, isTeacher]);
 
-  // Fallback data fetch only executed if sessionData is completely unavailable
+  // Fallback data fetch only executed if both marketGate and sessionData are completely unavailable
   const fetchFallbackHubData = async () => {
     try {
-      const [compRes, cRes, fpRes, telRes, offRes] = await Promise.all([
+      const [compRes, cRes, telRes, offRes] = await Promise.all([
         authFetch(`/api/company/${currentUser.id}`, {}, currentUser.sessionToken),
         authFetch(`/api/electricity/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
-        authFetch(`/api/electricity/floor-plans?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
         authFetch(`/api/telecom/contracts?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
         authFetch(`/api/office-store/orders?studentId=${currentUser.id}`, {}, currentUser.sessionToken)
       ]);
       if (compRes.ok && compRes.headers.get('content-type')?.includes('application/json')) {
         const cData = await compRes.json();
         setAcquisitions(cData.acquisitions || []);
-        setMachinery(cData.machineryAcquisitions || []);
         setEmployees(cData.hiredEmployees || []);
         setPurchasedVehicles(cData.purchasedVehicles || []);
       }
       if (cRes.ok && cRes.headers.get('content-type')?.includes('application/json')) {
         const elecJson = await cRes.json();
         setElectricityContracts(elecJson.contracts || []);
-      }
-      if (fpRes.ok && fpRes.headers.get('content-type')?.includes('application/json')) {
-        const fpJson = await fpRes.json();
-        setFloorPlans(fpJson.floorPlans || []);
       }
       if (telRes.ok && telRes.headers.get('content-type')?.includes('application/json')) {
         const telJson = await telRes.json();
@@ -176,9 +176,8 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
     }
   };
 
-  
-  const hasTelecomContract = telecomContracts.some((c: any) => c.status === "active");
-  const hasOfficeDevice = officeOrders.some((order: any) => {
+  const fallbackHasTelecomContract = telecomContracts.some((c: any) => c.status === "active");
+  const fallbackHasOfficeDevice = officeOrders.some((order: any) => {
     const items = order.items || order.cartItems || [];
     return items.some((item: any) => {
       const cat = item.category || "";
@@ -200,25 +199,34 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
       title.includes('almacen') || title.includes('almacén') || title.includes('nave')
     );
   });
-  const hasWarehouse = warehouseAcquisitions.length > 0;
+  const fallbackHasWarehouse = warehouseAcquisitions.length > 0;
 
-  const hasElectricityInWarehouse = electricityContracts.some((ec: any) => {
+  const fallbackHasElectricityInWarehouse = electricityContracts.some((ec: any) => {
     if (ec.status !== 'active') return false;
     return warehouseAcquisitions.some((a: any) => a.propertyId === ec.propertyId || a.id === ec.propertyId);
   });
 
-  const hasForklift = purchasedVehicles.some((v: any) => v.vehicleType === 'carretilla_elevadora');
-  const hasWarehouseWorker = employees.some((e: any) => {
+  const fallbackHasForklift = purchasedVehicles.some((v: any) => v.vehicleType === 'carretilla_elevadora');
+  const fallbackHasWarehouseWorker = employees.some((e: any) => {
     if (e.status === 'despedido') return false;
     const role = (e.role || '').toLowerCase();
     const title = (e.title || e.jobTitle || '').toLowerCase();
     return role === 'mozo_almacen' || role === 'mozo' || title.includes('mozo');
   });
 
+  const hasTelecomContract = marketGate ? marketGate.hasTelecomContract : fallbackHasTelecomContract;
+  const hasOfficeDevice = marketGate ? marketGate.hasOfficeDevice : fallbackHasOfficeDevice;
+  const hasWarehouse = marketGate ? marketGate.hasWarehouse : fallbackHasWarehouse;
+  const hasElectricityInWarehouse = marketGate ? marketGate.hasElectricityInWarehouse : fallbackHasElectricityInWarehouse;
+  const hasForklift = marketGate ? marketGate.hasForklift : fallbackHasForklift;
+  const hasWarehouseWorker = marketGate ? marketGate.hasWarehouseWorker : fallbackHasWarehouseWorker;
+
   const userLevel = currentUser.level || 1;
   let canAccessMarket = false;
   if (isTeacher) {
     canAccessMarket = true;
+  } else if (marketGate) {
+    canAccessMarket = marketGate.canAccessMarket;
   } else if (userLevel === 1) {
     canAccessMarket = hasTelecomContract && hasOfficeDevice;
   } else {
@@ -352,8 +360,8 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
           iconBg: 'bg-blue-50 text-blue-600 border-blue-100',
           Icon: Building2,
           description: 'Mercado de naves industriales, almacenes y locales comerciales. Compra o alquila inmuebles con opción de pago aplazado o fianza.',
-          statLabel: 'Ofertas activas',
-          statValue: `${availablePropertiesCount} disponibles`
+          statLabel: 'Catálogo inmobiliario',
+          statValue: 'Compra y alquiler'
         };
       case 'machinery':
         return {
@@ -368,7 +376,7 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
           Icon: Wrench,
           description: 'Adquisición de lotes de maquinaria para producción (metal/hierro y plástico/ensamblaje) e instalación dentro de nave industrial.',
           statLabel: 'Lotes de fabricación',
-          statValue: '2 líneas disponibles'
+          statValue: 'Líneas de producción'
         };
       case 'jobs':
         return {
@@ -398,9 +406,7 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
           Icon: Zap,
           description: 'Contratación de potencia, asesoría energética, facturación y configuración del suministro eléctrico individual para cada uno de los inmuebles.',
           statLabel: 'Suministros por inmueble',
-          statValue: electricityContracts.length > 0 
-            ? `${electricityContracts.length} ${electricityContracts.length === 1 ? 'contrato activo' : 'contratos activos'}`
-            : 'Contratación activa'
+          statValue: 'Contratación activa'
         };
       case 'telecom':
         return {
@@ -445,7 +451,7 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
           Icon: Truck,
           description: 'Venta de vehículos corporativos e industriales: camiones con tráiler para logística, carretillas elevadoras contrapesadas para almacenes y coches de empresa.',
           statLabel: 'Concesionario',
-          statValue: '3 categorías'
+          statValue: 'Flota e industria'
         };
       case 'raw_materials':
         return {

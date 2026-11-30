@@ -3,15 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   Printer, X, FileText, Landmark, Building2, CheckCircle2, 
-  Copy, Check, Info, ShieldCheck, ArrowDown, Receipt, Calculator, Wrench, Clock, Truck, Download, RefreshCw
+  Copy, Check, Info, ShieldCheck, ArrowDown, Receipt, Calculator, Wrench, Clock, Truck, Download, RefreshCw, AlertTriangle
 } from 'lucide-react';
 import { PropertyAcquisition, BankLoan, AmortizationRow, PaymentObligation, MachineryAcquisition, Transfer, HiredEmployee, PayrollRecord, RelocationInvoice, PurchasedVehicle, FiniquitoData, RentalInstallmentInvoice } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
 import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
+import { fetchLoanScheduleOnDemand, getCachedLoanSchedule } from '../lib/loanSchedule.js';
 import {
   DEFAULT_LANDLORD_ADDRESS,
   DEFAULT_LANDLORD_IBAN,
@@ -72,6 +73,74 @@ export default function DocumentViewerModal({ data, onClose }: DocumentViewerMod
   const [isDownloading, setIsDownloading] = useState(false);
   const printableRef = useRef<HTMLDivElement>(null);
 
+  const initialLoanSchedule = useMemo(() => {
+    if (data.type !== 'loan_statement' || !data.loan) return null;
+    if (Array.isArray(data.loan.schedule)) return data.loan.schedule;
+    return getCachedLoanSchedule(data.loan);
+  }, [data.type, data.loan]);
+
+  const [loadedLoanSchedule, setLoadedLoanSchedule] = useState<AmortizationRow[] | null>(initialLoanSchedule);
+  const [isScheduleLoading, setIsScheduleLoading] = useState<boolean>(
+    data.type === 'loan_statement' && Boolean(data.loan) && initialLoanSchedule === null
+  );
+  const [scheduleLoadError, setScheduleLoadError] = useState<string | null>(null);
+  const [scheduleRetryTick, setScheduleRetryTick] = useState(0);
+
+  useEffect(() => {
+    if (data.type !== 'loan_statement' || !data.loan) {
+      setLoadedLoanSchedule(null);
+      setIsScheduleLoading(false);
+      setScheduleLoadError(null);
+      return;
+    }
+
+    const ready = Array.isArray(data.loan.schedule)
+      ? data.loan.schedule
+      : getCachedLoanSchedule(data.loan);
+
+    if (ready !== null) {
+      setLoadedLoanSchedule(ready);
+      setIsScheduleLoading(false);
+      setScheduleLoadError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setIsScheduleLoading(true);
+    setScheduleLoadError(null);
+
+    fetchLoanScheduleOnDemand(data.loan)
+      .then((rows) => {
+        if (cancelled) return;
+        setLoadedLoanSchedule(rows);
+        setIsScheduleLoading(false);
+        setScheduleLoadError(null);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setLoadedLoanSchedule(null);
+        setIsScheduleLoading(false);
+        setScheduleLoadError(err?.message || 'Error al cargar el cuadro completo de amortización.');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [data.type, data.loan, scheduleRetryTick]);
+
+  const effectiveLoan: BankLoan | undefined = useMemo(() => {
+    if (!data.loan) return undefined;
+    if (loadedLoanSchedule !== null) {
+      return { ...data.loan, schedule: loadedLoanSchedule };
+    }
+    return data.loan;
+  }, [data.loan, loadedLoanSchedule]);
+
+  const isLoanStatementBlocked =
+    data.type === 'loan_statement' &&
+    Boolean(data.loan) &&
+    (isScheduleLoading || Boolean(scheduleLoadError) || loadedLoanSchedule === null);
+
   const getFilename = () => {
     if (data.type === 'property_invoice') return `Factura_Inmueble_FAC-2026-${data.acquisition?.id || '101'}`;
     if (data.type === 'rental_installment_invoice') return `Factura_Alquiler_${data.rentalInvoice?.invoiceNumber || data.obligation?.id || 'MENSUAL'}`;
@@ -87,7 +156,7 @@ export default function DocumentViewerModal({ data, onClose }: DocumentViewerMod
   };
 
   const handleDownloadPDF = async () => {
-    if (!printableRef.current) return;
+    if (!printableRef.current || isLoanStatementBlocked) return;
     setIsDownloading(true);
     try {
       await downloadElementAsPDF(printableRef.current, getFilename());
@@ -100,6 +169,7 @@ export default function DocumentViewerModal({ data, onClose }: DocumentViewerMod
   };
 
   const handlePrint = () => {
+    if (isLoanStatementBlocked) return;
     if (printableRef.current) {
       printElementFallback(printableRef.current);
     } else {
@@ -288,7 +358,8 @@ Importe del Vencimiento: ${formatNumber(ob?.amount || 0)} €
 Estado: ${isPaid ? `PAGADO Y ABONADO el ${ob?.paidDate ? new Date(ob.paidDate).toLocaleDateString('es-ES') : '—'}` : 'PENDIENTE DE COBRO / VENCIMIENTO'}
 ================================================`;
     } else if (data.type === 'loan_statement') {
-      const loan = data.loan;
+      if (isLoanStatementBlocked) return;
+      const loan = effectiveLoan;
       const row = data.loanInstallment || (data.installmentPeriod && loan?.schedule ? loan.schedule.find(s => s.period === data.installmentPeriod) : undefined);
       const principal = loan?.approvedAmount || loan?.offeredAmount || 0;
       const annualRate = (loan?.annualInterestRate || 4.50);
@@ -372,7 +443,8 @@ Estado Contable: EJECUTADO Y ABONADO
           <div className="flex items-center space-x-2">
             <button
               onClick={handleCopyText}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer border border-slate-700"
+              disabled={isLoanStatementBlocked}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer border border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed"
               title="Copiar texto para ejercicios de contabilidad"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
@@ -381,12 +453,12 @@ Estado Contable: EJECUTADO Y ABONADO
 
             <button
               onClick={handleDownloadPDF}
-              disabled={isDownloading}
-              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer shadow-xs disabled:opacity-50"
+              disabled={isDownloading || isLoanStatementBlocked}
+              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 transition cursor-pointer shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
               title="Descargar documento directamente en archivo PDF"
             >
               {isDownloading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-              <span>{isDownloading ? 'Generando PDF...' : 'Descargar PDF'}</span>
+              <span>{isDownloading ? 'Generando PDF...' : isScheduleLoading ? 'Cargando cuadro...' : 'Descargar PDF'}</span>
             </button>
 
             <button
@@ -1319,7 +1391,7 @@ Estado Contable: EJECUTADO Y ABONADO
 
           {/* DOCUMENT TYPE 4: BANK LOAN STATEMENT / CONTRACT */}
           {data.type === 'loan_statement' && (() => {
-            const loan = data.loan;
+            const loan = effectiveLoan;
             const row = data.loanInstallment || (data.installmentPeriod && loan?.schedule ? loan.schedule.find(s => s.period === data.installmentPeriod) : undefined);
             const principal = loan?.approvedAmount || loan?.offeredAmount || 0;
             const openingFee = Number((principal * 0.001).toFixed(2));
@@ -1418,40 +1490,62 @@ Estado Contable: EJECUTADO Y ABONADO
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto border border-slate-300 rounded-xl">
-                    <table className="w-full text-left text-[11px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-100 text-slate-800 font-bold border-b border-slate-300 uppercase text-[10px]">
-                          <th className="py-2 px-2 text-center w-10">N.º</th>
-                          <th className="py-2 px-2.5">Vencimiento</th>
-                          <th className="py-2 px-2.5 text-right">Cuota total</th>
-                          <th className="py-2 px-2.5 text-right">Capital</th>
-                          <th className="py-2 px-2.5 text-right">Intereses</th>
-                          <th className="py-2 px-2.5 text-right">Cap. pendiente</th>
-                          <th className="py-2 px-2 text-center w-20">Estado</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 font-mono text-slate-800 text-[10.5px]">
-                        {schedule.map((sRow) => (
-                          <tr key={sRow.period} className={sRow.period % 2 === 0 ? 'bg-slate-50/60' : 'bg-white'}>
-                            <td className="py-1.5 px-2 text-center font-bold text-slate-600">{sRow.period}</td>
-                            <td className="py-1.5 px-2.5 font-sans">{new Date(sRow.dueDate).toLocaleDateString('es-ES')}</td>
-                            <td className="py-1.5 px-2.5 text-right font-bold text-slate-900">{formatNumber(sRow.payment)} €</td>
-                            <td className="py-1.5 px-2.5 text-right text-emerald-800 font-medium">{formatNumber(sRow.principal)} €</td>
-                            <td className="py-1.5 px-2.5 text-right text-amber-800">{formatNumber(sRow.interest)} €</td>
-                            <td className="py-1.5 px-2.5 text-right font-bold text-slate-900">{formatNumber(sRow.pendingBalance)} €</td>
-                            <td className="py-1.5 px-2 text-center font-sans text-[9.5px]">
-                              {sRow.paid ? (
-                                <span className="inline-block px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold">Pagado</span>
-                              ) : (
-                                <span className="inline-block px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">Pendiente</span>
-                              )}
-                            </td>
+                  {isScheduleLoading ? (
+                    <div className="py-8 border border-slate-200 rounded-xl flex items-center justify-center gap-2 text-xs text-slate-500 bg-slate-50">
+                      <RefreshCw className="w-4 h-4 animate-spin text-emerald-700" />
+                      <span>Cargando cuadro de amortización completo...</span>
+                    </div>
+                  ) : scheduleLoadError ? (
+                    <div className="py-6 px-4 border border-rose-200 rounded-xl bg-rose-50 text-center space-y-2.5">
+                      <div className="flex items-center justify-center gap-2 text-rose-700 font-bold text-xs">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>{scheduleLoadError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setScheduleRetryTick((t) => t + 1)}
+                        className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reintentar</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-300 rounded-xl">
+                      <table className="w-full text-left text-[11px] border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-800 font-bold border-b border-slate-300 uppercase text-[10px]">
+                            <th className="py-2 px-2 text-center w-10">N.º</th>
+                            <th className="py-2 px-2.5">Vencimiento</th>
+                            <th className="py-2 px-2.5 text-right">Cuota total</th>
+                            <th className="py-2 px-2.5 text-right">Capital</th>
+                            <th className="py-2 px-2.5 text-right">Intereses</th>
+                            <th className="py-2 px-2.5 text-right">Cap. pendiente</th>
+                            <th className="py-2 px-2 text-center w-20">Estado</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 font-mono text-slate-800 text-[10.5px]">
+                          {schedule.map((sRow) => (
+                            <tr key={sRow.period} className={sRow.period % 2 === 0 ? 'bg-slate-50/60' : 'bg-white'}>
+                              <td className="py-1.5 px-2 text-center font-bold text-slate-600">{sRow.period}</td>
+                              <td className="py-1.5 px-2.5 font-sans">{new Date(sRow.dueDate).toLocaleDateString('es-ES')}</td>
+                              <td className="py-1.5 px-2.5 text-right font-bold text-slate-900">{formatNumber(sRow.payment)} €</td>
+                              <td className="py-1.5 px-2.5 text-right text-emerald-800 font-medium">{formatNumber(sRow.principal)} €</td>
+                              <td className="py-1.5 px-2.5 text-right text-amber-800">{formatNumber(sRow.interest)} €</td>
+                              <td className="py-1.5 px-2.5 text-right font-bold text-slate-900">{formatNumber(sRow.pendingBalance)} €</td>
+                              <td className="py-1.5 px-2 text-center font-sans text-[9.5px]">
+                                {sRow.paid ? (
+                                  <span className="inline-block px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold">Pagado</span>
+                                ) : (
+                                  <span className="inline-block px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded font-medium">Pendiente</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
 
                 <div className="pt-8 border-t border-slate-200 text-center text-[10px] text-slate-400">

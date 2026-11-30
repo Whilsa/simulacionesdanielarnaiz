@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import type { User, RawMaterialAnnouncement, RawMaterialOrder, PurchasedVehicle, HiredEmployee, MarketMessage, CompanyProfile, TradingPartner, PromissoryNoteData } from '../types.js';
+import type { User, RawMaterialAnnouncement, RawMaterialOrder, PurchasedVehicle, HiredEmployee, MarketMessage, CompanyProfile, TradingPartner, PromissoryNoteData, NegotiationHistoryEntry } from '../types.js';
 import { formatNumber, numberToSpanishWords } from '../lib/formatters.js';
 import {
   calculateSpanishDistanceKm,
@@ -19,6 +19,11 @@ import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
 import StudentFinishedScrewdriversSection from './StudentFinishedScrewdriversSection.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  fetchOrderNegotiationHistoryOnDemand,
+  getCachedOrderNegotiationHistory,
+  setCachedOrderNegotiationHistory
+} from '../lib/orderNegotiationHistory.js';
 import {
   Package,
   Layers,
@@ -2866,12 +2871,59 @@ export default function RawMaterialsPortal({
 
   // Negotiation State
   const [negotiatingOrder, setNegotiatingOrder] = useState<RawMaterialOrder | null>(null);
+  const [negotiationHistoryEntries, setNegotiationHistoryEntries] = useState<NegotiationHistoryEntry[] | null>(null);
+  const [isNegotiationHistoryLoading, setIsNegotiationHistoryLoading] = useState(false);
+  const [negotiationHistoryError, setNegotiationHistoryError] = useState<string | null>(null);
+  const [negotiationHistoryRetryTick, setNegotiationHistoryRetryTick] = useState(0);
   const [negDiscount, setNegDiscount] = useState<number>(0);
   const [negInsurance, setNegInsurance] = useState<number>(0);
   const [negTransportMethod, setNegTransportMethod] = useState<'vendedor_envio' | 'comprador_recogida'>('vendedor_envio');
   const [negPricePerUnit, setNegPricePerUnit] = useState<number>(0);
   const [negQty, setNegQty] = useState<number>(1);
   const [negNote, setNegNote] = useState<string>('');
+
+  useEffect(() => {
+    if (!negotiatingOrder) {
+      setNegotiationHistoryEntries(null);
+      setIsNegotiationHistoryLoading(false);
+      setNegotiationHistoryError(null);
+      return;
+    }
+
+    const ready = getCachedOrderNegotiationHistory(negotiatingOrder, currentUser.sessionToken);
+    if (ready !== null) {
+      setNegotiationHistoryEntries(ready);
+      setIsNegotiationHistoryLoading(false);
+      setNegotiationHistoryError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const targetOrderId = negotiatingOrder.id;
+    setNegotiationHistoryEntries(null);
+    setIsNegotiationHistoryLoading(true);
+    setNegotiationHistoryError(null);
+
+    fetchOrderNegotiationHistoryOnDemand(negotiatingOrder, currentUser.sessionToken)
+      .then((entries) => {
+        if (cancelled) return;
+        setNegotiationHistoryEntries(entries);
+        setIsNegotiationHistoryLoading(false);
+        setNegotiationHistoryError(null);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setNegotiationHistoryEntries(null);
+        setIsNegotiationHistoryLoading(false);
+        setNegotiationHistoryError(
+          err?.message || `No se pudo cargar el historial de negociación del pedido ${targetOrderId}.`
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [negotiatingOrder, currentUser.sessionToken, negotiationHistoryRetryTick]);
 
   // Cart operations
   const handleAddToCart = (ann: RawMaterialAnnouncement, qty: number = 1) => {
@@ -3069,6 +3121,9 @@ export default function RawMaterialsPortal({
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        if (data.order && Array.isArray(data.order.negotiationHistory)) {
+          setCachedOrderNegotiationHistory(data.order, data.order.negotiationHistory, currentUser.sessionToken);
+        }
         setMsg({ type: 'success', text: data.message });
         setNegotiatingOrder(null);
         fetchData(true);
@@ -6409,13 +6464,36 @@ export default function RawMaterialsPortal({
               <div className="text-slate-400">Comprador: <span className="text-white">{negotiatingOrder.studentName}</span></div>
             </div>
 
-            {/* Negotiation History */}
-            {negotiatingOrder.negotiationHistory && negotiatingOrder.negotiationHistory.length > 0 && (
+            {/* Negotiation History (Loaded On Demand) */}
+            {isNegotiationHistoryLoading && (
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 flex items-center gap-2 text-xs text-slate-300">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+                <span>Cargando historial completo de negociación...</span>
+              </div>
+            )}
+
+            {!isNegotiationHistoryLoading && negotiationHistoryError && (
+              <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-center justify-between gap-3 text-xs text-rose-300">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{negotiationHistoryError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNegotiationHistoryRetryTick((prev) => prev + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold text-[11px] shrink-0 transition-colors cursor-pointer"
+                >
+                  Reintentar
+                </button>
+              </div>
+            )}
+
+            {!isNegotiationHistoryLoading && !negotiationHistoryError && negotiationHistoryEntries && negotiationHistoryEntries.length > 0 && (
               <div className="space-y-2">
                 <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider">Historial de negociación</h4>
                 <div className="max-h-36 overflow-y-auto space-y-2 pr-1">
-                  {negotiatingOrder.negotiationHistory.map((entry, idx) => (
-                    <div key={idx} className="bg-slate-950/80 border border-slate-800/80 p-3 rounded-lg text-xs space-y-1">
+                  {negotiationHistoryEntries.map((entry, idx) => (
+                    <div key={entry.id || idx} className="bg-slate-950/80 border border-slate-800/80 p-3 rounded-lg text-xs space-y-1">
                       <div className="flex justify-between items-center text-[10px] text-slate-500">
                         <span className="font-bold text-indigo-300">{entry.authorName}</span>
                         <span>{new Date(entry.timestamp).toLocaleString('es-ES')}</span>

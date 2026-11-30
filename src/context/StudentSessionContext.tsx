@@ -5,6 +5,8 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { User, StudentSessionData } from '../types.js';
+import { clearLoanScheduleCache } from '../lib/loanSchedule.js';
+import { clearOrderNegotiationHistoryCache } from '../lib/orderNegotiationHistory.js';
 
 interface StudentSessionContextType {
   sessionData: StudentSessionData | null;
@@ -71,6 +73,8 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
           try {
             localStorage.removeItem('bes_sim_user');
           } catch (e) {}
+          clearLoanScheduleCache();
+          clearOrderNegotiationHistoryCache();
           setSessionData(null);
           setIsLoaded(false);
           window.dispatchEvent(new Event('auth:unauthorized'));
@@ -146,6 +150,8 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       // If user switched or not loaded yet
       if (currentStudentIdRef.current !== targetId) {
         currentStudentIdRef.current = targetId;
+        clearLoanScheduleCache();
+        clearOrderNegotiationHistoryCache();
         setSessionData(null);
         setIsLoaded(false);
         setError(null);
@@ -157,6 +163,8 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       queuedStudentIdRef.current = null;
       currentPromiseRef.current = null;
       pendingPromiseRef.current = null;
+      clearLoanScheduleCache();
+      clearOrderNegotiationHistoryCache();
       setSessionData(null);
       setIsLoaded(false);
       setIsLoading(false);
@@ -191,6 +199,8 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
     queuedStudentIdRef.current = null;
     currentPromiseRef.current = null;
     pendingPromiseRef.current = null;
+    clearLoanScheduleCache();
+    clearOrderNegotiationHistoryCache();
     setSessionData(null);
     setIsLoaded(false);
     setIsLoading(false);
