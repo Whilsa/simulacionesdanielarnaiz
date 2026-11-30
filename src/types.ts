@@ -1345,7 +1345,6 @@ export interface StudentCompanyData {
   acquisitions: PropertyAcquisition[];
   machinery: MachineryAcquisition[];
   employees: HiredEmployee[];
-  vehicles: PurchasedVehicle[];
   floorPlans: NaveFloorPlan[];
   rentalInvoices?: RentalInstallmentInvoice[];
 }

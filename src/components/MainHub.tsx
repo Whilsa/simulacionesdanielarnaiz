@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, PropertyAcquisition, HiredEmployee, ElectricityContract, PurchasedVehicle } from '../types.js';
 import { 
   Landmark, Building2, Briefcase, ArrowRight, LogOut, ShieldCheck, Sparkles, 
@@ -14,6 +14,13 @@ import { ChangePasswordModal } from './ChangePasswordModal.js';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  fetchModuleData,
+  getCachedModuleData,
+  VEHICLES_MODULE_CACHE_TTL_MS
+} from '../lib/studentModuleData.js';
+
+const VEHICLES_CACHE_KEY = 'fleet';
 
 export interface HubMarketGate {
   canAccessMarket: boolean;
@@ -111,20 +118,156 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
   }, [currentUser.id, currentUser.role]);
 
   const { sessionData, isLoaded, isLoading: isSessionLoading, error: sessionError } = useStudentSession();
+  const userLevel = currentUser.level || 1;
+  const activeUserIdRef = useRef<string>(currentUser.id);
+  activeUserIdRef.current = currentUser.id;
 
   // Electricity & Asset State (fallback only when lightweight marketGate is unavailable)
   const [acquisitions, setAcquisitions] = useState<PropertyAcquisition[]>(() => sessionData?.company?.acquisitions || []);
   const [employees, setEmployees] = useState<HiredEmployee[]>(() => sessionData?.company?.employees || []);
-  const [purchasedVehicles, setPurchasedVehicles] = useState<PurchasedVehicle[]>(() => sessionData?.company?.vehicles || []);
+  const [purchasedVehicles, setPurchasedVehicles] = useState<PurchasedVehicle[]>(() => {
+    if (isTeacher || marketGate || userLevel < 2) return [];
+    const cached = getCachedModuleData<PurchasedVehicle[]>(
+      'vehicles',
+      VEHICLES_CACHE_KEY,
+      currentUser.id,
+      { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS }
+    );
+    return cached !== undefined ? cached : [];
+  });
+  const [vehiclesLoaded, setVehiclesLoaded] = useState<boolean>(() => {
+    if (isTeacher || marketGate || userLevel < 2) return false;
+    return (
+      getCachedModuleData<PurchasedVehicle[]>(
+        'vehicles',
+        VEHICLES_CACHE_KEY,
+        currentUser.id,
+        { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS }
+      ) !== undefined
+    );
+  });
+  const [isVehiclesLoading, setIsVehiclesLoading] = useState<boolean>(false);
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null);
   const [electricityContracts, setElectricityContracts] = useState<ElectricityContract[]>(() => sessionData?.electricity?.contracts || []);
   const [telecomContracts, setTelecomContracts] = useState<any[]>(() => sessionData?.telecom?.contracts || []);
   const [officeOrders, setOfficeOrders] = useState<any[]>(() => sessionData?.officeOrders || []);
   const [showMarketLockModal, setShowMarketLockModal] = useState(false);
   const hubFallbackAttemptedRef = useRef(false);
+  const vehiclesFallbackAttemptedRef = useRef(false);
+
+  const loadFallbackVehicles = useCallback(async (forceRefresh = false): Promise<PurchasedVehicle[] | null> => {
+    const targetUserId = currentUser.id;
+    const sessionToken = currentUser.sessionToken;
+    const targetLevel = currentUser.level || 1;
+
+    if (isTeacher || marketGate || targetLevel < 2 || !targetUserId) {
+      return null;
+    }
+
+    if (!forceRefresh) {
+      const cached = getCachedModuleData<PurchasedVehicle[]>(
+        'vehicles',
+        VEHICLES_CACHE_KEY,
+        targetUserId,
+        { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS }
+      );
+      if (cached !== undefined) {
+        if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+          setPurchasedVehicles(cached);
+          setVehiclesLoaded(true);
+          setVehiclesError(null);
+          setIsVehiclesLoading(false);
+        }
+        return cached;
+      }
+    }
+
+    if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+      setIsVehiclesLoading(true);
+      setVehiclesError(null);
+    }
+
+    try {
+      const freshVehicles = await fetchModuleData<PurchasedVehicle[]>({
+        userId: targetUserId,
+        module: 'vehicles',
+        key: VEHICLES_CACHE_KEY,
+        ttlMs: VEHICLES_MODULE_CACHE_TTL_MS,
+        forceRefresh,
+        fetcher: async () => {
+          const res = await authFetch(
+            `/api/student/vehicles?studentId=${encodeURIComponent(targetUserId)}`,
+            {},
+            sessionToken
+          );
+          const contentType = res.headers.get('content-type') || '';
+          const payload = contentType.includes('application/json')
+            ? await res.json().catch(() => ({}))
+            : {};
+
+          if (!res.ok || !payload?.success || !Array.isArray(payload?.vehicles)) {
+            throw new Error(
+              payload?.error ||
+                `No se pudieron cargar los vehículos (HTTP ${res.status}).`
+            );
+          }
+
+          return payload.vehicles as PurchasedVehicle[];
+        }
+      });
+
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setPurchasedVehicles(freshVehicles);
+        setVehiclesLoaded(true);
+        setVehiclesError(null);
+      }
+
+      return freshVehicles;
+    } catch (err: any) {
+      console.error('[MainHub] Error cargando flota modular de respaldo:', err);
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setPurchasedVehicles([]);
+        setVehiclesLoaded(false);
+        setVehiclesError(err?.message || 'No se pudo comprobar la flota de vehículos.');
+      }
+      return null;
+    } finally {
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setIsVehiclesLoading(false);
+      }
+    }
+  }, [currentUser.id, currentUser.level, currentUser.sessionToken, isTeacher, marketGate]);
 
   useEffect(() => {
     hubFallbackAttemptedRef.current = false;
-  }, [currentUser.id]);
+    vehiclesFallbackAttemptedRef.current = false;
+
+    if (isTeacher || marketGate || userLevel < 2) {
+      setPurchasedVehicles([]);
+      setVehiclesLoaded(false);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+      return;
+    }
+
+    const cached = getCachedModuleData<PurchasedVehicle[]>(
+      'vehicles',
+      VEHICLES_CACHE_KEY,
+      currentUser.id,
+      { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS }
+    );
+    if (cached !== undefined) {
+      setPurchasedVehicles(cached);
+      setVehiclesLoaded(true);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+    } else {
+      setPurchasedVehicles([]);
+      setVehiclesLoaded(false);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+    }
+  }, [currentUser.id, isTeacher, marketGate, userLevel]);
 
   // Synchronize fallback market-gate state only when lightweight hubBootstrap marketGate is not present
   useEffect(() => {
@@ -133,16 +276,23 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
     if (sessionData) {
       setAcquisitions(sessionData.company?.acquisitions || []);
       setEmployees(sessionData.company?.employees || []);
-      setPurchasedVehicles(sessionData.company?.vehicles || []);
       setElectricityContracts(sessionData.electricity?.contracts || []);
       setTelecomContracts(sessionData.telecom?.contracts || []);
       setOfficeOrders(sessionData.officeOrders || []);
+      if (userLevel >= 2 && !vehiclesFallbackAttemptedRef.current) {
+        vehiclesFallbackAttemptedRef.current = true;
+        void loadFallbackVehicles(false);
+      }
     } else if (!isSessionLoading && !isLoaded && sessionError && !hubFallbackAttemptedRef.current) {
       // Safe fallback executed ONLY if both marketGate and sessionData genuinely failed to load
       hubFallbackAttemptedRef.current = true;
       fetchFallbackHubData();
+      if (userLevel >= 2 && !vehiclesFallbackAttemptedRef.current) {
+        vehiclesFallbackAttemptedRef.current = true;
+        void loadFallbackVehicles(false);
+      }
     }
-  }, [marketGate, sessionData, isSessionLoading, isLoaded, sessionError, isTeacher]);
+  }, [marketGate, sessionData, isSessionLoading, isLoaded, sessionError, isTeacher, userLevel, loadFallbackVehicles]);
 
   // Fallback data fetch only executed if both marketGate and sessionData are completely unavailable
   const fetchFallbackHubData = async () => {
@@ -157,7 +307,6 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
         const cData = await compRes.json();
         setAcquisitions(cData.acquisitions || []);
         setEmployees(cData.hiredEmployees || []);
-        setPurchasedVehicles(cData.purchasedVehicles || []);
       }
       if (cRes.ok && cRes.headers.get('content-type')?.includes('application/json')) {
         const elecJson = await cRes.json();
@@ -206,7 +355,9 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
     return warehouseAcquisitions.some((a: any) => a.propertyId === ec.propertyId || a.id === ec.propertyId);
   });
 
-  const fallbackHasForklift = purchasedVehicles.some((v: any) => v.vehicleType === 'carretilla_elevadora');
+  const fallbackHasForklift =
+    vehiclesLoaded &&
+    purchasedVehicles.some((v: any) => v.vehicleType === 'carretilla_elevadora');
   const fallbackHasWarehouseWorker = employees.some((e: any) => {
     if (e.status === 'despedido') return false;
     const role = (e.role || '').toLowerCase();
@@ -221,7 +372,6 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
   const hasForklift = marketGate ? marketGate.hasForklift : fallbackHasForklift;
   const hasWarehouseWorker = marketGate ? marketGate.hasWarehouseWorker : fallbackHasWarehouseWorker;
 
-  const userLevel = currentUser.level || 1;
   let canAccessMarket = false;
   if (isTeacher) {
     canAccessMarket = true;
@@ -867,29 +1017,55 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
                   </div>
 
                   {/* Requirement 5: Forklift */}
-                  <div className={`p-4 rounded-2xl border flex items-center justify-between gap-3 ${
-                    hasForklift ? "bg-emerald-50 border-emerald-200" : "bg-rose-50 border-rose-200"
-                  }`}>
-                    <div className="space-y-0.5">
-                      <span className="text-xs font-bold text-slate-900 block">5. Carretilla elevadora</span>
-                      <p className="text-[11px] text-slate-500">
-                        {hasForklift ? "✓ Dispones de carretilla elevadora" : "✕ Se requiere adquirir una carretilla elevadora"}
-                      </p>
-                    </div>
-                    {!hasForklift ? (
-                      <button
-                        onClick={() => {
-                          setShowMarketLockModal(false);
-                          onSelectModule("vehicles");
-                        }}
-                        className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition shrink-0 cursor-pointer"
-                      >
-                        Comprar
-                      </button>
-                    ) : (
-                      <span className="text-emerald-700 text-xs font-extrabold px-2.5 py-1 bg-emerald-100 rounded-lg shrink-0">Completado</span>
-                    )}
-                  </div>
+                  {(() => {
+                    const isCheckingForklift = !marketGate && isVehiclesLoading;
+                    const hasForkliftCheckError = !marketGate && !isVehiclesLoading && Boolean(vehiclesError) && !vehiclesLoaded;
+                    return (
+                      <div className={`p-4 rounded-2xl border flex items-center justify-between gap-3 ${
+                        hasForklift
+                          ? "bg-emerald-50 border-emerald-200"
+                          : (isCheckingForklift || hasForkliftCheckError)
+                            ? "bg-amber-50 border-amber-200"
+                            : "bg-rose-50 border-rose-200"
+                      }`}>
+                        <div className="space-y-0.5">
+                          <span className="text-xs font-bold text-slate-900 block">5. Carretilla elevadora</span>
+                          <p className="text-[11px] text-slate-500">
+                            {hasForklift
+                              ? "✓ Dispones de carretilla elevadora"
+                              : isCheckingForklift
+                                ? "Comprobando flota de vehículos..."
+                                : hasForkliftCheckError
+                                  ? `No se pudo comprobar la flota de vehículos: ${vehiclesError}`
+                                  : "✕ Se requiere adquirir una carretilla elevadora"}
+                          </p>
+                        </div>
+                        {hasForklift ? (
+                          <span className="text-emerald-700 text-xs font-extrabold px-2.5 py-1 bg-emerald-100 rounded-lg shrink-0">Completado</span>
+                        ) : isCheckingForklift ? (
+                          <span className="text-amber-700 text-xs font-extrabold px-2.5 py-1 bg-amber-100 rounded-lg shrink-0">Comprobando...</span>
+                        ) : hasForkliftCheckError ? (
+                          <button
+                            type="button"
+                            onClick={() => void loadFallbackVehicles(true)}
+                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition shrink-0 cursor-pointer"
+                          >
+                            Reintentar
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => {
+                              setShowMarketLockModal(false);
+                              onSelectModule("vehicles");
+                            }}
+                            className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition shrink-0 cursor-pointer"
+                          >
+                            Comprar
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Requirement 6: Mozo de almacén */}
                   <div className={`p-4 rounded-2xl border flex items-center justify-between gap-3 ${

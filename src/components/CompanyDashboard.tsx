@@ -3,8 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useStudentSession } from "../context/StudentSessionContext.js";
+import {
+  fetchModuleData,
+  getCachedModuleData,
+  invalidateModule,
+  VEHICLES_MODULE_CACHE_TTL_MS,
+} from "../lib/studentModuleData.js";
 import {
   User,
   PropertyAcquisition,
@@ -189,7 +195,7 @@ function buildCompanyDataFromSession(
   const acquisitions = session.company?.acquisitions || [];
   const machineryAcquisitions = session.company?.machinery || [];
   const hiredEmployees = session.company?.employees || [];
-  const purchasedVehicles = session.company?.vehicles || [];
+  const purchasedVehicles: PurchasedVehicle[] = [];
   const rentalInvoices = session.company?.rentalInvoices || [];
   const obligations = session.paymentObligations || [];
   const loans = session.loans || [];
@@ -344,6 +350,126 @@ export default function CompanyDashboard({
     | "inventory"
   >(initialTab);
 
+  const VEHICLES_CACHE_KEY = "fleet";
+  const initialCachedVehicles = currentUser?.id
+    ? getCachedModuleData<PurchasedVehicle[]>(
+        "vehicles",
+        VEHICLES_CACHE_KEY,
+        currentUser.id,
+        { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS },
+      )
+    : undefined;
+
+  const [modularVehicles, setModularVehicles] = useState<PurchasedVehicle[]>(
+    () => initialCachedVehicles ?? [],
+  );
+  const [vehiclesLoaded, setVehiclesLoaded] = useState<boolean>(() =>
+    Boolean(initialCachedVehicles),
+  );
+  const [isVehiclesLoading, setIsVehiclesLoading] = useState<boolean>(false);
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null);
+
+  const isMountedRef = useRef(true);
+  const activeUserIdRef = useRef(currentUser?.id || "");
+  activeUserIdRef.current = currentUser?.id || "";
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadVehicles = useCallback(
+    async (forceRefresh = false): Promise<PurchasedVehicle[] | null> => {
+      const targetUserId = currentUser?.id;
+      const sessionToken = currentUser?.sessionToken;
+      if (!targetUserId) {
+        setModularVehicles([]);
+        setVehiclesLoaded(false);
+        setIsVehiclesLoading(false);
+        setVehiclesError("Sesión de usuario no disponible.");
+        return null;
+      }
+
+      if (!forceRefresh) {
+        const cached = getCachedModuleData<PurchasedVehicle[]>(
+          "vehicles",
+          VEHICLES_CACHE_KEY,
+          targetUserId,
+          { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS },
+        );
+        if (cached !== undefined) {
+          if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+            setModularVehicles(cached);
+            setVehiclesLoaded(true);
+            setVehiclesError(null);
+            setIsVehiclesLoading(false);
+          }
+          return cached;
+        }
+      }
+
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setIsVehiclesLoading(true);
+        setVehiclesError(null);
+      }
+
+      try {
+        const freshVehicles = await fetchModuleData<PurchasedVehicle[]>({
+          userId: targetUserId,
+          module: "vehicles",
+          key: VEHICLES_CACHE_KEY,
+          ttlMs: VEHICLES_MODULE_CACHE_TTL_MS,
+          forceRefresh,
+          fetcher: async () => {
+            const res = await authFetch(
+              `/api/student/vehicles?studentId=${encodeURIComponent(targetUserId)}`,
+              {},
+              sessionToken,
+            );
+            const contentType = res.headers.get("content-type") || "";
+            const payload = contentType.includes("application/json")
+              ? await res.json().catch(() => ({}))
+              : {};
+
+            if (!res.ok || !payload?.success || !Array.isArray(payload?.vehicles)) {
+              throw new Error(
+                payload?.error ||
+                  `No se pudieron cargar los vehículos (HTTP ${res.status}).`,
+              );
+            }
+            return payload.vehicles as PurchasedVehicle[];
+          },
+        });
+
+        if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+          setModularVehicles(freshVehicles);
+          setVehiclesLoaded(true);
+          setVehiclesError(null);
+        }
+        return freshVehicles;
+      } catch (err: any) {
+        console.error("[CompanyDashboard] Error cargando flota modular:", err);
+        if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+          setVehiclesError(
+            err?.message || "No se pudo cargar tu flota de vehículos.",
+          );
+        }
+        return null;
+      } finally {
+        if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+          setIsVehiclesLoading(false);
+        }
+      }
+    },
+    [currentUser?.id, currentUser?.sessionToken],
+  );
+
+  const handleRetryVehicles = useCallback(() => {
+    void loadVehicles(true);
+  }, [loadVehicles]);
+
   const handleAssignVehicleWarehouse = async (
     vehicleId: string,
     warehouseIndex?: number,
@@ -364,14 +490,17 @@ export default function CompanyDashboard({
             warehouseName,
           }),
         },
+        currentUser.sessionToken,
       );
-      const result = await res.json();
-      if (result.success) {
-        if (sessionData && refreshSession) {
-          await refreshSession();
-        } else {
-          fetchCompanyData(true);
-        }
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok || !result.success) {
+        setError(result.error || "Error al asignar almacén al vehículo");
+        return;
+      }
+      invalidateModule("vehicles", currentUser.id);
+      await loadVehicles(true);
+      if (!sessionData) {
+        fetchCompanyData(true);
       }
     } catch (err) {
       console.error("Error assigning vehicle warehouse:", err);
@@ -395,6 +524,47 @@ export default function CompanyDashboard({
 
   // Inventory Transfer Modal State
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
+
+  const needsVehiclesData =
+    activeTab === "machinery" ||
+    activeTab === "inventory" ||
+    activeTab === "employees" ||
+    activeTab === "vehicles" ||
+    isTransferModalOpen;
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setModularVehicles([]);
+      setVehiclesLoaded(false);
+      setIsVehiclesLoading(false);
+      setVehiclesError(null);
+      return;
+    }
+
+    const cached = getCachedModuleData<PurchasedVehicle[]>(
+      "vehicles",
+      VEHICLES_CACHE_KEY,
+      currentUser.id,
+      { ttlMs: VEHICLES_MODULE_CACHE_TTL_MS },
+    );
+
+    if (cached !== undefined) {
+      setModularVehicles(cached);
+      setVehiclesLoaded(true);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+      return;
+    }
+
+    setModularVehicles([]);
+    setVehiclesLoaded(false);
+
+    if (needsVehiclesData) {
+      void loadVehicles(false);
+    } else {
+      setIsVehiclesLoading(false);
+    }
+  }, [currentUser?.id, needsVehiclesData, loadVehicles]);
   const [transferMode, setTransferMode] = useState<'alumno' | 'nave'>('alumno');
   const [fromNaveId, setFromNaveId] = useState<string>('');
   const [toNaveId, setToNaveId] = useState<string>('');
@@ -1188,10 +1358,18 @@ export default function CompanyDashboard({
         throw new Error(json.error || "Error al tramitar el despido");
       }
 
+      const hadAssignedVehicle = Boolean(dismissModalEmployee.assignedVehicleId);
+      if (hadAssignedVehicle) {
+        invalidateModule("vehicles", currentUser.id);
+      }
+
       if (sessionData && refreshSession) {
         await refreshSession();
       } else {
         await fetchCompanyData(true);
+      }
+      if (hadAssignedVehicle) {
+        await loadVehicles(true);
       }
       if (json.newBalance !== undefined && onUserBalanceUpdated) {
         onUserBalanceUpdated(json.newBalance);
@@ -1881,6 +2059,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
         throw new Error(errorData.error || "Error al actualizar asignación del empleado");
       }
       const dataJson = await res.json().catch(() => null);
+      invalidateModule("vehicles", currentUser.id);
       if (dataJson?.employee) {
         setData((prev) => {
           if (!prev || !prev.hiredEmployees) return prev;
@@ -1892,11 +2071,12 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
           };
         });
       }
-      if (sessionData && refreshSession) {
-        await refreshSession();
-      } else {
-        await fetchCompanyData(true);
-      }
+      await Promise.all([
+        loadVehicles(true),
+        sessionData && refreshSession
+          ? refreshSession()
+          : fetchCompanyData(true),
+      ]);
     } catch (err: any) {
       setError(err.message);
       if (sessionData && refreshSession) {
@@ -2332,7 +2512,13 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                   {
                     id: "vehicles" as const,
                     label: "Vehículos",
-                    count: data.purchasedVehicles?.length || 0,
+                    count: vehiclesLoaded
+                      ? modularVehicles.length
+                      : isVehiclesLoading
+                        ? "..."
+                        : vehiclesError
+                          ? "!"
+                          : null,
                     icon: Truck,
                     badgeColor: "bg-blue-100 text-blue-800",
                   },
@@ -2904,9 +3090,28 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                         ?.pegamento_epoxi_kg || 0);
                                     const hasRawMaterials = totalRawKg > 0;
 
-                                    const ownedForklifts = (
-                                      data.purchasedVehicles || []
-                                    ).filter(
+                                    if (!vehiclesLoaded) {
+                                      return vehiclesError ? (
+                                        <div className="flex flex-col gap-1 items-start">
+                                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200 inline-flex items-center gap-1">
+                                            Error al comprobar flota
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={handleRetryVehicles}
+                                            className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                                          >
+                                            Reintentar carga de vehículos
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200 inline-flex items-center gap-1">
+                                          Comprobando carretillas...
+                                        </span>
+                                      );
+                                    }
+
+                                    const ownedForklifts = modularVehicles.filter(
                                       (v) =>
                                         v.vehicleType ===
                                         "carretilla_elevadora",
@@ -4259,9 +4464,23 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                               ?.pegamento_epoxi_kg || 0);
                                           const hasRawMaterials = totalRawKg > 0;
 
-                                          const ownedForklifts = (
-                                            data.purchasedVehicles || []
-                                          ).filter(
+                                          if (!vehiclesLoaded) {
+                                            return vehiclesError ? (
+                                              <button
+                                                type="button"
+                                                onClick={handleRetryVehicles}
+                                                className="text-[10px] font-bold text-rose-800 bg-rose-100 border border-rose-300 px-2.5 py-0.5 rounded-full flex items-center gap-1 cursor-pointer hover:bg-rose-200"
+                                              >
+                                                Flota no verificada · Reintentar
+                                              </button>
+                                            ) : (
+                                              <span className="text-[10px] font-bold text-slate-600 bg-slate-100 border border-slate-200 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+                                                Comprobando flota...
+                                              </span>
+                                            );
+                                          }
+
+                                          const ownedForklifts = modularVehicles.filter(
                                             (v) =>
                                               v.vehicleType ===
                                               "carretilla_elevadora",
@@ -4764,18 +4983,9 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
 
                             {/* FORKLIFT & CARRETILLEROS REQUIREMENTS BY WAREHOUSE */}
                             {(() => {
-                              const numMachinery =
-                                data.machineryAcquisitions.length;
-                              const reqWarehouses = numMachinery === 1 ? 2 : 3;
-                              const reqForklifts = reqWarehouses;
-                              const ownedForklifts = (
-                                data.purchasedVehicles || []
-                              ).filter(
+                              const ownedForklifts = modularVehicles.filter(
                                 (v) => v.vehicleType === "carretilla_elevadora",
                               ).length;
-                              const carretillerosList = activeHiredList.filter(
-                                (e) => e.role === "carretillero",
-                              );
 
                               return (
                                 <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs space-y-4">
@@ -4791,18 +5001,39 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                         Para que la maquinaria funcione y se puedan recibir compras de materias primas en el inmueble, es necesario disponer de al menos 1 carretilla elevadora contrapesada en propiedad.
                                       </p>
                                     </div>
-                                    <div
-                                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border shrink-0 ${
-                                        ownedForklifts >= 1
-                                          ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                                          : "bg-amber-50 border-amber-200 text-amber-900"
-                                      }`}
-                                    >
-                                      Carretilla elevadora: {ownedForklifts} / 1{" "}
-                                      {ownedForklifts >= 1
-                                        ? "✅ Adquirida"
-                                        : "⚠️ Pendiente de compra"}
-                                    </div>
+                                    {!vehiclesLoaded ? (
+                                      vehiclesError ? (
+                                        <div className="flex items-center gap-2 shrink-0">
+                                          <span className="px-3 py-1.5 rounded-xl text-xs font-bold border bg-rose-50 border-rose-200 text-rose-800">
+                                            Error cargando flota
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={handleRetryVehicles}
+                                            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs cursor-pointer transition"
+                                          >
+                                            Reintentar
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div className="px-3 py-1.5 rounded-xl text-xs font-bold border shrink-0 bg-slate-50 border-slate-200 text-slate-700">
+                                          Comprobando carretilla...
+                                        </div>
+                                      )
+                                    ) : (
+                                      <div
+                                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border shrink-0 ${
+                                          ownedForklifts >= 1
+                                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                                            : "bg-amber-50 border-amber-200 text-amber-900"
+                                        }`}
+                                      >
+                                        Carretilla elevadora: {ownedForklifts} / 1{" "}
+                                        {ownedForklifts >= 1
+                                          ? "✅ Adquirida"
+                                          : "⚠️ Pendiente de compra"}
+                                      </div>
+                                    )}
                                   </div>
 
                                   <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200 text-xs flex items-center justify-between gap-3">
@@ -4811,12 +5042,16 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                         Estado de maquinaria de logística e inmueble
                                       </div>
                                       <p className="text-[11px] text-slate-500">
-                                        {ownedForklifts >= 1 
-                                          ? "✓ Dispones de carretilla elevadora asignada a la nave industrial para operativa de almacén y recepción de mercancía."
-                                          : "✕ No dispones de carretilla elevadora. Adquiérela en el concesionario de vehículos e industriales para habilitar la nave y las compras."}
+                                        {!vehiclesLoaded
+                                          ? vehiclesError
+                                            ? `No se pudo comprobar tu flota de carretillas: ${vehiclesError}`
+                                            : "Consultando tu flota de vehículos y carretillas elevadoras..."
+                                          : ownedForklifts >= 1
+                                            ? "✓ Dispones de carretilla elevadora asignada a la nave industrial para operativa de almacén y recepción de mercancía."
+                                            : "✕ No dispones de carretilla elevadora. Adquiérela en el concesionario de vehículos e industriales para habilitar la nave y las compras."}
                                       </p>
                                     </div>
-                                    {ownedForklifts < 1 && (
+                                    {vehiclesLoaded && ownedForklifts < 1 && (
                                       <button
                                         type="button"
                                         onClick={onBackToHub}
@@ -5094,7 +5329,10 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                         </label>
                                         <select
                                           value={emp.assignedVehicleId || ""}
-                                          disabled={updatingEmpId === emp.id}
+                                          disabled={
+                                            updatingEmpId === emp.id ||
+                                            !vehiclesLoaded
+                                          }
                                           onChange={(e) =>
                                             handleAssignEmployeeVehicle(
                                               emp.id,
@@ -5103,26 +5341,50 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                                               emp.shift || 1,
                                             )
                                           }
-                                          className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500"
+                                          className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
                                         >
                                           <option value="">
-                                            -- Sin vehículo/carretilla asignado --
+                                            {!vehiclesLoaded
+                                              ? vehiclesError
+                                                ? "-- Error cargando flota de vehículos --"
+                                                : "-- Cargando flota de vehículos... --"
+                                              : "-- Sin vehículo/carretilla asignado --"}
                                           </option>
-                                          {(data.purchasedVehicles || [])
-                                            .filter(
-                                              (v) =>
-                                                v.vehicleType === "camion_trailer" ||
-                                                v.vehicleType === "carretilla_elevadora" ||
-                                                v.vehicleType === "furgoneta_transporte" ||
-                                                v.vehicleType === "furgoneta",
-                                            )
-                                            .map((v) => (
-                                              <option key={v.id} value={v.id}>
-                                                {v.vehicleType === "carretilla_elevadora" ? "🚜 " : v.vehicleType === "furgoneta_transporte" || v.vehicleType === "furgoneta" ? "🚐 " : "🚛 "}
-                                                {cleanSpanishTitle(v.title || v.vehicleTitle)} ({v.vehicleType === "carretilla_elevadora" ? "Carretilla elevadora" : v.vehicleType === "furgoneta_transporte" || v.vehicleType === "furgoneta" ? "Furgoneta de transporte" : "Camión tráiler"}) - {v.paymentMethod === "contado" ? "Propiedad" : "Renting"}
+                                          {!vehiclesLoaded &&
+                                            emp.assignedVehicleId && (
+                                              <option value={emp.assignedVehicleId}>
+                                                {emp.assignedVehicleTitle ||
+                                                  "Vehículo asignado (cargando...)"}
                                               </option>
-                                            ))}
+                                            )}
+                                          {vehiclesLoaded &&
+                                            modularVehicles
+                                              .filter(
+                                                (v) =>
+                                                  v.vehicleType === "camion_trailer" ||
+                                                  v.vehicleType === "carretilla_elevadora" ||
+                                                  v.vehicleType === "furgoneta_transporte" ||
+                                                  v.vehicleType === "furgoneta",
+                                              )
+                                              .map((v) => (
+                                                <option key={v.id} value={v.id}>
+                                                  {v.vehicleType === "carretilla_elevadora" ? "🚜 " : v.vehicleType === "furgoneta_transporte" || v.vehicleType === "furgoneta" ? "🚐 " : "🚛 "}
+                                                  {cleanSpanishTitle(v.title || v.vehicleTitle)} ({v.vehicleType === "carretilla_elevadora" ? "Carretilla elevadora" : v.vehicleType === "furgoneta_transporte" || v.vehicleType === "furgoneta" ? "Furgoneta de transporte" : "Camión tráiler"}) - {v.paymentMethod === "contado" ? "Propiedad" : "Renting"}
+                                                </option>
+                                              ))}
                                         </select>
+                                        {!vehiclesLoaded && vehiclesError && (
+                                          <div className="flex items-center justify-between gap-2 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 mt-1">
+                                            <span>{vehiclesError}</span>
+                                            <button
+                                              type="button"
+                                              onClick={handleRetryVehicles}
+                                              className="font-bold text-indigo-700 hover:underline shrink-0 cursor-pointer"
+                                            >
+                                              Reintentar
+                                            </button>
+                                          </div>
+                                        )}
                                       </>
                                     )}
 
@@ -5741,12 +6003,40 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                       </p>
                     </div>
                     <span className="text-xs font-mono font-bold bg-blue-50 text-blue-900 border border-blue-200 px-3 py-1 rounded-full">
-                      {data?.purchasedVehicles?.length || 0} vehículo(s)
+                      {vehiclesLoaded
+                        ? `${modularVehicles.length} vehículo(s)`
+                        : isVehiclesLoading
+                          ? "Cargando flota..."
+                          : vehiclesError
+                            ? "Error al cargar"
+                            : "Pendiente"}
                     </span>
                   </div>
 
-                  {!data?.purchasedVehicles ||
-                  data.purchasedVehicles.length === 0 ? (
+                  {!vehiclesLoaded && isVehiclesLoading ? (
+                    <div className="p-8 text-center text-xs text-slate-600 flex flex-col items-center gap-2">
+                      <RefreshCw className="w-5 h-5 text-blue-600 animate-spin" />
+                      <span>Cargando tu flota de vehículos y carretillas...</span>
+                    </div>
+                  ) : !vehiclesLoaded && vehiclesError ? (
+                    <div className="p-6 text-center bg-rose-50 border border-rose-200 rounded-2xl space-y-3">
+                      <p className="text-xs font-semibold text-rose-800">
+                        {vehiclesError}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleRetryVehicles}
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reintentar carga</span>
+                      </button>
+                    </div>
+                  ) : !vehiclesLoaded ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      Preparando consulta de flota...
+                    </div>
+                  ) : modularVehicles.length === 0 ? (
                     <div className="p-8 text-center text-xs text-slate-500">
                       Tu empresa no ha adquirido vehículos ni carretillas
                       elevadoras todavía. Puedes adquirirlos en el concesionario
@@ -5754,7 +6044,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {data.purchasedVehicles.map((veh) => {
+                      {modularVehicles.map((veh) => {
                         const isForklift =
                           veh.vehicleType === "carretilla_elevadora";
                         const isTruck = veh.vehicleType === "camion_trailer";
@@ -8126,8 +8416,9 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                     if (userNaves.length === 0) return null;
 
                     const checkNaveHasForklift = (n: any) => {
+                      if (!vehiclesLoaded) return true;
                       const naveIdStr = String(n.id || n.propertyId);
-                      return (data?.purchasedVehicles || []).some(
+                      return modularVehicles.some(
                         (v) =>
                           v.vehicleType === 'carretilla_elevadora' &&
                           (String(v.assignedPropertyId) === naveIdStr ||
@@ -8158,14 +8449,29 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                           {userNaves.map((n) => {
                             const naveKey = getNaveId(n);
                             const hasF = checkNaveHasForklift(n);
+                            const statusSuffix = !vehiclesLoaded
+                              ? (vehiclesError ? '— ⚠️ [Error al comprobar flota]' : '— ⏳ [Comprobando carretilla...]')
+                              : (hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]');
                             return (
                               <option key={naveKey} value={naveKey}>
-                                {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]'}
+                                {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {statusSuffix}
                               </option>
                             );
                           })}
                         </select>
-                        {!originHasForklift && selectedOriginNave && (
+                        {!vehiclesLoaded && vehiclesError && (
+                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium flex items-center justify-between gap-2">
+                            <span>No se pudo comprobar tu flota de carretillas: {vehiclesError}</span>
+                            <button
+                              type="button"
+                              onClick={handleRetryVehicles}
+                              className="font-bold text-indigo-700 hover:underline shrink-0 cursor-pointer"
+                            >
+                              Reintentar
+                            </button>
+                          </div>
+                        )}
+                        {vehiclesLoaded && !originHasForklift && selectedOriginNave && (
                           <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium flex items-center gap-1.5">
                             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                             <span>
@@ -8202,8 +8508,9 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                   }
 
                   const checkNaveHasForklift = (n: any) => {
+                    if (!vehiclesLoaded) return true;
                     const naveIdStr = String(n.id || n.propertyId);
-                    return (data?.purchasedVehicles || []).some(
+                    return modularVehicles.some(
                       (v) =>
                         v.vehicleType === 'carretilla_elevadora' &&
                         (String(v.assignedPropertyId) === naveIdStr ||
@@ -8229,9 +8536,12 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                             {userNaves.map((n) => {
                               const naveKey = getNaveId(n);
                               const hasF = checkNaveHasForklift(n);
+                              const statusSuffix = !vehiclesLoaded
+                                ? (vehiclesError ? '— ⚠️ [Error al comprobar flota]' : '— ⏳ [Comprobando carretilla...]')
+                                : (hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]');
                               return (
                                 <option key={naveKey} value={naveKey}>
-                                  {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]'}
+                                  {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {statusSuffix}
                                 </option>
                               );
                             })}
@@ -8252,9 +8562,12 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                               .map((n) => {
                                 const naveKey = getNaveId(n);
                                 const hasF = checkNaveHasForklift(n);
+                                const statusSuffix = !vehiclesLoaded
+                                  ? (vehiclesError ? '— ⚠️ [Error al comprobar flota]' : '— ⏳ [Comprobando carretilla...]')
+                                  : (hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]');
                                 return (
                                   <option key={naveKey} value={naveKey}>
-                                    {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {hasF ? '— 🚜 [Carretilla OK]' : '— ⚠️ [Falta carretilla]'}
+                                    {n.propertyTitle || n.title || `Nave ${naveKey}`} ({n.location || 'Polígono'}) {statusSuffix}
                                   </option>
                                 );
                               })}
@@ -8262,7 +8575,20 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                         </div>
                       </div>
 
-                      {!targetHasForklift && selectedTargetNave && (
+                      {!vehiclesLoaded && vehiclesError && (
+                        <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium flex items-center justify-between gap-2">
+                          <span>No se pudo comprobar tu flota de carretillas: {vehiclesError}</span>
+                          <button
+                            type="button"
+                            onClick={handleRetryVehicles}
+                            className="font-bold text-indigo-700 hover:underline shrink-0 cursor-pointer"
+                          >
+                            Reintentar
+                          </button>
+                        </div>
+                      )}
+
+                      {vehiclesLoaded && !targetHasForklift && selectedTargetNave && (
                         <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium flex items-center gap-1.5">
                           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                           <span>
@@ -8537,7 +8863,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                   </label>
 
                   {(() => {
-                    const userVehicles = data?.purchasedVehicles || [];
+                    const userVehicles = vehiclesLoaded ? modularVehicles : [];
                     const userEmployees = data?.hiredEmployees || [];
                     const isTruckType = (vType: string) => {
                       const t = (vType || '').toLowerCase();
@@ -8559,7 +8885,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                       return hasDirectDriver || hasEmpAssigned;
                     });
                     const hasAssignedTransport = assignedVehicles.some(v => isTruckType(v.vehicleType) || isVanType(v.vehicleType));
-                    const canUsePropio = Boolean(hasAssignedTransport);
+                    const canUsePropio = vehiclesLoaded && Boolean(hasAssignedTransport);
 
                     return (
                       <label
@@ -8589,7 +8915,27 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                           <span className="text-[11px] text-slate-500 block">
                             Envío utilizando vehículo de transporte (camión o furgoneta) y conductor asignado en plantilla. Sin costes de servicio exterior. Únicamente se adeudará el gasto de suministro por combustible consumido (ida y vuelta a 1,55 €/L) según la distancia entre el almacén de origen y el de destino (dividido automáticamente en viajes de 1.000 kg con furgoneta o 10.000 kg con camión).
                           </span>
-                          {!canUsePropio && (
+                          {!vehiclesLoaded ? (
+                            vehiclesError ? (
+                              <div className="text-[11px] text-rose-700 font-bold mt-1 bg-rose-50 p-2 rounded-lg border border-rose-200 flex items-center justify-between gap-2">
+                                <span>⚠️ No se pudieron comprobar tus vehículos de transporte: {vehiclesError}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    handleRetryVehicles();
+                                  }}
+                                  className="font-bold text-indigo-700 hover:underline shrink-0 cursor-pointer"
+                                >
+                                  Reintentar
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-600 font-semibold mt-1 bg-slate-100 p-2 rounded-lg border border-slate-200">
+                                ⏳ Comprobando vehículos de transporte disponibles en tu flota...
+                              </div>
+                            )
+                          ) : !canUsePropio && (
                             <div className="text-[11px] text-amber-700 font-bold mt-1 bg-amber-50 p-2 rounded-lg border border-amber-200 space-y-0.5">
                               <span>
                                 ⚠️ Requisitos no cumplidos para transporte
@@ -8631,7 +8977,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                 });
                 const totalWeightKg = isKgItem ? qty : Math.round(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG * 100) / 100;
 
-                const userVehicles = data?.purchasedVehicles || [];
+                const userVehicles = vehiclesLoaded ? modularVehicles : [];
                 const userEmployees = data?.hiredEmployees || [];
                 const isTruckType = (vType: string) => {
                   const t = (vType || '').toLowerCase();

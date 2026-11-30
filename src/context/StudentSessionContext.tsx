@@ -7,6 +7,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { User, StudentSessionData } from '../types.js';
 import { clearLoanScheduleCache } from '../lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from '../lib/orderNegotiationHistory.js';
+import { clearStudentModuleCache, setActiveModuleCacheUser } from '../lib/studentModuleData.js';
 
 interface StudentSessionContextType {
   sessionData: StudentSessionData | null;
@@ -75,6 +76,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
           } catch (e) {}
           clearLoanScheduleCache();
           clearOrderNegotiationHistoryCache();
+          clearStudentModuleCache();
           setSessionData(null);
           setIsLoaded(false);
           window.dispatchEvent(new Event('auth:unauthorized'));
@@ -152,6 +154,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
         currentStudentIdRef.current = targetId;
         clearLoanScheduleCache();
         clearOrderNegotiationHistoryCache();
+        setActiveModuleCacheUser(targetId);
         setSessionData(null);
         setIsLoaded(false);
         setError(null);
@@ -165,6 +168,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       pendingPromiseRef.current = null;
       clearLoanScheduleCache();
       clearOrderNegotiationHistoryCache();
+      clearStudentModuleCache();
       setSessionData(null);
       setIsLoaded(false);
       setIsLoading(false);
@@ -201,6 +205,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
     pendingPromiseRef.current = null;
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearStudentModuleCache();
     setSessionData(null);
     setIsLoaded(false);
     setIsLoading(false);

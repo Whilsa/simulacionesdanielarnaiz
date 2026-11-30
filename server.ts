@@ -18812,7 +18812,6 @@ app.get('/api/student/session-init', async (req, res) => {
     let studentAcquisitions: PropertyAcquisition[] = [];
     let studentMachinery: MachineryAcquisition[] = [];
     let studentEmployees: HiredEmployee[] = [];
-    let studentVehicles: PurchasedVehicle[] = [];
     let studentFloorPlans: NaveFloorPlan[] = [];
     let studentInventory: RawMaterialInventory | null = null;
     let studentRawOrders: RawMaterialOrder[] = [];
@@ -18840,7 +18839,6 @@ app.get('/api/student/session-init', async (req, res) => {
         acqRes,
         machRes,
         empRes,
-        vehRes,
         fpRes,
         invRes,
         ordRes,
@@ -18866,7 +18864,6 @@ app.get('/api/student/session-init', async (req, res) => {
         safeDbQuery(`SELECT * FROM adquisiciones WHERE alumno_id = $1 ORDER BY fecha_compra DESC`, [sId]),
         safeDbQuery(`SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 ORDER BY fecha_compra DESC`, [sId]),
         safeDbQuery(`SELECT * FROM empleados_contratados WHERE alumno_id = $1 ORDER BY fecha_contratacion DESC`, [sId]),
-        safeDbQuery(`SELECT * FROM vehiculos_comprados WHERE alumno_id = $1 ORDER BY fecha_compra DESC`, [sId]),
         safeDbQuery(`SELECT * FROM planos_distribucion_naves WHERE alumno_id = $1 ORDER BY fecha_actualizacion DESC`, [sId]),
         safeDbQuery(`SELECT * FROM materias_primas_inventario WHERE alumno_id = $1 LIMIT 1`, [sId]),
         safeDbQuery(`SELECT * FROM materias_primas_pedidos WHERE alumno_id = $1 OR seller_id = $1 ORDER BY fecha_pedido DESC`, [sId]),
@@ -18979,30 +18976,6 @@ app.get('/api/student/session-init', async (req, res) => {
 
       if (empRes && empRes.rows) {
         studentEmployees = empRes.rows.map(mapHiredEmployeeRow);
-      }
-
-      if (vehRes && vehRes.rows) {
-        studentVehicles = vehRes.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          vehicleType: String(row.vehiculo_tipo) as any,
-          title: String(row.titulo || ''),
-          basePrice: Number(row.precio_base || 0),
-          ivaAmount: Number(row.importe_iva || 0),
-          totalPrice: Number(row.precio_total || row.precio_compra || 0),
-          paymentMethod: String(row.metodo_pago || 'direct') as any,
-          purchaseDate: new Date(row.fecha_compra).toISOString(),
-          assignedDriverId: row.conductor_asignado_id ? String(row.conductor_asignado_id) : undefined,
-          assignedDriverName: row.conductor_asignado_nombre ? String(row.conductor_asignado_nombre) : undefined,
-          assignedShift: row.turno_asignado ? Number(row.turno_asignado) : undefined,
-          assignedWarehouseIndex: row.almacen_asignado_index !== null && row.almacen_asignado_index !== undefined ? Number(row.almacen_asignado_index) : undefined,
-          assignedPropertyId: row.propiedad_asignada_id ? String(row.propiedad_asignada_id) : undefined,
-          assignedPropertyTitle: row.propiedad_asignada_titulo ? String(row.propiedad_asignada_titulo) : undefined,
-          assignedWarehouseName: row.almacen_asignado_nombre ? String(row.almacen_asignado_nombre) : undefined,
-          status: String(row.estado || 'activo') as 'activo' | 'mantenimiento',
-          imageUrl: row.imagen_url ? String(row.imagen_url) : (row.vehiculo_tipo === 'camion_trailer' ? '/images/vehicles/camion_trailer.jpg' : row.vehiculo_tipo === 'coche_empresa' ? '/images/vehicles/coche_empresa.jpg' : row.vehiculo_tipo === 'furgoneta_transporte' || row.vehiculo_tipo === 'furgoneta' ? '/images/vehicles/furgoneta_transporte.jpg' : '/images/vehicles/carretilla_elevadora.jpg')
-        }));
       }
 
       if (fpRes && fpRes.rows) {
@@ -19327,7 +19300,6 @@ app.get('/api/student/session-init', async (req, res) => {
       studentAcquisitions = (db.acquisitions || []).filter(a => a.studentId === sId);
       studentMachinery = (db.machineryAcquisitions || []).filter(m => m.studentId === sId);
       studentEmployees = (db.hiredEmployees || []).filter(e => e.studentId === sId);
-      studentVehicles = (db.purchasedVehicles || []).filter(v => v.studentId === sId);
       studentFloorPlans = (db.naveFloorPlans || []).filter(f => f.studentId === sId);
       studentInventory = (db.rawMaterialInventories || []).find(i => i.studentId === sId) || null;
       studentRawOrders = (db.rawMaterialOrders || []).filter(o => o.studentId === sId || o.sellerId === sId);
@@ -19382,7 +19354,6 @@ app.get('/api/student/session-init', async (req, res) => {
         acquisitions: studentAcquisitions,
         machinery: studentMachinery,
         employees: studentEmployees,
-        vehicles: studentVehicles,
         floorPlans: studentFloorPlans,
         rentalInvoices: sessionRentalInvoices
       },

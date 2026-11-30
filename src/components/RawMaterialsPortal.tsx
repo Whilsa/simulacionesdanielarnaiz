@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import type { User, RawMaterialAnnouncement, RawMaterialOrder, PurchasedVehicle, HiredEmployee, MarketMessage, CompanyProfile, TradingPartner, PromissoryNoteData, NegotiationHistoryEntry } from '../types.js';
 import { formatNumber, numberToSpanishWords } from '../lib/formatters.js';
@@ -19,6 +19,11 @@ import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
 import StudentFinishedScrewdriversSection from './StudentFinishedScrewdriversSection.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  fetchModuleData,
+  getCachedModuleData,
+  VEHICLES_MODULE_CACHE_TTL_MS
+} from '../lib/studentModuleData.js';
 import {
   fetchOrderNegotiationHistoryOnDemand,
   getCachedOrderNegotiationHistory,
@@ -229,9 +234,19 @@ export default function RawMaterialsPortal({
 
   const { sessionData, refreshSession } = useStudentSession();
 
+  const VEHICLES_CACHE_KEY = 'fleet';
+  const initialCachedVehicles = (!isTeacher && currentUser?.id)
+    ? getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, currentUser.id, {
+        ttlMs: VEHICLES_MODULE_CACHE_TTL_MS
+      })
+    : undefined;
+
   const [announcements, setAnnouncements] = useState<RawMaterialAnnouncement[]>([]);
   const [orders, setOrders] = useState<RawMaterialOrder[]>([]);
-  const [vehicles, setVehicles] = useState<PurchasedVehicle[]>([]);
+  const [vehicles, setVehicles] = useState<PurchasedVehicle[]>(() => initialCachedVehicles ?? []);
+  const [vehiclesLoaded, setVehiclesLoaded] = useState<boolean>(() => Boolean(initialCachedVehicles));
+  const [isVehiclesLoading, setIsVehiclesLoading] = useState<boolean>(false);
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null);
   const [employees, setEmployees] = useState<HiredEmployee[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -248,8 +263,10 @@ export default function RawMaterialsPortal({
   onUserBalanceUpdatedRef.current = onUserBalanceUpdated;
   const currentBalanceRef = useRef(currentUser.balance);
   currentBalanceRef.current = currentUser.balance;
+  const activeVehicleUserIdRef = useRef<string>(currentUser?.id || '');
+  activeVehicleUserIdRef.current = currentUser?.id || '';
 
-  // Sincronización reactiva con StudentSessionContext
+  // Sincronización reactiva con StudentSessionContext (sin depender de sessionData.company.vehicles)
   useEffect(() => {
     if (sessionData) {
       if (sessionData.user?.balance !== undefined && onUserBalanceUpdatedRef.current) {
@@ -262,7 +279,6 @@ export default function RawMaterialsPortal({
         setOrders(sessionData.rawMaterialOrders);
       }
       if (sessionData.company) {
-        if (sessionData.company.vehicles) setVehicles(sessionData.company.vehicles);
         if (sessionData.company.employees) setEmployees(sessionData.company.employees);
         if (sessionData.company.floorPlans) setFloorPlans(sessionData.company.floorPlans);
         if (sessionData.company.acquisitions) setAcquisitions(sessionData.company.acquisitions);
@@ -2412,9 +2428,11 @@ export default function RawMaterialsPortal({
   const rawMaterialWarehousesCount = Math.max(1, warehouseProperties.length);
 
   // Forklifts requirement check (1 forklift for the property)
-  const ownedForklifts = vehicles.filter(v => v.vehicleType === 'carretilla_elevadora').length;
-  const hasEnoughForklifts = rawMaterialWarehousesCount > 0 && ownedForklifts >= 1;
-  const canPurchaseRawMaterials = (isLevel1 || isTeacher) && rawMaterialWarehousesCount > 0 && hasEnoughForklifts;
+  const ownedForklifts = vehiclesLoaded
+    ? vehicles.filter(v => v.vehicleType === 'carretilla_elevadora').length
+    : 0;
+  const hasEnoughForklifts = vehiclesLoaded && rawMaterialWarehousesCount > 0 && ownedForklifts >= 1;
+  const canPurchaseRawMaterials = (isLevel1 || isTeacher) && rawMaterialWarehousesCount > 0 && (isTeacher || hasEnoughForklifts);
 
   // Stored inventory quantities & pallet conversions (Identical to "Existencias" in CompanyDashboard)
   const ironKg = inventoryData?.ironKg ?? rawMaterialsState?.fragmentos_hierro_kg ?? 0;
@@ -2454,7 +2472,9 @@ export default function RawMaterialsPortal({
     return t === 'furgoneta_transporte' || t === 'furgoneta' || t.includes('furgoneta');
   };
 
-  const transportVehicles = vehicles.filter(v => isTruckType(v.vehicleType) || isVanType(v.vehicleType));
+  const transportVehicles = vehiclesLoaded
+    ? vehicles.filter(v => isTruckType(v.vehicleType) || isVanType(v.vehicleType))
+    : [];
   const hiredDrivers = employees.filter(e => e.role === 'camionero' || (e.role as string) === 'conductor');
   const assignedTransportVehicles = transportVehicles.filter(veh => {
     const hasDirectDriver = veh.assignedDriverId && hiredDrivers.some(d => d.id === veh.assignedDriverId);
@@ -2464,7 +2484,7 @@ export default function RawMaterialsPortal({
   const assignedTruck = assignedTransportVehicles.find(v => isTruckType(v.vehicleType));
   const assignedVan = assignedTransportVehicles.find(v => isVanType(v.vehicleType));
   const assignedTransportVehicle = assignedTruck || assignedVan;
-  const canPickupWithoutTransport = assignedTransportVehicles.length > 0;
+  const canPickupWithoutTransport = vehiclesLoaded && assignedTransportVehicles.length > 0;
   const ownedTruck = assignedTransportVehicle;
 
   // Preset selector
@@ -2848,6 +2868,7 @@ export default function RawMaterialsPortal({
 
   const checkWarehouseHasForklift = (w: any) => {
     if (!w) return false;
+    if (!isTeacher && !vehiclesLoaded) return true;
     const wIdStr = String(w.id || w.propertyId);
     return vehicles.some((v: any) =>
       v.vehicleType === 'carretilla_elevadora' &&
@@ -2881,6 +2902,136 @@ export default function RawMaterialsPortal({
   const [negPricePerUnit, setNegPricePerUnit] = useState<number>(0);
   const [negQty, setNegQty] = useState<number>(1);
   const [negNote, setNegNote] = useState<string>('');
+
+  const loadVehicles = useCallback(async (forceRefresh = false): Promise<PurchasedVehicle[] | null> => {
+    const targetUserId = currentUser?.id;
+    const sessionToken = currentUser?.sessionToken;
+
+    if (isTeacher || !targetUserId) {
+      setVehicles([]);
+      setVehiclesLoaded(false);
+      setIsVehiclesLoading(false);
+      setVehiclesError(isTeacher ? null : 'Sesión de usuario no disponible.');
+      return null;
+    }
+
+    if (!forceRefresh) {
+      const cached = getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, targetUserId, {
+        ttlMs: VEHICLES_MODULE_CACHE_TTL_MS
+      });
+      if (cached !== undefined) {
+        if (isMountedRef.current && activeVehicleUserIdRef.current === targetUserId) {
+          setVehicles(cached);
+          setVehiclesLoaded(true);
+          setVehiclesError(null);
+          setIsVehiclesLoading(false);
+        }
+        return cached;
+      }
+    }
+
+    if (isMountedRef.current && activeVehicleUserIdRef.current === targetUserId) {
+      setIsVehiclesLoading(true);
+      setVehiclesError(null);
+    }
+
+    try {
+      const freshVehicles = await fetchModuleData<PurchasedVehicle[]>({
+        userId: targetUserId,
+        module: 'vehicles',
+        key: VEHICLES_CACHE_KEY,
+        ttlMs: VEHICLES_MODULE_CACHE_TTL_MS,
+        forceRefresh,
+        fetcher: async () => {
+          const res = await authFetch(
+            `/api/student/vehicles?studentId=${encodeURIComponent(targetUserId)}`,
+            {},
+            sessionToken
+          );
+          const contentType = res.headers.get('content-type') || '';
+          const payload = contentType.includes('application/json')
+            ? await res.json().catch(() => ({}))
+            : {};
+
+          if (!res.ok || !payload?.success || !Array.isArray(payload?.vehicles)) {
+            throw new Error(payload?.error || `No se pudieron cargar los vehículos (HTTP ${res.status}).`);
+          }
+          return payload.vehicles as PurchasedVehicle[];
+        }
+      });
+
+      if (isMountedRef.current && activeVehicleUserIdRef.current === targetUserId) {
+        setVehicles(freshVehicles);
+        setVehiclesLoaded(true);
+        setVehiclesError(null);
+      }
+      return freshVehicles;
+    } catch (err: any) {
+      console.error('[RawMaterialsPortal] Error cargando flota modular:', err);
+      if (isMountedRef.current && activeVehicleUserIdRef.current === targetUserId) {
+        setVehiclesError(err?.message || 'No se pudo cargar tu flota de vehículos.');
+      }
+      return null;
+    } finally {
+      if (isMountedRef.current && activeVehicleUserIdRef.current === targetUserId) {
+        setIsVehiclesLoading(false);
+      }
+    }
+  }, [currentUser?.id, currentUser?.sessionToken, isTeacher]);
+
+  const handleRetryVehicles = useCallback(() => {
+    void loadVehicles(true);
+  }, [loadVehicles]);
+
+  const needsVehiclesData =
+    !isTeacher &&
+    (
+      isLevel1 ||
+      Boolean(selectedAnn) ||
+      isCartOpen ||
+      (Boolean(negotiatingOrder) && negTransportMethod === 'comprador_recogida')
+    );
+
+  useEffect(() => {
+    if (isTeacher || !currentUser?.id) {
+      setVehicles([]);
+      setVehiclesLoaded(false);
+      setIsVehiclesLoading(false);
+      setVehiclesError(null);
+      return;
+    }
+
+    const cached = getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, currentUser.id, {
+      ttlMs: VEHICLES_MODULE_CACHE_TTL_MS
+    });
+
+    if (cached !== undefined) {
+      setVehicles(cached);
+      setVehiclesLoaded(true);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+      return;
+    }
+
+    setVehicles([]);
+    setVehiclesLoaded(false);
+
+    if (needsVehiclesData) {
+      void loadVehicles(false);
+    } else {
+      setIsVehiclesLoading(false);
+    }
+  }, [currentUser?.id, isTeacher, needsVehiclesData, loadVehicles]);
+
+  useEffect(() => {
+    if (!selectedAnn || isTeacher || !vehiclesLoaded || !ownedTruck) return;
+    setSelectedVehicleId((prev) => {
+      if (prev && assignedTransportVehicles.some((v) => v.id === prev)) {
+        return prev;
+      }
+      return ownedTruck.id;
+    });
+  }, [selectedAnn, isTeacher, vehiclesLoaded, ownedTruck?.id]);
 
   useEffect(() => {
     if (!negotiatingOrder) {
@@ -3165,7 +3316,7 @@ export default function RawMaterialsPortal({
           announcementId: selectedAnn.id,
           quantity,
           needsTransport,
-          pickupVehicleId: !needsTransport ? selectedVehicleId : undefined,
+          pickupVehicleId: !needsTransport ? (selectedPickupVeh?.id || selectedVehicleId || undefined) : undefined,
           destinationNaveId: selectedDestinationNaveId || (studentWarehouses[0]?.id),
           paymentMethod: orderPaymentMethod,
           promissoryDaysTerm: orderPaymentMethod === 'pagare' ? orderPromissoryDaysTerm : undefined
@@ -3654,12 +3805,32 @@ export default function RawMaterialsPortal({
               <strong className="font-bold">{rawMaterialWarehousesCount > 0 ? `${realWarehouseM2} m² (${maxPalletsAllowed} pal.) ✅` : '0 m² ❌'}</strong>
             </div>
 
-            <div className={`p-3 rounded-xl border text-xs flex items-center justify-between font-medium ${
-              hasEnoughForklifts ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-            }`}>
-              <span>2. Carretilla elevadora (mín. 1 en propiedad):</span>
-              <strong className="font-bold">{ownedForklifts}/1 {hasEnoughForklifts ? '✅ OK' : '❌ Pendiente'}</strong>
-            </div>
+            {!vehiclesLoaded ? (
+              vehiclesError ? (
+                <div className="p-3 rounded-xl border text-xs flex items-center justify-between gap-2 font-medium bg-rose-500/10 border-rose-500/30 text-rose-300">
+                  <span>2. Carretilla elevadora: error al comprobar</span>
+                  <button
+                    type="button"
+                    onClick={handleRetryVehicles}
+                    className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl border text-xs flex items-center justify-between font-medium bg-slate-800/80 border-slate-700 text-slate-300">
+                  <span>2. Carretilla elevadora (mín. 1):</span>
+                  <strong className="font-bold">Comprobando flota...</strong>
+                </div>
+              )
+            ) : (
+              <div className={`p-3 rounded-xl border text-xs flex items-center justify-between font-medium ${
+                hasEnoughForklifts ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}>
+                <span>2. Carretilla elevadora (mín. 1 en propiedad):</span>
+                <strong className="font-bold">{ownedForklifts}/1 {hasEnoughForklifts ? '✅ OK' : '❌ Pendiente'}</strong>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -5933,7 +6104,30 @@ export default function RawMaterialsPortal({
                   </div>
                 )}
 
-                {!needsTransport && !isTeacher && !canPickupWithoutTransport && (
+                {!needsTransport && !isTeacher && !vehiclesLoaded && (
+                  vehiclesError ? (
+                    <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-300 text-xs flex items-center justify-between gap-2 mt-2">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                        <span>No se pudo comprobar tu flota de transporte: {vehiclesError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRetryVehicles}
+                        className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                      >
+                        Reintentar
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-slate-800/70 border border-slate-700 rounded-xl text-slate-300 text-xs flex items-center gap-2 mt-2">
+                      <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-amber-400" />
+                      <span>Comprobando tus vehículos de transporte y conductores asignados...</span>
+                    </div>
+                  )
+                )}
+
+                {!needsTransport && !isTeacher && vehiclesLoaded && !canPickupWithoutTransport && (
                   <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-400 text-xs flex items-center gap-2 mt-2">
                     <AlertTriangle className="w-4 h-4 shrink-0" />
                     <span>
@@ -5960,15 +6154,37 @@ export default function RawMaterialsPortal({
                   >
                     {studentWarehouses.map((w: any) => {
                       const hasF = checkWarehouseHasForklift(w);
+                      const statusSuffix = !isTeacher && !vehiclesLoaded
+                        ? (vehiclesError ? '⚠️ [Error al comprobar flota]' : '⏳ [Comprobando carretilla...]')
+                        : (hasF ? '🚜 [Carretilla OK]' : '⚠️ [Falta carretilla]');
                       return (
                         <option key={w.id} value={w.id}>
-                          {w.propertyTitle || w.title || 'Almacén'} ({w.location || w.direccion || 'Polígono industrial'}) — {hasF ? '🚜 [Carretilla OK]' : '⚠️ [Falta carretilla]'}
+                          {w.propertyTitle || w.title || 'Almacén'} ({w.location || w.direccion || 'Polígono industrial'}) — {statusSuffix}
                         </option>
                       );
                     })}
                   </select>
                   {(() => {
                     const currentWh = studentWarehouses.find((w: any) => String(w.id) === String(selectedDestinationNaveId)) || studentWarehouses[0];
+                    if (!isTeacher && !vehiclesLoaded) {
+                      return vehiclesError ? (
+                        <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] font-medium flex items-center justify-between gap-2 mt-1.5">
+                          <span>⚠️ No se pudo verificar la carretilla del almacén: {vehiclesError}</span>
+                          <button
+                            type="button"
+                            onClick={handleRetryVehicles}
+                            className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                          >
+                            Reintentar
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="p-2 rounded-lg bg-slate-800/70 border border-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1.5 mt-1.5">
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                          <span>Comprobando disponibilidad de carretilla elevadora en el almacén...</span>
+                        </div>
+                      );
+                    }
                     const hasF = checkWarehouseHasForklift(currentWh);
                     if (!hasF && currentWh) {
                       return (
@@ -6176,7 +6392,7 @@ export default function RawMaterialsPortal({
               <button
                 type="button"
                 onClick={handleCreateOrder}
-                disabled={isSubmitting || (!needsTransport && !isTeacher && !canPickupWithoutTransport) || orderExceedsWarehouse}
+                disabled={isSubmitting || (!isTeacher && !vehiclesLoaded) || (!needsTransport && !isTeacher && !canPickupWithoutTransport) || orderExceedsWarehouse}
                 className={`flex-1 py-3 rounded-xl disabled:bg-slate-800 disabled:text-slate-600 font-bold text-xs shadow-lg transition-colors flex items-center justify-center gap-2 ${
                   orderPaymentMethod === 'pagare' && isTeacher && (selectedAnn.sellerLevel === 3 || selectedAnn.isDesTornillo || (selectedAnn.sellerId && selectedAnn.sellerId !== 'proveedor-materia-prima' && selectedAnn.sellerId !== 'profesor-1'))
                     ? 'bg-purple-500 hover:bg-purple-400 text-white shadow-purple-500/20'
@@ -6294,15 +6510,37 @@ export default function RawMaterialsPortal({
                     >
                       {studentWarehouses.map((w: any) => {
                         const hasF = checkWarehouseHasForklift(w);
+                        const statusSuffix = !isTeacher && !vehiclesLoaded
+                          ? (vehiclesError ? '⚠️ [Error al comprobar flota]' : '⏳ [Comprobando carretilla...]')
+                          : (hasF ? '🚜 [Carretilla OK]' : '⚠️ [Falta carretilla]');
                         return (
                           <option key={w.id} value={w.id}>
-                            {w.propertyTitle || w.title || 'Almacén'} ({w.location || w.direccion || 'Polígono industrial'}) — {hasF ? '🚜 [Carretilla OK]' : '⚠️ [Falta carretilla]'}
+                            {w.propertyTitle || w.title || 'Almacén'} ({w.location || w.direccion || 'Polígono industrial'}) — {statusSuffix}
                           </option>
                         );
                       })}
                     </select>
                     {(() => {
                       const currentWh = studentWarehouses.find((w: any) => String(w.id) === String(selectedDestinationNaveId)) || studentWarehouses[0];
+                      if (!isTeacher && !vehiclesLoaded) {
+                        return vehiclesError ? (
+                          <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] font-medium flex items-center justify-between gap-2 mt-1">
+                            <span>⚠️ No se pudo verificar la carretilla del almacén: {vehiclesError}</span>
+                            <button
+                              type="button"
+                              onClick={handleRetryVehicles}
+                              className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                            >
+                              Reintentar
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="p-2 rounded-lg bg-slate-800/70 border border-slate-700 text-slate-300 text-[11px] font-medium flex items-center gap-1.5 mt-1">
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                            <span>Comprobando disponibilidad de carretilla elevadora...</span>
+                          </div>
+                        );
+                      }
                       const hasF = checkWarehouseHasForklift(currentWh);
                       if (!hasF && currentWh) {
                         return (
@@ -6362,7 +6600,25 @@ export default function RawMaterialsPortal({
                       </span>
                     </label>
                   </div>
-                  {!cartNeedsTransport && !isTeacher && !canPickupWithoutTransport && (
+                  {!cartNeedsTransport && !isTeacher && !vehiclesLoaded && (
+                    vehiclesError ? (
+                      <div className="text-[11px] text-rose-300 pt-1 flex items-center justify-between gap-2">
+                        <span>⚠️ Error al comprobar vehículos de transporte: {vehiclesError}</span>
+                        <button
+                          type="button"
+                          onClick={handleRetryVehicles}
+                          className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                        >
+                          Reintentar
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-slate-300 pt-1">
+                        ⏳ Comprobando vehículos de transporte y conductor asignado...
+                      </div>
+                    )
+                  )}
+                  {!cartNeedsTransport && !isTeacher && vehiclesLoaded && !canPickupWithoutTransport && (
                     <div className="text-[11px] text-rose-400 pt-1">
                       ⚠️ Requiere camión o furgoneta y conductor asignado para recoger en origen.
                     </div>
@@ -6430,7 +6686,7 @@ export default function RawMaterialsPortal({
 
                 <button
                   onClick={handleCheckoutCart}
-                  disabled={isSubmitting || (!cartNeedsTransport && !isTeacher && !canPickupWithoutTransport) || cartExceedsWarehouse}
+                  disabled={isSubmitting || (!isTeacher && !vehiclesLoaded) || (!cartNeedsTransport && !isTeacher && !canPickupWithoutTransport) || cartExceedsWarehouse}
                   className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:bg-slate-800 disabled:text-slate-600 text-slate-950 font-extrabold text-xs shadow-lg transition flex items-center justify-center gap-2"
                 >
                   <ShoppingBag className="w-4 h-4" />
@@ -6569,7 +6825,25 @@ export default function RawMaterialsPortal({
                   <option value="vendedor_envio">Envío a cargo del vendedor (+ portes)</option>
                   <option value="comprador_recogida">Recogida por el comprador (requiere vehículo + conductor asignado)</option>
                 </select>
-                {negTransportMethod === 'comprador_recogida' && !canPickupWithoutTransport && (
+                {negTransportMethod === 'comprador_recogida' && !isTeacher && !vehiclesLoaded && (
+                  vehiclesError ? (
+                    <div className="text-[11px] text-rose-300 mt-1 flex items-center justify-between gap-2">
+                      <span>⚠️ Error comprobando flota del comprador: {vehiclesError}</span>
+                      <button
+                        type="button"
+                        onClick={handleRetryVehicles}
+                        className="font-bold text-indigo-300 hover:text-indigo-200 underline shrink-0 cursor-pointer"
+                      >
+                        Reintentar
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      ⏳ Comprobando disponibilidad de vehículo y conductor asignado...
+                    </p>
+                  )
+                )}
+                {negTransportMethod === 'comprador_recogida' && !isTeacher && vehiclesLoaded && !canPickupWithoutTransport && (
                   <p className="text-[11px] text-amber-400 mt-1">
                     ⚠️ Advertencia: Para recoger la mercancía debes disponer de un vehículo de transporte (camión o furgoneta) y tener asignado un empleado conductor en plantilla.
                   </p>

@@ -1,7 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { resolveImageUrl, SVG_FALLBACK } from '../lib/imageAssets.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  fetchModuleData,
+  getCachedModuleData,
+  invalidateModule,
+  VEHICLES_MODULE_CACHE_TTL_MS
+} from '../lib/studentModuleData.js';
 import { 
   User, 
   PurchasedVehicle, 
@@ -123,27 +129,39 @@ const VEHICLE_CATALOG: VehicleCatalogItem[] = [
   }
 ];
 
+const VEHICLES_CACHE_TTL_MS = VEHICLES_MODULE_CACHE_TTL_MS;
+const VEHICLES_CACHE_KEY = 'fleet';
+
 export default function VehicleDealershipPortal({
   currentUser,
   onBackToHub,
   onUserBalanceUpdated
 }: VehicleDealershipPortalProps) {
-  const { sessionData, isLoaded, isLoading: isSessionLoading, error: sessionError, refreshSession } = useStudentSession();
+  const { sessionData, isLoaded, isLoading: isSessionLoading, error: sessionError, refreshSession, updateSessionData } = useStudentSession();
 
   const [activeTab, setActiveTab] = useState<'catalog' | 'my_fleet'>('catalog');
 
-  // Fallback states for exceptional cases when sessionData is not available
-  const [fallbackVehicles, setFallbackVehicles] = useState<PurchasedVehicle[]>([]);
+  const initialCachedVehicles = currentUser?.id
+    ? getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, currentUser.id, { ttlMs: VEHICLES_CACHE_TTL_MS })
+    : undefined;
+
+  const [vehicles, setVehicles] = useState<PurchasedVehicle[]>(() => initialCachedVehicles ?? []);
+  const [vehiclesLoaded, setVehiclesLoaded] = useState<boolean>(() => Boolean(initialCachedVehicles));
+  const [isVehiclesLoading, setIsVehiclesLoading] = useState<boolean>(() => !initialCachedVehicles);
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null);
+  const [fleetActionError, setFleetActionError] = useState<string | null>(null);
+  const [vehiclesRetryTick, setVehiclesRetryTick] = useState<number>(0);
+
+  // Fallback states for auxiliary lists (employees/properties) only when sessionData failed
   const [fallbackEmployees, setFallbackEmployees] = useState<HiredEmployee[]>([]);
   const [fallbackAcquisitions, setFallbackAcquisitions] = useState<PropertyAcquisition[]>([]);
 
-  // Fleet, employees, and property acquisitions derived directly from StudentSessionContext
-  const purchasedVehicles: PurchasedVehicle[] = sessionData?.company?.vehicles ?? fallbackVehicles;
+  const purchasedVehicles: PurchasedVehicle[] = vehicles;
   const hiredEmployees: HiredEmployee[] = sessionData?.company?.employees ?? fallbackEmployees;
   const acquisitions: PropertyAcquisition[] = sessionData?.company?.acquisitions ?? fallbackAcquisitions;
 
   const [isFallbackLoading, setIsFallbackLoading] = useState(false);
-  const isLoading = (!sessionData && isSessionLoading) || isFallbackLoading;
+  const isLoading = isVehiclesLoading || isFallbackLoading;
 
   // Cart state
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -159,38 +177,147 @@ export default function VehicleDealershipPortal({
   const [purchaseSuccess, setPurchaseSuccess] = useState<string | null>(null);
 
   const fallbackAttemptedRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const activeUserIdRef = useRef(currentUser?.id || '');
+  activeUserIdRef.current = currentUser?.id || '';
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadVehicles = useCallback(async (forceRefresh = false): Promise<PurchasedVehicle[] | null> => {
+    const targetUserId = currentUser?.id;
+    const sessionToken = currentUser?.sessionToken;
+    if (!targetUserId) {
+      setVehicles([]);
+      setVehiclesLoaded(false);
+      setIsVehiclesLoading(false);
+      setVehiclesError('Sesión de usuario no disponible.');
+      return null;
+    }
+
+    if (!forceRefresh) {
+      const cached = getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, targetUserId, {
+        ttlMs: VEHICLES_CACHE_TTL_MS
+      });
+      if (cached !== undefined) {
+        if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+          setVehicles(cached);
+          setVehiclesLoaded(true);
+          setVehiclesError(null);
+          setIsVehiclesLoading(false);
+        }
+        return cached;
+      }
+    }
+
+    if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+      setIsVehiclesLoading(true);
+      setVehiclesError(null);
+    }
+
+    try {
+      const freshVehicles = await fetchModuleData<PurchasedVehicle[]>({
+        userId: targetUserId,
+        module: 'vehicles',
+        key: VEHICLES_CACHE_KEY,
+        ttlMs: VEHICLES_CACHE_TTL_MS,
+        forceRefresh,
+        fetcher: async () => {
+          const res = await authFetch(
+            `/api/student/vehicles?studentId=${encodeURIComponent(targetUserId)}`,
+            {},
+            sessionToken
+          );
+          const contentType = res.headers.get('content-type') || '';
+          const payload = contentType.includes('application/json')
+            ? await res.json().catch(() => ({}))
+            : {};
+
+          if (!res.ok || !payload?.success || !Array.isArray(payload?.vehicles)) {
+            throw new Error(payload?.error || `No se pudieron cargar los vehículos (HTTP ${res.status}).`);
+          }
+          return payload.vehicles as PurchasedVehicle[];
+        }
+      });
+
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setVehicles(freshVehicles);
+        setVehiclesLoaded(true);
+        setVehiclesError(null);
+      }
+      return freshVehicles;
+    } catch (err: any) {
+      console.error('[VehicleDealershipPortal] Error cargando flota modular:', err);
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setVehiclesError(err?.message || 'No se pudo cargar tu flota de vehículos.');
+      }
+      return null;
+    } finally {
+      if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+        setIsVehiclesLoading(false);
+      }
+    }
+  }, [currentUser?.id, currentUser?.sessionToken]);
 
   useEffect(() => {
     fallbackAttemptedRef.current = false;
-  }, [currentUser?.id]);
+    setFleetActionError(null);
 
-  // Safe fallback mechanism: runs strictly when sessionData failed with error, loading is complete, user is valid, and hasn't run yet
+    if (!currentUser?.id) {
+      setVehicles([]);
+      setVehiclesLoaded(false);
+      setIsVehiclesLoading(false);
+      setVehiclesError(null);
+      return;
+    }
+
+    const cached = getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, currentUser.id, {
+      ttlMs: VEHICLES_CACHE_TTL_MS
+    });
+    if (cached !== undefined && vehiclesRetryTick === 0) {
+      setVehicles(cached);
+      setVehiclesLoaded(true);
+      setVehiclesError(null);
+      setIsVehiclesLoading(false);
+      return;
+    }
+
+    if (vehiclesRetryTick === 0) {
+      setVehicles([]);
+      setVehiclesLoaded(false);
+    }
+
+    void loadVehicles(vehiclesRetryTick > 0);
+  }, [currentUser?.id, vehiclesRetryTick, loadVehicles]);
+
+  // Safe fallback mechanism for auxiliary employees/acquisitions only when sessionData failed with error
   useEffect(() => {
     if (sessionData) return;
 
     if (!sessionData && !isSessionLoading && !isLoaded && sessionError && currentUser?.id && !fallbackAttemptedRef.current) {
       fallbackAttemptedRef.current = true;
-      fetchFallbackFleetData();
+      fetchFallbackAuxiliaryData();
     }
   }, [sessionData, isSessionLoading, isLoaded, sessionError, currentUser?.id]);
 
-  const fetchFallbackFleetData = async () => {
+  const fetchFallbackAuxiliaryData = async () => {
     setIsFallbackLoading(true);
     try {
-      const [vRes, eRes, aRes] = await Promise.all([
-        authFetch(`/api/student/vehicles?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
-        authFetch(`/api/student/employees?studentId=${currentUser.id}`, {}, currentUser.sessionToken),
-        authFetch(`/api/acquisitions?studentId=${currentUser.id}`, {}, currentUser.sessionToken)
+      const [eRes, aRes] = await Promise.all([
+        authFetch(`/api/student/employees?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken),
+        authFetch(`/api/acquisitions?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken)
       ]);
-      const vData = await vRes.json();
-      const eData = await eRes.json();
-      const aData = await aRes.json();
+      const eData = await eRes.json().catch(() => ({}));
+      const aData = await aRes.json().catch(() => ({}));
 
-      if (vData.vehicles) setFallbackVehicles(vData.vehicles);
       if (eData.employees) setFallbackEmployees(eData.employees);
       if (aData.acquisitions) setFallbackAcquisitions(aData.acquisitions);
     } catch (err) {
-      console.error('Error fetching fallback vehicle fleet:', err);
+      console.error('Error fetching auxiliary fleet references:', err);
     } finally {
       setIsFallbackLoading(false);
     }
@@ -274,6 +401,8 @@ export default function VehicleDealershipPortal({
           onUserBalanceUpdated(data.newBalance);
         }
         setCart([]);
+        invalidateModule('vehicles', currentUser.id);
+        await loadVehicles(true);
         await refreshSession();
         setTimeout(() => {
           setIsCartOpen(false);
@@ -295,18 +424,23 @@ export default function VehicleDealershipPortal({
     propertyTitle?: string,
     warehouseName?: string
   ) => {
+    setFleetActionError(null);
     try {
       const res = await authFetch(`/api/student/vehicles/${vehicleId}/assign-warehouse`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ warehouseIndex, propertyId, propertyTitle, warehouseName })
       }, currentUser.sessionToken);
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
-        await refreshSession();
+        invalidateModule('vehicles', currentUser.id);
+        await loadVehicles(true);
+      } else {
+        setFleetActionError(data?.error || 'No se pudo asignar la carretilla al inmueble.');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error asignando vehículo a almacén:', e);
+      setFleetActionError(e?.message || 'Error de conexión al asignar el inmueble.');
     }
   };
 
@@ -347,6 +481,8 @@ export default function VehicleDealershipPortal({
         if (data.newBalance !== undefined) {
           onUserBalanceUpdated(data.newBalance);
         }
+        invalidateModule('vehicles', currentUser.id);
+        await loadVehicles(true);
         await refreshSession();
         setTimeout(() => {
           setSelectedVehicle(null);
@@ -437,7 +573,7 @@ export default function VehicleDealershipPortal({
               }`}
             >
               <ShieldCheck className="w-4 h-4" />
-              <span>Mi flota corporativa ({purchasedVehicles.length})</span>
+              <span>Mi flota corporativa ({vehiclesLoaded ? purchasedVehicles.length : isVehiclesLoading ? '...' : '—'})</span>
             </button>
           </div>
         </div>
@@ -563,8 +699,35 @@ export default function VehicleDealershipPortal({
         {/* MY FLEET TAB */}
         {activeTab === 'my_fleet' && (
           <div className="space-y-6">
-            {isLoading ? (
+            {fleetActionError && (
+              <div className="bg-red-50 border border-red-200 text-red-900 px-4 py-3 rounded-2xl text-xs flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 font-medium">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{fleetActionError}</span>
+                </div>
+                <button
+                  onClick={() => setFleetActionError(null)}
+                  className="text-red-700 hover:text-red-900 font-bold"
+                >
+                  Cerrar
+                </button>
+              </div>
+            )}
+
+            {isLoading && !vehiclesLoaded ? (
               <div className="py-12 text-center text-slate-500 font-medium">Cargando flota corporativa...</div>
+            ) : vehiclesError && !vehiclesLoaded ? (
+              <div className="bg-white rounded-3xl p-10 text-center border border-red-200 shadow-xs space-y-3">
+                <AlertCircle className="w-10 h-10 text-red-500 mx-auto" />
+                <h3 className="text-base font-bold text-slate-900">No se pudo cargar tu flota de vehículos</h3>
+                <p className="text-xs text-slate-600 max-w-md mx-auto">{vehiclesError}</p>
+                <button
+                  onClick={() => setVehiclesRetryTick((prev) => prev + 1)}
+                  className="px-5 py-2.5 bg-blue-600 text-white rounded-xl text-xs font-bold shadow-xs hover:bg-blue-700 transition"
+                >
+                  Reintentar carga
+                </button>
+              </div>
             ) : purchasedVehicles.length === 0 ? (
               <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-xs space-y-3">
                 <Truck className="w-12 h-12 text-slate-300 mx-auto" />
@@ -719,30 +882,55 @@ export default function VehicleDealershipPortal({
                           value={v.assignedDriverId || ''}
                           onChange={async (e) => {
                             const newDriverId = e.target.value;
+                            setFleetActionError(null);
                             try {
+                              let targetRes: Response | null = null;
                               if (!newDriverId) {
                                 if (v.assignedDriverId) {
-                                  const res = await authFetch(`/api/student/employees/${v.assignedDriverId}/assign-vehicle`, {
+                                  targetRes = await authFetch(`/api/student/employees/${v.assignedDriverId}/assign-vehicle`, {
                                     method: 'PUT',
                                     headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify({ vehicleId: '', studentId: currentUser.id })
                                   }, currentUser.sessionToken);
-                                  if (res.ok) {
-                                    await refreshSession();
-                                  }
                                 }
                               } else {
-                                const res = await authFetch(`/api/student/employees/${newDriverId}/assign-vehicle`, {
+                                targetRes = await authFetch(`/api/student/employees/${newDriverId}/assign-vehicle`, {
                                   method: 'PUT',
                                   headers: { 'Content-Type': 'application/json' },
                                   body: JSON.stringify({ vehicleId: v.id, studentId: currentUser.id })
                                 }, currentUser.sessionToken);
-                                if (res.ok) {
-                                  await refreshSession();
+                              }
+
+                              if (targetRes) {
+                                const assignPayload = await targetRes.json().catch(() => ({}));
+                                if (targetRes.ok && assignPayload?.success !== false) {
+                                  invalidateModule('vehicles', currentUser.id);
+                                  await loadVehicles(true);
+                                  if (assignPayload?.employee && sessionData) {
+                                    const updatedEmp: HiredEmployee = assignPayload.employee;
+                                    updateSessionData((prev) => ({
+                                      ...prev,
+                                      company: {
+                                        ...prev.company,
+                                        employees: (prev.company?.employees || []).map((emp) => {
+                                          if (emp.id === updatedEmp.id) return updatedEmp;
+                                          if (newDriverId && emp.assignedVehicleId === v.id) {
+                                            return { ...emp, assignedVehicleId: undefined, assignedVehicleTitle: undefined };
+                                          }
+                                          return emp;
+                                        })
+                                      }
+                                    }));
+                                  } else {
+                                    await refreshSession();
+                                  }
+                                } else {
+                                  setFleetActionError(assignPayload?.error || 'No se pudo actualizar la asignación del conductor.');
                                 }
                               }
-                            } catch (err) {
+                            } catch (err: any) {
                               console.error('Error al asignar conductor:', err);
+                              setFleetActionError(err?.message || 'Error de conexión al asignar conductor.');
                             }
                           }}
                           className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-800 font-medium focus:outline-none focus:border-indigo-500 cursor-pointer"

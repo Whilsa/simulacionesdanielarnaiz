@@ -59,6 +59,7 @@ interface InFlightEntry<T = unknown> {
 }
 
 const DEFAULT_CACHE_TTL_MS = 60_000;
+export const VEHICLES_MODULE_CACHE_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 días (5.184.000.000 ms)
 
 const defaultModuleTtls = new Map<string, number>([
   ['bank', 30_000],
@@ -69,7 +70,7 @@ const defaultModuleTtls = new Map<string, number>([
   ['electricity', 60_000],
   ['telecom', 60_000],
   ['office_store', 60_000],
-  ['vehicles', 60_000],
+  ['vehicles', VEHICLES_MODULE_CACHE_TTL_MS],
   ['raw_materials', 30_000],
   ['court', 30_000]
 ]);

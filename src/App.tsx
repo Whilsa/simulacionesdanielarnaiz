@@ -24,6 +24,7 @@ import { StudentSessionProvider } from './context/StudentSessionContext.js';
 import { authFetch } from './lib/authHeaders.js';
 import { clearLoanScheduleCache } from './lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory.js';
+import { clearStudentModuleCache } from './lib/studentModuleData.js';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -213,6 +214,7 @@ export default function App() {
       console.warn('[Session Auth] Sesión no autorizada o token inválido. Redirigiendo al formulario de inicio de sesión.');
       clearLoanScheduleCache();
       clearOrderNegotiationHistoryCache();
+      clearStudentModuleCache();
       localStorage.removeItem('bes_sim_user');
       restoredBootstrapUserRef.current = null;
       prevActiveModuleRef.current = 'hub';
@@ -327,6 +329,7 @@ export default function App() {
   const handleLoginSuccess = (user: User) => {
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
     prevActiveModuleRef.current = 'hub';
     setHubBootstrap(null);
@@ -344,6 +347,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
     prevActiveModuleRef.current = 'hub';
     setCurrentUser(null);
