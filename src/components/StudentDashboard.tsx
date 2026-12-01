@@ -359,12 +359,19 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub }:
     setTransferSuccess('');
 
     if (!customIBAN.trim()) {
-      setTransferError('Por favor, introduce el número de cuenta o IBAN de tu compañero.');
+      setTransferError('Por favor, introduce el número de cuenta o IBAN del destinatario.');
+      return;
+    }
+
+    const normalizedInputIban = customIBAN.replace(/\s+/g, '').toUpperCase();
+    const ownNormalizedIban = (currentUser.accountNumber || '').replace(/\s+/g, '').toUpperCase();
+    if (ownNormalizedIban && normalizedInputIban === ownNormalizedIban) {
+      setTransferError('No puedes hacerte una transferencia a ti mismo.');
       return;
     }
 
     // Find classmate with entered IBAN
-    let match: any = studentsList.find(s => (s as any).accountNumber && (s as any).accountNumber.replace(/\s+/g, '').toLowerCase() === customIBAN.replace(/\s+/g, '').toLowerCase());
+    let match: any = studentsList.find(s => (s as any).accountNumber && (s as any).accountNumber.replace(/\s+/g, '').toUpperCase() === normalizedInputIban);
     if (!match) {
       match = studentsList.find(s => s.username?.toLowerCase() === customIBAN.trim().toLowerCase() || s.id === customIBAN.trim());
     }
@@ -386,19 +393,13 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub }:
           const usersData = await usersRes.json();
           if (usersData && usersData.users) {
             setStudentsList(usersData.users.filter((u: User) => u.id !== currentUser.id));
-            match = usersData.users.find((s: User) => s.id !== currentUser.id && s.accountNumber && s.accountNumber.replace(/\s+/g, '').toLowerCase() === customIBAN.replace(/\s+/g, '').toLowerCase());
+            match = usersData.users.find((s: User) => s.id !== currentUser.id && s.accountNumber && s.accountNumber.replace(/\s+/g, '').toUpperCase() === normalizedInputIban);
           }
         }
       } catch (err) {
         console.warn('Error resolviendo IBAN:', err);
       }
     }
-
-    if (!match) {
-      setTransferError('No se encontró ningún alumno con el número de cuenta / IBAN introducido. Asegúrate de pedirle el IBAN correcto a tu compañero.');
-      return;
-    }
-    const recipientId = match.id;
 
     if (!transferAmount || isNaN(Number(transferAmount)) || Number(transferAmount) <= 0) {
       setTransferError('El importe debe ser una cantidad válida y mayor a cero.');
@@ -414,15 +415,24 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub }:
     setIsSubmitting(true);
 
     try {
+      const payload = match
+        ? {
+            senderId: currentUser.id,
+            receiverId: match.id,
+            amount: amountNum,
+            concept: transferConcept
+          }
+        : {
+            senderId: currentUser.id,
+            receiverIban: customIBAN.trim(),
+            amount: amountNum,
+            concept: transferConcept
+          };
+
       const response = await authFetch('/api/transfers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          senderId: currentUser.id,
-          receiverId: recipientId,
-          amount: amountNum,
-          concept: transferConcept
-        }),
+        body: JSON.stringify(payload),
       });
 
       let data: any = {};
@@ -780,7 +790,7 @@ export default function StudentDashboard({ currentUser, onLogout, onBackToHub }:
                     className="block w-full px-3 py-2.5 border border-slate-200 rounded-xl bg-slate-50 text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono text-slate-900"
                   />
                   <p className="mt-1.5 text-[11px] text-slate-400 italic">
-                    Para transferir saldo, pídele el IBAN completo a tu compañero de clase.
+                    Introduce el IBAN completo de la empresa compañera o del profesor destinatario.
                   </p>
                 </div>
 

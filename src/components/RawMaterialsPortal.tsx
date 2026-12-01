@@ -89,7 +89,8 @@ import {
   Bold,
   Italic,
   Underline,
-  Eye
+  Eye,
+  Copy
 } from 'lucide-react';
 
 interface RawMaterialsPortalProps {
@@ -105,6 +106,36 @@ interface RawMaterialsPortalProps {
 interface RawMaterialCartItem {
   announcement: RawMaterialAnnouncement;
   quantity: number;
+}
+
+function escapeHtml(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const PLACEHOLDER_UNASSIGNED_IBAN = 'ES000000000000000000';
+
+function normalizeMarketOwnIban(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, '').toUpperCase();
+}
+
+function isAssignedMarketIban(raw: unknown): boolean {
+  const clean = normalizeMarketOwnIban(raw);
+  if (!clean) return false;
+  if (clean === PLACEHOLDER_UNASSIGNED_IBAN) return false;
+  if (/^ES\d{2}0{16,}$/.test(clean)) return false;
+  return true;
+}
+
+function formatMarketIbanGrouped(raw: string): string {
+  const clean = normalizeMarketOwnIban(raw);
+  return clean.replace(/(.{4})/g, '$1 ').trim();
 }
 
 const PRODUCT_PRESETS = {
@@ -241,7 +272,7 @@ export default function RawMaterialsPortal({
     };
   };
 
-  const { sessionData, refreshSession } = useStudentSession();
+  const { sessionData, isLoaded: isStudentSessionLoaded, refreshSession } = useStudentSession();
 
   const VEHICLES_CACHE_KEY = 'fleet';
   const initialCachedVehicles = (!isTeacher && currentUser?.id)
@@ -397,12 +428,123 @@ export default function RawMaterialsPortal({
   const onAnnouncementsUpdatedRef = useRef(onAnnouncementsUpdated);
   onAnnouncementsUpdatedRef.current = onAnnouncementsUpdated;
 
+  const [ownIban, setOwnIban] = useState<string>(() => {
+    const initialCandidate = currentUser?.accountNumber || '';
+    return isAssignedMarketIban(initialCandidate) ? normalizeMarketOwnIban(initialCandidate) : '';
+  });
+  const [isLoadingOwnIban, setIsLoadingOwnIban] = useState<boolean>(false);
+  const [ownIbanCopied, setOwnIbanCopied] = useState<boolean>(false);
+  const ownIbanCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchedStudentIbanFallbackRef = useRef<string>('');
+  const fetchedTeacherIbanInMensajeriaRef = useRef<boolean>(false);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      if (ownIbanCopyTimeoutRef.current) {
+        clearTimeout(ownIbanCopyTimeoutRef.current);
+      }
     };
   }, []);
+
+  // Reutilizar el IBAN ya presente en la sesión / usuario autenticado sin peticiones adicionales
+  useEffect(() => {
+    const sessionIbanCandidate = sessionData?.user?.accountNumber || currentUser?.accountNumber || '';
+    if (isAssignedMarketIban(sessionIbanCandidate)) {
+      setOwnIban(normalizeMarketOwnIban(sessionIbanCandidate));
+    } else if (!isTeacher && isStudentSessionLoaded) {
+      setOwnIban('');
+    }
+  }, [sessionData?.user?.accountNumber, currentUser?.accountNumber, isTeacher, isStudentSessionLoaded]);
+
+  // Refresco mínimo únicamente para el profesor al abrir mensajería (por si actualizó su IBAN en Banco sin recargar)
+  // o para alumno solo si la sesión cargada no trajo IBAN
+  useEffect(() => {
+    if (activeMainTab !== 'mensajeria') {
+      fetchedTeacherIbanInMensajeriaRef.current = false;
+      return;
+    }
+    if (!currentUser?.sessionToken) return;
+
+    const sessionIbanCandidate = sessionData?.user?.accountNumber || currentUser?.accountNumber || '';
+
+    if (isTeacher) {
+      if (fetchedTeacherIbanInMensajeriaRef.current) return;
+      fetchedTeacherIbanInMensajeriaRef.current = true;
+    } else {
+      if (isAssignedMarketIban(sessionIbanCandidate)) return;
+      if (!isStudentSessionLoaded) return;
+      if (fetchedStudentIbanFallbackRef.current === currentUser.id) return;
+      fetchedStudentIbanFallbackRef.current = currentUser.id;
+    }
+
+    let cancelled = false;
+    setIsLoadingOwnIban(true);
+    authFetch('/api/account/my-iban', {}, currentUser.sessionToken)
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.headers.get('content-type')?.includes('application/json') ? res.json() : null;
+      })
+      .then((data) => {
+        if (cancelled || !isMountedRef.current || !data || !data.success) return;
+        const nextIban = isAssignedMarketIban(data.iban) ? normalizeMarketOwnIban(data.iban) : '';
+        setOwnIban(nextIban);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled && isMountedRef.current) {
+          setIsLoadingOwnIban(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMainTab, isTeacher, currentUser?.id, currentUser?.sessionToken, currentUser?.accountNumber, sessionData?.user?.accountNumber, isStudentSessionLoaded]);
+
+  const handleCopyOwnIban = async () => {
+    const clean = normalizeMarketOwnIban(ownIban);
+    if (!isAssignedMarketIban(clean)) return;
+
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(clean);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      try {
+        const tempInput = document.createElement('textarea');
+        tempInput.value = clean;
+        tempInput.setAttribute('readonly', '');
+        tempInput.style.position = 'fixed';
+        tempInput.style.opacity = '0';
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(tempInput);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied && isMountedRef.current) {
+      setOwnIbanCopied(true);
+      if (ownIbanCopyTimeoutRef.current) {
+        clearTimeout(ownIbanCopyTimeoutRef.current);
+      }
+      ownIbanCopyTimeoutRef.current = setTimeout(() => {
+        if (isMountedRef.current) {
+          setOwnIbanCopied(false);
+        }
+      }, 2500);
+    }
+  };
 
   const scrollToBottom = (smooth = true) => {
     if (messagesEndRef.current) {
@@ -414,6 +556,8 @@ export default function RawMaterialsPortal({
 
   // Manual Invoice Modal State
   const [isManualInvoiceModalOpen, setIsManualInvoiceModalOpen] = useState(false);
+  const [manualInvoiceIssuerName, setManualInvoiceIssuerName] = useState<string>('');
+  const [manualInvoiceIssuerError, setManualInvoiceIssuerError] = useState<string>('');
   const [manualInvoiceConcept, setManualInvoiceConcept] = useState('Suministro de productos/servicios comerciales');
   const [manualInvoiceItems, setManualInvoiceItems] = useState<Array<{ title: string; quantity: number; unitPrice: number }>>([
     { title: 'Productos / Servicios Comerciales', quantity: 1, unitPrice: 100 }
@@ -443,6 +587,7 @@ export default function RawMaterialsPortal({
   const [promissoryBeneficiaryName, setPromissoryBeneficiaryName] = useState<string>('');
   const [promissoryBeneficiaryNif, setPromissoryBeneficiaryNif] = useState<string>('');
   const [promissoryIssuerName, setPromissoryIssuerName] = useState<string>('');
+  const [promissoryIssuerError, setPromissoryIssuerError] = useState<string>('');
   const [promissoryIssuerNif, setPromissoryIssuerNif] = useState<string>('');
   const [isSubmittingPromissory, setIsSubmittingPromissory] = useState(false);
   const [noteForDiscountModal, setNoteForDiscountModal] = useState<{ messageId: string; note: PromissoryNoteData } | null>(null);
@@ -1156,6 +1301,8 @@ export default function RawMaterialsPortal({
         return;
       }
     }
+    setManualInvoiceIssuerName('');
+    setManualInvoiceIssuerError('');
     setManualInvoiceConcept('Suministro de productos/servicios comerciales');
     setManualInvoiceItems([{ title: 'Productos / Servicios Comerciales', quantity: 1, unitPrice: 100 }]);
     setManualInvoiceDiscount(0);
@@ -1207,21 +1354,50 @@ export default function RawMaterialsPortal({
       }
     }
 
+    let trimmedTeacherIssuerName = '';
+    if (isTeacher) {
+      if (/[\u0000-\u001F\u007F]/.test(manualInvoiceIssuerName)) {
+        const errText = 'El nombre comercial / razón social contiene caracteres no permitidos.';
+        setManualInvoiceIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      trimmedTeacherIssuerName = manualInvoiceIssuerName.trim();
+      if (!trimmedTeacherIssuerName) {
+        const errText = 'Debes indicar un nombre comercial / razón social emisora para la factura.';
+        setManualInvoiceIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      if (trimmedTeacherIssuerName.length > 120) {
+        const errText = 'El nombre comercial / razón social no puede superar los 120 caracteres.';
+        setManualInvoiceIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      setManualInvoiceIssuerError('');
+    }
+
     setIsSubmittingManualInvoice(true);
     try {
+      const payload: Record<string, any> = {
+        senderId: currentUser.id,
+        recipientId: selectedPartnerId,
+        concept: manualInvoiceConcept,
+        items: manualInvoiceItems,
+        discountAmount: Number(manualInvoiceDiscount) || 0,
+        transportCost: Number(manualInvoiceTransport) || 0,
+        insuranceFee: Number(manualInvoiceInsurance) || 0,
+        orderId: manualInvoiceSelectedOrderId || undefined
+      };
+      if (isTeacher) {
+        payload.issuerName = trimmedTeacherIssuerName;
+      }
+
       const res = await authFetch('/api/market/messages/send-manual-invoice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          senderId: currentUser.id,
-          recipientId: selectedPartnerId,
-          concept: manualInvoiceConcept,
-          items: manualInvoiceItems,
-          discountAmount: Number(manualInvoiceDiscount) || 0,
-          transportCost: Number(manualInvoiceTransport) || 0,
-          insuranceFee: Number(manualInvoiceInsurance) || 0,
-          orderId: manualInvoiceSelectedOrderId || undefined
-        })
+        body: JSON.stringify(payload)
       }, currentUser.sessionToken);
 
       const data = await res.json();
@@ -1269,7 +1445,8 @@ export default function RawMaterialsPortal({
 
     setPromissoryBeneficiaryName(partner?.name || 'Vendedor');
     setPromissoryBeneficiaryNif(partnerNif);
-    setPromissoryIssuerName((currentUser as any).companyName || currentUser.name || 'Comprador');
+    setPromissoryIssuerName(isTeacher ? '' : ((currentUser as any).companyName || currentUser.name || 'Comprador'));
+    setPromissoryIssuerError('');
     setPromissoryIssuerNif(currentNif);
 
     setPromissoryDaysTerm(defaultDays);
@@ -1313,24 +1490,53 @@ export default function RawMaterialsPortal({
       return;
     }
 
+    let trimmedTeacherIssuerName = '';
+    if (isTeacher) {
+      if (/[\u0000-\u001F\u007F]/.test(promissoryIssuerName)) {
+        const errText = 'El nombre comercial / razón social del librador contiene caracteres no permitidos.';
+        setPromissoryIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      trimmedTeacherIssuerName = promissoryIssuerName.trim();
+      if (!trimmedTeacherIssuerName) {
+        const errText = 'Debes indicar un nombre comercial / razón social del librador para firmar el pagaré.';
+        setPromissoryIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      if (trimmedTeacherIssuerName.length > 120) {
+        const errText = 'El nombre comercial / razón social del librador no puede superar los 120 caracteres.';
+        setPromissoryIssuerError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      setPromissoryIssuerError('');
+    }
+
     setIsSubmittingPromissory(true);
     try {
+      const payload: Record<string, any> = {
+        senderId: currentUser.id,
+        recipientId: selectedPartnerId,
+        amount: numAmt,
+        dueDate: promissoryDueDate,
+        issuePlace: promissoryIssuePlace,
+        concept: promissoryConcept,
+        orderType: promissoryOrderType,
+        bankIban: promissoryBankIban,
+        bankName: promissoryBankName,
+        issuerNif: promissoryIssuerNif,
+        beneficiaryNif: promissoryBeneficiaryNif
+      };
+      if (isTeacher) {
+        payload.issuerName = trimmedTeacherIssuerName;
+      }
+
       const res = await authFetch('/api/market/messages/sign-promissory-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          senderId: currentUser.id,
-          recipientId: selectedPartnerId,
-          amount: numAmt,
-          dueDate: promissoryDueDate,
-          issuePlace: promissoryIssuePlace,
-          concept: promissoryConcept,
-          orderType: promissoryOrderType,
-          bankIban: promissoryBankIban,
-          bankName: promissoryBankName,
-          issuerNif: promissoryIssuerNif,
-          beneficiaryNif: promissoryBeneficiaryNif
-        })
+        body: JSON.stringify(payload)
       }, currentUser.sessionToken);
 
       const data = await res.json();
@@ -1536,7 +1742,7 @@ export default function RawMaterialsPortal({
       <html lang="es">
       <head>
         <meta charset="UTF-8" />
-        <title>Pagaré mercantil - ${note.promissoryNoteNumber}</title>
+        <title>Pagaré mercantil - ${escapeHtml(note.promissoryNoteNumber)}</title>
         <style>
           @page {
             size: A4 landscape;
@@ -1794,57 +2000,57 @@ export default function RawMaterialsPortal({
               </div>
               <div class="amount-box">
                 <div class="label">Importe en cifras</div>
-                <div class="value"># ${formatNumber(note.amount)} € #</div>
+                <div class="value"># ${escapeHtml(formatNumber(note.amount))} € #</div>
               </div>
             </div>
 
             <div class="details-grid">
               <div class="field">
                 <div class="label">Número de pagaré</div>
-                <div class="val" style="font-family: monospace; font-size: 13px; color: #065f46;">${note.promissoryNoteNumber}</div>
+                <div class="val" style="font-family: monospace; font-size: 13px; color: #065f46;">${escapeHtml(note.promissoryNoteNumber)}</div>
               </div>
               <div class="field">
                 <div class="label">Fecha de vencimiento</div>
-                <div class="val" style="font-size: 13px; color: #b91c1c; font-weight: 800;">${formattedDueDate}</div>
+                <div class="val" style="font-size: 13px; color: #b91c1c; font-weight: 800;">${escapeHtml(formattedDueDate)}</div>
               </div>
               <div class="field">
                 <div class="label">Lugar y fecha de emisión</div>
-                <div class="val">${note.issuePlace || 'Madrid'}, a ${formattedIssueDate}</div>
+                <div class="val">${escapeHtml(note.issuePlace || 'Madrid')}, a ${escapeHtml(formattedIssueDate)}</div>
               </div>
               <div class="field">
                 <div class="label">Concepto / referencia comercial</div>
-                <div class="val">${note.concept || 'Operación comercial mercantil'}</div>
+                <div class="val">${escapeHtml(note.concept || 'Operación comercial mercantil')}</div>
               </div>
             </div>
 
             <div class="legal-clause">
               Por este <strong>PAGARÉ ${isNoALaOrden ? 'NO A LA ORDEN' : 'A LA ORDEN'}</strong>, la entidad libradora se compromete a pagar incondicionalmente en la fecha de vencimiento a la orden de:
               <div style="font-size: 14px; font-weight: 800; color: #064e3b; margin: 4px 0;">
-                ${note.beneficiaryName} (NIF/CIF: ${note.beneficiaryNifCif || (note.beneficiaryId?.startsWith('user-') ? note.beneficiaryId : `user-${note.beneficiaryId || 'beneficiario'}`)})
+                ${escapeHtml(note.beneficiaryName)} (NIF/CIF: ${escapeHtml(note.beneficiaryNifCif || (note.beneficiaryId?.startsWith('user-') ? note.beneficiaryId : `user-${note.beneficiaryId || 'beneficiario'}`))})
               </div>
             </div>
 
             <div>
               <div style="font-size: 9px; font-weight: 700; color: #64748b; text-transform: uppercase;">La cantidad expresada en letra:</div>
               <div class="words-amount">
-                # ${note.amountInWords || numberToSpanishWords(note.amount)} #
+                # ${escapeHtml(note.amountInWords || numberToSpanishWords(note.amount))} #
               </div>
             </div>
 
             <div class="bottom-grid">
               <div class="bank-domiciliation">
                 <div class="bank-title">Domiciliación de pago (entidad y cuenta de cargo):</div>
-                <div style="font-size: 11px; font-weight: 700; color: #334155; margin-top: 2px;">${note.bankName || 'Banco Central Mercantil S.A.'}</div>
-                <div class="iban">IBAN: ${note.bankIban || 'ES21 0049 1500 05 1234567890'}</div>
+                <div style="font-size: 11px; font-weight: 700; color: #334155; margin-top: 2px;">${escapeHtml(note.bankName || 'Banco Central Mercantil S.A.')}</div>
+                <div class="iban">IBAN: ${escapeHtml(note.bankIban || 'ES21 0049 1500 05 1234567890')}</div>
                 <div style="font-size: 9px; color: #64748b; margin-top: 4px;">Clave CCC / pago por cuenta corriente autorizada</div>
               </div>
 
               <div class="signature-box">
                 <div class="sign-label">Firmante / librador (deudor)</div>
-                <div class="sign-name">${note.issuerName}</div>
-                <div class="sign-nif">NIF/CIF: ${note.issuerNifCif || (note.issuerId?.startsWith('user-') ? note.issuerId : `user-${note.issuerId || 'librador'}`)} &bull; Nivel ${note.issuerLevel || 1}</div>
+                <div class="sign-name">${escapeHtml(note.issuerName)}</div>
+                <div class="sign-nif">NIF/CIF: ${escapeHtml(note.issuerNifCif || (note.issuerId?.startsWith('user-') ? note.issuerId : `user-${note.issuerId || 'librador'}`))} &bull; Nivel ${escapeHtml(note.issuerLevel || 1)}</div>
                 <div class="digital-stamp">
-                  Firma digital certificada: ${note.signatureHash || 'EC-CAMB-OK'}
+                  Firma digital certificada: ${escapeHtml(note.signatureHash || 'EC-CAMB-OK')}
                 </div>
               </div>
             </div>
@@ -1967,6 +2173,7 @@ export default function RawMaterialsPortal({
     if (existingOrder) {
       const normalized = normalizeInvoiceOrder({
         ...existingOrder,
+        sellerName: invData.sellerName || existingOrder.sellerName,
         invoicedAt: existingOrder.invoicedAt || invData.issuedAt || invData.invoicedAt || existingOrder.requestedAt,
         invoiceNumber: invData.invoiceNumber || existingOrder.invoiceNumber,
         sellerLevel: existingOrder.sellerLevel || invData.sellerLevel,
@@ -2000,6 +2207,9 @@ export default function RawMaterialsPortal({
       sellerLevel: invData.sellerLevel,
       buyerLevel: invData.buyerLevel,
       announcementId: 'manual',
+      isDirectMessageInvoice: true,
+      isChatInvoice: true,
+      source: 'chat',
       materialType: 'hierro',
       materialTitle: invData.concept || (invData.items && invData.items[0] ? (invData.items[0].title || invData.items[0].materialTitle) : 'Factura comercial'),
       quantity: itemsCount,
@@ -2028,6 +2238,15 @@ export default function RawMaterialsPortal({
 
   const isTransportInvoiceOrder = (order: RawMaterialOrder) => {
     if (!order) return false;
+    if (
+      order.announcementId === 'manual_invoice' ||
+      order.announcementId === 'manual' ||
+      order.isDirectMessageInvoice === true ||
+      order.isChatInvoice === true ||
+      order.source === 'chat'
+    ) {
+      return false;
+    }
     return (
       order.sellerId === 'LOGISTICA_EXTERIOR' ||
       order.sellerId === 'transporte-logistica-oficial' ||
@@ -2195,19 +2414,19 @@ export default function RawMaterialsPortal({
 
     const itemsRows = isTransport ? `
       <tr>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 500; color: #1e293b;">${conceptText}</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${transportQty} ${transportUnitLabel}</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold; color: #0f172a;">${formatNumber(subtotal)} €</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 500; color: #1e293b;">${escapeHtml(conceptText)}</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${escapeHtml(transportQty)} ${escapeHtml(transportUnitLabel)}</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold; color: #0f172a;">${escapeHtml(formatNumber(subtotal))} €</td>
       </tr>
     ` : itemsList.map(it => {
       const isScrewdriverItem = (it.materialType === 'producto_final') || (it.materialTitle && it.materialTitle.toLowerCase().includes('destornillador')) || ((it as any).title && (it as any).title.toLowerCase().includes('destornillador'));
       return `
       <tr>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 500; color: #1e293b;">${it.materialTitle || (it as any).title || 'Material'}</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${it.quantity || 1} u.</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${isScrewdriverItem ? '-' : `${formatNumber(it.totalKg || 0)} kg`}</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${formatNumber(it.unitPrice || 0)} €</td>
-        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold; color: #0f172a;">${formatNumber(it.totalCost || (it.quantity * it.unitPrice))} €</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; font-weight: 500; color: #1e293b;">${escapeHtml(it.materialTitle || (it as any).title || 'Material')}</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${escapeHtml(it.quantity || 1)} u.</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${isScrewdriverItem ? '-' : `${escapeHtml(formatNumber(it.totalKg || 0))} kg`}</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #334155;">${escapeHtml(formatNumber(it.unitPrice || 0))} €</td>
+        <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold; color: #0f172a;">${escapeHtml(formatNumber(it.totalCost || (it.quantity * it.unitPrice)))} €</td>
       </tr>
     `;
     }).join('');
@@ -2238,7 +2457,7 @@ export default function RawMaterialsPortal({
 <html lang="es">
 <head>
   <meta charset="UTF-8">
-  <title>Factura comercial ${invoiceNum}</title>
+  <title>Factura comercial ${escapeHtml(invoiceNum)}</title>
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; margin: 0; padding: 20px; background: #f8fafc; }
@@ -2269,7 +2488,7 @@ export default function RawMaterialsPortal({
 </head>
 <body>
   <div class="print-bar">
-    <span style="font-weight: bold; font-size: 14px;">Factura comercial oficial — ${invoiceNum}</span>
+    <span style="font-weight: bold; font-size: 14px;">Factura comercial oficial — ${escapeHtml(invoiceNum)}</span>
     <button class="print-btn" onclick="window.print()">🖨️ Imprimir / guardar como PDF</button>
   </div>
   <div class="invoice-card">
@@ -2279,25 +2498,25 @@ export default function RawMaterialsPortal({
         <div class="subtitle">Simulador empresarial — operaciones de cadena de suministro</div>
       </div>
       <div>
-        <div class="inv-num">${invoiceNum}</div>
-        <div class="inv-date">Fecha: ${invDate}</div>
-        <div class="inv-date">Ref. Pedido: ${order.id}</div>
+        <div class="inv-num">${escapeHtml(invoiceNum)}</div>
+        <div class="inv-date">Fecha: ${escapeHtml(invDate)}</div>
+        <div class="inv-date">Ref. Pedido: ${escapeHtml(order.id)}</div>
       </div>
     </div>
 
     <div class="party-grid">
       <div>
         <span class="party-label">EMISOR (VENDEDOR)</span>
-        <div class="party-name">${order.sellerName || 'Proveedor Oficial — Profesor'}</div>
-        <div>Nivel: ${order.sellerLevel || 'Proveedor Oficial'}</div>
-        <div>ID: ${order.sellerId || 'profesor-1'}</div>
+        <div class="party-name">${escapeHtml(order.sellerName || 'Proveedor Oficial — Profesor')}</div>
+        <div>Nivel: ${escapeHtml(order.sellerLevel || 'Proveedor Oficial')}</div>
+        <div>ID: ${escapeHtml(order.sellerId || 'profesor-1')}</div>
       </div>
       <div>
         <span class="party-label">RECEPTOR (COMPRADOR)</span>
-        <div class="party-name">${order.studentName}</div>
-        <div>Nivel: ${order.studentId === 'profesor-1' ? 'Cliente comercial' : `Nivel ${order.buyerLevel || 1}`}</div>
-        <div>ID: ${order.studentId}</div>
-        <div>Entrega: ${order.deliveryAddress || 'Almacén Central'}</div>
+        <div class="party-name">${escapeHtml(order.studentName)}</div>
+        <div>Nivel: ${order.studentId === 'profesor-1' ? 'Cliente comercial' : `Nivel ${escapeHtml(order.buyerLevel || 1)}`}</div>
+        <div>ID: ${escapeHtml(order.studentId)}</div>
+        <div>Entrega: ${escapeHtml(order.deliveryAddress || 'Almacén Central')}</div>
       </div>
     </div>
 
@@ -2311,23 +2530,23 @@ export default function RawMaterialsPortal({
     <div class="totals">
       <div class="totals-box">
         <div class="totals-row">
-          <span>${subtotalLabel}</span>
-          <span style="font-family: monospace;">${formatNumber(subtotal)} €</span>
+          <span>${escapeHtml(subtotalLabel)}</span>
+          <span style="font-family: monospace;">${escapeHtml(formatNumber(subtotal))} €</span>
         </div>
-        ${disc > 0 ? `<div class="totals-row" style="color: #047857;"><span>Descuento comercial:</span><span style="font-family: monospace;">-${formatNumber(disc)} €</span></div>` : ''}
-        ${!isTransport && trans > 0 ? `<div class="totals-row"><span>Gastos transporte / portes:</span><span style="font-family: monospace;">+${formatNumber(trans)} €</span></div>` : ''}
+        ${disc > 0 ? `<div class="totals-row" style="color: #047857;"><span>Descuento comercial:</span><span style="font-family: monospace;">-${escapeHtml(formatNumber(disc))} €</span></div>` : ''}
+        ${!isTransport && trans > 0 ? `<div class="totals-row"><span>Gastos transporte / portes:</span><span style="font-family: monospace;">+${escapeHtml(formatNumber(trans))} €</span></div>` : ''}
         <div class="totals-row" style="font-weight: bold; border-top: 1px solid #e2e8f0; padding-top: 4px; margin-top: 4px;">
           <span>Base imponible (21% IVA):</span>
-          <span style="font-family: monospace;">${formatNumber(baseImp)} €</span>
+          <span style="font-family: monospace;">${escapeHtml(formatNumber(baseImp))} €</span>
         </div>
         <div class="totals-row">
           <span>Cuota I.V.A. (21%):</span>
-          <span style="font-family: monospace;">${formatNumber(iva)} €</span>
+          <span style="font-family: monospace;">${escapeHtml(formatNumber(iva))} €</span>
         </div>
-        ${ins > 0 ? `<div class="totals-row" style="color: #475569;"><span>Seguro mercancía (no sujeto a IVA):</span><span style="font-family: monospace;">+${formatNumber(ins)} €</span></div>` : ''}
+        ${ins > 0 ? `<div class="totals-row" style="color: #475569;"><span>Seguro mercancía (no sujeto a IVA):</span><span style="font-family: monospace;">+${escapeHtml(formatNumber(ins))} €</span></div>` : ''}
         <div class="totals-row totals-grand">
           <span>TOTAL FACTURA:</span>
-          <span style="font-family: monospace;">${formatNumber(tot)} €</span>
+          <span style="font-family: monospace;">${escapeHtml(formatNumber(tot))} €</span>
         </div>
       </div>
     </div>
@@ -2335,10 +2554,10 @@ export default function RawMaterialsPortal({
     ${order.paymentMethod === 'pagare' || order.promissoryNoteNumber ? `
     <div style="margin-top: 24px; padding: 14px 18px; background: #fffbeb; border: 1px solid #fef3c7; border-radius: 8px; font-size: 12px; color: #92400e;">
       <div style="font-weight: bold; font-size: 13px; margin-bottom: 4px; display: flex; justify-content: space-between;">
-        <span>FORMA DE PAGO: PAGO APLAZADO MEDIANTE PAGARÉ${order.promissoryDaysTerm ? ` A ${order.promissoryDaysTerm} DÍAS` : ''}</span>
-        <span style="font-family: monospace;">${order.promissoryNoteNumber || ''}</span>
+        <span>FORMA DE PAGO: PAGO APLAZADO MEDIANTE PAGARÉ${order.promissoryDaysTerm ? ` A ${escapeHtml(order.promissoryDaysTerm)} DÍAS` : ''}</span>
+        <span style="font-family: monospace;">${escapeHtml(order.promissoryNoteNumber || '')}</span>
       </div>
-      <div>Vencimiento del pagaré: <strong>${order.promissoryDueDate ? new Date(order.promissoryDueDate).toLocaleDateString('es-ES') : '—'}</strong></div>
+      <div>Vencimiento del pagaré: <strong>${escapeHtml(order.promissoryDueDate ? new Date(order.promissoryDueDate).toLocaleDateString('es-ES') : '—')}</strong></div>
       <div style="font-size: 11px; color: #b45309; margin-top: 4px;">Pagaré oficial emitido a favor del vendedor, depositado en la plataforma y liquidable a su vencimiento o mediante descuento comercial anticipado.</div>
     </div>
     ` : `
@@ -4677,6 +4896,56 @@ export default function RawMaterialsPortal({
             <span className="text-xs font-mono font-bold bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 px-3 py-1.5 rounded-xl self-start">
               Tu Rol: {isTeacher ? 'Profesor (Evaluador)' : `Nivel ${studentLevel}`}
             </span>
+          </div>
+
+          <div
+            data-testid="market-my-iban-section"
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-950/70 border border-slate-800 rounded-xl px-4 py-2.5"
+          >
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300 shrink-0">
+                <Landmark className="w-3.5 h-3.5 text-amber-400" />
+                <span>Mi IBAN</span>
+              </span>
+              {isLoadingOwnIban && !isAssignedMarketIban(ownIban) ? (
+                <span className="text-xs text-slate-400">Comprobando IBAN...</span>
+              ) : isAssignedMarketIban(ownIban) ? (
+                <span className="font-mono text-xs sm:text-sm font-bold text-slate-100 tracking-wide break-all">
+                  {formatMarketIbanGrouped(ownIban)}
+                </span>
+              ) : (
+                <span className="text-xs text-amber-200/90 font-medium">
+                  Todavía no tienes un IBAN asignado
+                </span>
+              )}
+            </div>
+
+            {isAssignedMarketIban(ownIban) && (
+              <div className="flex items-center gap-2 shrink-0">
+                {ownIbanCopied && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-lg"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>IBAN copiado</span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCopyOwnIban}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                  title="Copiar IBAN sin espacios al portapapeles"
+                >
+                  {ownIbanCopied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>Copiar IBAN</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {(() => {
@@ -7334,6 +7603,61 @@ export default function RawMaterialsPortal({
             </div>
 
             <div className="space-y-4 max-h-[60vh] overflow-y-auto pr-1">
+              {isTeacher && (() => {
+                const teacherProfiles = companyProfiles.filter(
+                  p => p.studentId === currentUser.id || p.studentId === 'profesor-1'
+                );
+                return (
+                  <div className="bg-slate-950/90 border border-amber-500/30 rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-semibold text-amber-200">
+                        Nombre comercial / razón social emisora <span className="text-rose-400">*</span>
+                      </label>
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {manualInvoiceIssuerName.trim().length}/120
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={manualInvoiceIssuerName}
+                      onChange={(e) => {
+                        setManualInvoiceIssuerName(e.target.value);
+                        if (manualInvoiceIssuerError) setManualInvoiceIssuerError('');
+                      }}
+                      placeholder="Ej: Suministros Industriales del Norte S.L."
+                      className={`w-full bg-slate-900 border rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none ${
+                        manualInvoiceIssuerError ? 'border-rose-500 focus:border-rose-400' : 'border-slate-700 focus:border-amber-500'
+                      }`}
+                    />
+                    {manualInvoiceIssuerError && (
+                      <p className="text-[11px] text-rose-400 font-medium">{manualInvoiceIssuerError}</p>
+                    )}
+                    {teacherProfiles.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[10px] text-slate-400">Sugerencias:</span>
+                        {teacherProfiles.map(prof => (
+                          <button
+                            key={prof.id}
+                            type="button"
+                            onClick={() => {
+                              setManualInvoiceIssuerName(prof.companyName.slice(0, 120));
+                              setManualInvoiceIssuerError('');
+                            }}
+                            className="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 hover:bg-amber-500/20 text-amber-200 border border-slate-700 hover:border-amber-500/40 transition cursor-pointer"
+                          >
+                            {prof.companyName}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-[10px] text-slate-400">
+                      Se guardará únicamente en esta factura sin modificar tu perfil ni tu cuenta interna.
+                    </p>
+                  </div>
+                );
+              })()}
+
               {/* Concept Title */}
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
@@ -7671,18 +7995,71 @@ export default function RawMaterialsPortal({
 
                 {/* Issuer (Buyer / Signer) */}
                 <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 space-y-2">
-                  <div className="text-xs font-bold text-indigo-400 uppercase tracking-wider flex items-center gap-1.5">
-                    <Building2 className="w-3.5 h-3.5" />
-                    <span>Librador / firmante emisor</span>
+                  <div className="text-xs font-bold text-indigo-400 uppercase tracking-wider flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <Building2 className="w-3.5 h-3.5" />
+                      <span>Librador / firmante emisor</span>
+                    </span>
+                    {isTeacher && (
+                      <span className="text-[10px] font-mono text-slate-400 font-normal">
+                        {promissoryIssuerName.trim().length}/120
+                      </span>
+                    )}
                   </div>
                   <div>
-                    <label className="text-[10px] text-slate-400 block">Razón social / titular:</label>
+                    <label className="text-[10px] text-slate-400 block mb-0.5">
+                      {isTeacher ? (
+                        <>Nombre comercial / razón social emisora <span className="text-rose-400">*</span></>
+                      ) : (
+                        'Razón social / titular (bloqueada a tu empresa):'
+                      )}
+                    </label>
                     <input
                       type="text"
+                      maxLength={120}
+                      readOnly={!isTeacher}
                       value={promissoryIssuerName}
-                      onChange={(e) => setPromissoryIssuerName(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+                      onChange={(e) => {
+                        if (!isTeacher) return;
+                        setPromissoryIssuerName(e.target.value);
+                        if (promissoryIssuerError) setPromissoryIssuerError('');
+                      }}
+                      placeholder={isTeacher ? 'Ej: Distribuciones Comerciales Ibéricas S.L.' : undefined}
+                      className={`w-full border rounded-lg px-2.5 py-1.5 text-xs focus:outline-none ${
+                        !isTeacher
+                          ? 'bg-slate-900/60 border-slate-800 text-slate-300 cursor-not-allowed'
+                          : promissoryIssuerError
+                            ? 'bg-slate-900 border-rose-500 text-white focus:border-rose-400'
+                            : 'bg-slate-900 border-slate-700 text-white focus:border-emerald-500'
+                      }`}
                     />
+                    {isTeacher && promissoryIssuerError && (
+                      <p className="text-[10px] text-rose-400 font-medium mt-1">{promissoryIssuerError}</p>
+                    )}
+                    {isTeacher && (() => {
+                      const teacherProfiles = companyProfiles.filter(
+                        p => p.studentId === currentUser.id || p.studentId === 'profesor-1'
+                      );
+                      if (teacherProfiles.length === 0) return null;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                          <span className="text-[10px] text-slate-500">Sugerencias:</span>
+                          {teacherProfiles.map(prof => (
+                            <button
+                              key={prof.id}
+                              type="button"
+                              onClick={() => {
+                                setPromissoryIssuerName(prof.companyName.slice(0, 120));
+                                setPromissoryIssuerError('');
+                              }}
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-emerald-500/20 text-emerald-200 border border-slate-700 hover:border-emerald-500/40 transition cursor-pointer"
+                            >
+                              {prof.companyName}
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div>
                     <label className="text-[10px] text-slate-400 block">NIF / CIF:</label>

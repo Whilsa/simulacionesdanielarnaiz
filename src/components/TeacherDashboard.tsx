@@ -9,7 +9,8 @@ import {
   Users, Landmark, UserPlus, Coins, History, RotateCcw, 
   Trash2, Search, ArrowUpRight, ArrowDownLeft, 
   X, Plus, Minus, Settings, FileText, CheckCircle2, AlertTriangle, LogOut, KeyRound,
-  Download, Upload, Database, RefreshCw, Edit, Edit3, Building2, Wrench, Package, Layers, Truck, Check, XCircle, ShieldCheck, Store
+  Download, Upload, Database, RefreshCw, Edit, Edit3, Building2, Wrench, Package, Layers, Truck, Check, XCircle, ShieldCheck, Store,
+  Copy, Wallet, Sparkles
 } from 'lucide-react';
 import { User, Transfer, SystemLog, PropertyAcquisition, MachineryAcquisition, RawMaterialAnnouncement, RawMaterialOrder } from '../types.js';
 import TeacherLoanManagement from './TeacherLoanManagement.js';
@@ -20,7 +21,58 @@ import { ChangePasswordModal } from './ChangePasswordModal.js';
 import Footer from './Footer.js';
 import { formatNumber } from '../lib/formatters.js';
 
-type TeacherDashboardTab = 'students' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings';
+const PLACEHOLDER_TEACHER_IBAN = 'ES000000000000000000';
+
+function normalizeTeacherIban(raw: string): string {
+  return String(raw || '').replace(/\s+/g, '').toUpperCase();
+}
+
+function formatTeacherIban(raw: string): string {
+  const clean = normalizeTeacherIban(raw);
+  return clean.replace(/(.{4})/g, '$1 ').trim();
+}
+
+function validateTeacherIbanVisual(raw: string): { valid: boolean; normalized: string; error?: string } {
+  const normalized = normalizeTeacherIban(raw);
+  if (!normalized) {
+    return { valid: false, normalized: '', error: 'Introduce un IBAN español válido de 24 caracteres.' };
+  }
+  if (normalized === PLACEHOLDER_TEACHER_IBAN) {
+    return { valid: false, normalized, error: `El IBAN marcador ${PLACEHOLDER_TEACHER_IBAN} no es válido para recibir transferencias.` };
+  }
+  if (!/^[A-Z0-9]+$/.test(normalized)) {
+    return { valid: false, normalized, error: 'El IBAN contiene caracteres no permitidos. Solo se admiten letras y números.' };
+  }
+  if (!normalized.startsWith('ES')) {
+    return { valid: false, normalized, error: 'El IBAN del profesor debe seguir el formato español (comenzar por ES).' };
+  }
+  if (normalized.length !== 24) {
+    return { valid: false, normalized, error: `El IBAN español debe tener 24 caracteres (tiene ${normalized.length}).` };
+  }
+  if (!/^ES[0-9]{22}$/.test(normalized) || /^ES\d{2}0{20}$/.test(normalized)) {
+    return { valid: false, normalized, error: 'Estructura de IBAN español inválida (ES seguido de 22 dígitos).' };
+  }
+  const rearranged = normalized.slice(4) + normalized.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (code >= 65 && code <= 90) {
+      const val = code - 55;
+      remainder = (remainder * 10 + Math.floor(val / 10)) % 97;
+      remainder = (remainder * 10 + (val % 10)) % 97;
+    } else {
+      return { valid: false, normalized, error: 'El IBAN contiene caracteres inválidos.' };
+    }
+  }
+  if (remainder !== 1) {
+    return { valid: false, normalized, error: 'Dígitos de control incorrectos según la verificación módulo 97 (ISO 13616).' };
+  }
+  return { valid: true, normalized };
+}
+
+type TeacherDashboardTab = 'students' | 'teacher_account' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings';
 
 interface TeacherDashboardProps {
   currentUser: User;
@@ -215,6 +267,30 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [isConnectingSupabase, setIsConnectingSupabase] = useState(false);
   const [supabaseMsg, setSupabaseMsg] = useState('');
   const [supabaseErr, setSupabaseErr] = useState('');
+
+  // Teacher Bank Account (Phase 1)
+  const [teacherAccount, setTeacherAccount] = useState<{
+    id: string;
+    name: string;
+    balance: number;
+    accountNumber: string;
+  }>({
+    id: 'profesor-1',
+    name: currentUser.name || 'Profesor de Contabilidad',
+    balance: Number(currentUser.balance || 0),
+    accountNumber: currentUser.accountNumber || PLACEHOLDER_TEACHER_IBAN
+  });
+  const [teacherMovements, setTeacherMovements] = useState<Transfer[]>([]);
+  const [teacherIbanInput, setTeacherIbanInput] = useState<string>(() =>
+    formatTeacherIban(currentUser.accountNumber || PLACEHOLDER_TEACHER_IBAN)
+  );
+  const [teacherIbanPendingConfirm, setTeacherIbanPendingConfirm] = useState(false);
+  const [teacherIbanCopied, setTeacherIbanCopied] = useState(false);
+  const [teacherIbanError, setTeacherIbanError] = useState('');
+  const [teacherIbanSuccess, setTeacherIbanSuccess] = useState('');
+  const [isLoadingTeacherAccount, setIsLoadingTeacherAccount] = useState(false);
+  const [isGeneratingTeacherIban, setIsGeneratingTeacherIban] = useState(false);
+  const [isSavingTeacherIban, setIsSavingTeacherIban] = useState(false);
 
   const activeTabRef = useRef<TeacherDashboardTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -521,8 +597,164 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     };
   }, []);
 
+  const fetchTeacherBankAccount = async (syncInput = false) => {
+    setIsLoadingTeacherAccount(true);
+    try {
+      const authHeaders = getTeacherAuthHeaders();
+      const [accRes, txRes] = await Promise.all([
+        fetch('/api/accounts/profesor-1', { headers: authHeaders }),
+        fetch('/api/transfers?userId=profesor-1', { headers: authHeaders })
+      ]);
+
+      if (accRes.status === 401 || txRes.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        return;
+      }
+
+      if (accRes.ok && accRes.headers.get('content-type')?.includes('application/json')) {
+        const accData = await accRes.json();
+        if (isMountedRef.current && accData?.account) {
+          const nextAcc = {
+            id: String(accData.account.id || 'profesor-1'),
+            name: String(accData.account.name || currentUserRef.current?.name || 'Profesor de Contabilidad'),
+            balance: Number(accData.account.balance ?? 0),
+            accountNumber: String(accData.account.accountNumber || PLACEHOLDER_TEACHER_IBAN)
+          };
+          setTeacherAccount(nextAcc);
+          if (syncInput) {
+            setTeacherIbanInput(formatTeacherIban(nextAcc.accountNumber));
+            setTeacherIbanPendingConfirm(false);
+          }
+          try {
+            const rawStored = localStorage.getItem('bes_sim_user');
+            if (rawStored) {
+              const parsed = JSON.parse(rawStored);
+              if (parsed && (parsed.id === 'profesor-1' || parsed.role === 'teacher')) {
+                localStorage.setItem(
+                  'bes_sim_user',
+                  JSON.stringify({
+                    ...parsed,
+                    balance: nextAcc.balance,
+                    accountNumber: nextAcc.accountNumber
+                  })
+                );
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
+          if (Array.isArray(accData.account.movements) && !txRes.ok) {
+            setTeacherMovements(accData.account.movements);
+          }
+        }
+      }
+
+      if (txRes.ok && txRes.headers.get('content-type')?.includes('application/json')) {
+        const txData = await txRes.json();
+        if (isMountedRef.current && Array.isArray(txData?.transfers)) {
+          setTeacherMovements(txData.transfers);
+        }
+      }
+    } catch (err) {
+      console.error('Error cargando la cuenta bancaria del profesor:', err);
+    } finally {
+      if (isMountedRef.current) {
+        setIsLoadingTeacherAccount(false);
+      }
+    }
+  };
+
+  const handleGenerateTeacherIban = async () => {
+    setTeacherIbanError('');
+    setTeacherIbanSuccess('');
+    setIsGeneratingTeacherIban(true);
+    try {
+      const res = await fetch('/api/teacher/iban/generate', {
+        method: 'POST',
+        headers: getTeacherAuthHeaders(true)
+      });
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data?.iban) {
+        throw new Error(data?.error || 'No se pudo generar un IBAN español válido.');
+      }
+      setTeacherIbanInput(data.formattedIban || formatTeacherIban(data.iban));
+      setTeacherIbanPendingConfirm(true);
+    } catch (err: any) {
+      setTeacherIbanError(err?.message || 'Error al generar el IBAN.');
+    } finally {
+      setIsGeneratingTeacherIban(false);
+    }
+  };
+
+  const handleSaveTeacherIban = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTeacherIbanError('');
+    setTeacherIbanSuccess('');
+
+    const visualCheck = validateTeacherIbanVisual(teacherIbanInput);
+    if (!visualCheck.valid) {
+      setTeacherIbanError(visualCheck.error || 'El IBAN introducido no es válido.');
+      return;
+    }
+
+    setIsSavingTeacherIban(true);
+    try {
+      const res = await fetch('/api/teacher/iban', {
+        method: 'PUT',
+        headers: getTeacherAuthHeaders(true),
+        body: JSON.stringify({ iban: visualCheck.normalized })
+      });
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || 'No se pudo guardar el IBAN del profesor.');
+      }
+      const savedNormalized = String(data.accountNumber || visualCheck.normalized);
+      setTeacherAccount(prev => ({
+        ...prev,
+        accountNumber: savedNormalized,
+        balance: data.user?.balance !== undefined ? Number(data.user.balance) : prev.balance
+      }));
+      setTeacherIbanInput(formatTeacherIban(savedNormalized));
+      setTeacherIbanPendingConfirm(false);
+      setTeacherIbanSuccess('IBAN del profesor guardado correctamente. Ya puede recibir transferencias de los alumnos.');
+      await Promise.all([fetchTeacherBankAccount(false), fetchData()]);
+      setTimeout(() => {
+        if (isMountedRef.current) setTeacherIbanSuccess('');
+      }, 5000);
+    } catch (err: any) {
+      setTeacherIbanError(err?.message || 'Error al guardar el IBAN.');
+    } finally {
+      setIsSavingTeacherIban(false);
+    }
+  };
+
+  const handleCopyTeacherIban = async () => {
+    const clean = normalizeTeacherIban(teacherAccount.accountNumber);
+    if (!clean) return;
+    try {
+      await navigator.clipboard.writeText(clean);
+      setTeacherIbanCopied(true);
+      setTimeout(() => {
+        if (isMountedRef.current) setTeacherIbanCopied(false);
+      }, 2000);
+    } catch {
+      setTeacherIbanError('No se pudo copiar automáticamente al portapapeles.');
+    }
+  };
+
   useEffect(() => {
     void runSyncCycle();
+    if (activeTab === 'teacher_account') {
+      void fetchTeacherBankAccount(true);
+    }
   }, [activeTab]);
 
   const handleManualExport = async () => {
@@ -1221,6 +1453,17 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             <span>Cuentas de alumnos</span>
           </button>
           <button 
+            onClick={() => setActiveTab('teacher_account')}
+            className={`py-3 px-4 font-semibold text-sm border-b-2 transition-all flex items-center space-x-2 cursor-pointer ${
+              activeTab === 'teacher_account' 
+                ? 'border-amber-600 text-amber-600 bg-amber-50/20' 
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>Cuenta bancaria del profesor</span>
+          </button>
+          <button 
             onClick={() => setActiveTab('assets')}
             className={`py-3 px-4 font-semibold text-sm border-b-2 transition-all flex items-center space-x-2 cursor-pointer ${
               activeTab === 'assets' 
@@ -1435,6 +1678,271 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                     </table>
                   </div>
                 )}
+              </motion.div>
+            )}
+
+            {/* TEACHER BANK ACCOUNT TAB */}
+            {activeTab === 'teacher_account' && (
+              <motion.div
+                key="teacher-account-panel"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="space-y-6"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-100">
+                  <div>
+                    <h3 className="font-display font-bold text-slate-900 text-lg flex items-center gap-2">
+                      <Wallet className="w-5 h-5 text-amber-600" />
+                      <span>Cuenta bancaria del profesor</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Configura el IBAN español del profesor (<span className="font-mono font-semibold text-slate-700">profesor-1</span>) para recibir transferencias de los alumnos y consultar su saldo y movimientos.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchTeacherBankAccount(false)}
+                    disabled={isLoadingTeacherAccount}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer self-start sm:self-auto"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingTeacherAccount ? 'animate-spin' : ''}`} />
+                    <span>Actualizar cuenta</span>
+                  </button>
+                </div>
+
+                {/* Summary Cards */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-gradient-to-br from-slate-900 to-slate-800 text-white rounded-2xl p-5 border border-slate-700 shadow-sm flex flex-col justify-between">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Saldo actual de la cuenta docente</p>
+                      <p className="font-mono text-3xl font-extrabold mt-2 text-white">
+                        {formatNumber(teacherAccount.balance)} €
+                      </p>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-3">
+                      Titular: <span className="text-slate-200 font-semibold">{teacherAccount.name}</span>
+                    </p>
+                  </div>
+
+                  <div className="bg-amber-50/60 rounded-2xl p-5 border border-amber-200/80 flex flex-col justify-between space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800">IBAN actual registrado</p>
+                        <p className="font-mono text-base sm:text-lg font-bold text-slate-900 mt-1.5 break-all">
+                          {formatTeacherIban(teacherAccount.accountNumber) || PLACEHOLDER_TEACHER_IBAN}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleCopyTeacherIban}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                        title="Copiar IBAN al portapapeles"
+                      >
+                        {teacherIbanCopied ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Copiado</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiar IBAN</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div>
+                      {normalizeTeacherIban(teacherAccount.accountNumber) === PLACEHOLDER_TEACHER_IBAN ||
+                      !validateTeacherIbanVisual(teacherAccount.accountNumber).valid ? (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 bg-amber-100/80 border border-amber-300 px-2.5 py-1 rounded-lg">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>IBAN marcador no operativo: configura o genera un IBAN español válido para recibir transferencias.</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 bg-emerald-100/80 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>IBAN español ISO 13616 válido operativo para recibir transferencias de alumnos.</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* IBAN Configuration Form */}
+                <form onSubmit={handleSaveTeacherIban} className="bg-slate-50 rounded-2xl p-5 border border-slate-200 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-sm">Configurar o generar IBAN español del profesor</h4>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Solo se modifica el IBAN de la cuenta del profesor. No afecta a los IBAN de los alumnos ni altera el saldo ni el historial existente.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-end">
+                    <div className="flex-1">
+                      <label htmlFor="teacher-iban-input" className="block text-xs font-semibold text-slate-600 mb-1.5">
+                        IBAN español (24 caracteres, formato ISO 13616)
+                      </label>
+                      <input
+                        id="teacher-iban-input"
+                        type="text"
+                        value={teacherIbanInput}
+                        onChange={(e) => {
+                          setTeacherIbanInput(e.target.value);
+                          setTeacherIbanError('');
+                          setTeacherIbanSuccess('');
+                          setTeacherIbanPendingConfirm(false);
+                        }}
+                        placeholder="ESXX XXXX XXXX XXXX XXXX XXXX"
+                        className="w-full px-3.5 py-2.5 bg-white border border-slate-300 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20 rounded-xl font-mono text-sm font-semibold text-slate-900 tracking-wide"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateTeacherIban()}
+                        disabled={isGeneratingTeacherIban || isSavingTeacherIban}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-800 border border-slate-300 text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="w-4 h-4 text-amber-600" />
+                        <span>{isGeneratingTeacherIban ? 'Generando...' : 'Generar IBAN válido'}</span>
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={isSavingTeacherIban || isGeneratingTeacherIban}
+                        className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>{isSavingTeacherIban ? 'Guardando...' : 'Guardar IBAN'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {teacherIbanPendingConfirm && (
+                    <div className="flex items-start gap-2 text-xs text-amber-900 bg-amber-100/70 border border-amber-300 rounded-xl p-3">
+                      <Sparkles className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        Se ha generado una propuesta de IBAN español válido (módulo 97). Todavía no está guardada: pulsa <strong>&laquo;Guardar IBAN&raquo;</strong> para aplicarla a tu cuenta.
+                      </span>
+                    </div>
+                  )}
+
+                  {teacherIbanError && (
+                    <div className="flex items-start gap-2 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{teacherIbanError}</span>
+                    </div>
+                  )}
+
+                  {teacherIbanSuccess && (
+                    <div className="flex items-start gap-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <span>{teacherIbanSuccess}</span>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Nota: Este IBAN es válido matemáticamente según la norma ISO 13616 (dígitos de control módulo 97) únicamente para la simulación educativa en ContaLab y no corresponde a ninguna cuenta bancaria real.
+                  </p>
+                </form>
+
+                {/* Teacher Movements History */}
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="font-display font-bold text-slate-900 text-base">Historial de movimientos del profesor</h4>
+                      <p className="text-xs text-slate-500 mt-0.5">Transferencias recibidas y movimientos asociados a la cuenta bancaria del profesor.</p>
+                    </div>
+                    <span className="text-xs font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
+                      {teacherMovements.length} {teacherMovements.length === 1 ? 'movimiento' : 'movimientos'}
+                    </span>
+                  </div>
+
+                  {isLoadingTeacherAccount && teacherMovements.length === 0 ? (
+                    <div className="py-10 text-center text-slate-400 text-sm">
+                      Cargando movimientos de la cuenta docente...
+                    </div>
+                  ) : teacherMovements.length === 0 ? (
+                    <div className="py-10 text-center text-slate-400">
+                      <History className="w-10 h-10 mx-auto mb-2.5 opacity-30 text-slate-500" />
+                      <p className="font-semibold text-slate-600 text-sm">Aún no hay movimientos registrados en la cuenta del profesor</p>
+                      <p className="text-xs text-slate-400 mt-1">Cuando los alumnos envíen transferencias a tu IBAN aparecerán aquí de inmediato.</p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-100 text-xs font-bold text-slate-400 uppercase tracking-wider">
+                            <th className="py-3 px-2">Fecha y hora</th>
+                            <th className="py-3 px-2">Tipo</th>
+                            <th className="py-3 px-2">Contraparte</th>
+                            <th className="py-3 px-2">Concepto</th>
+                            <th className="py-3 px-2 text-right">Importe</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-50">
+                          {teacherMovements.map((tx) => {
+                            const txType = String((tx as any).type || (tx as any).tipo || '').toUpperCase();
+                            const isIncoming =
+                              txType === 'TRANSFER_IN' ||
+                              txType === 'DEPOSIT' ||
+                              txType === 'ADMIN_CREDIT' ||
+                              (txType !== 'TRANSFER_OUT' && tx.receiverId === 'profesor-1');
+                            const counterpartName = isIncoming
+                              ? tx.senderName || tx.senderId || 'Alumno'
+                              : tx.receiverName || tx.receiverId || 'Destinatario';
+                            const counterpartAccount = isIncoming ? tx.senderAccount : tx.receiverAccount;
+                            return (
+                              <tr key={tx.id} className="hover:bg-slate-50/60 transition-colors text-sm text-slate-700">
+                                <td className="py-3.5 px-2 whitespace-nowrap text-xs text-slate-400 font-mono">
+                                  {new Date(tx.timestamp || (tx as any).fecha || (tx as any).date || Date.now()).toLocaleString('es-ES')}
+                                </td>
+                                <td className="py-3.5 px-2 whitespace-nowrap">
+                                  {isIncoming ? (
+                                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                      <ArrowDownLeft className="w-3.5 h-3.5" />
+                                      <span>Ingreso</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md">
+                                      <ArrowUpRight className="w-3.5 h-3.5" />
+                                      <span>Cargo</span>
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-2">
+                                  <div>
+                                    <span className="font-semibold text-slate-900">{counterpartName}</span>
+                                    {counterpartAccount && (
+                                      <span className="block font-mono text-[11px] text-slate-400 tracking-tight">
+                                        {formatTeacherIban(counterpartAccount)}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-2 max-w-xs truncate text-slate-600" title={tx.concept}>
+                                  {tx.concept || 'Transferencia bancaria'}
+                                </td>
+                                <td
+                                  className={`py-3.5 px-2 text-right font-mono font-bold whitespace-nowrap ${
+                                    isIncoming ? 'text-emerald-600' : 'text-rose-600'
+                                  }`}
+                                >
+                                  {isIncoming ? '+' : '-'}{formatNumber(Math.abs(Number(tx.amount || 0)))} €
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
               </motion.div>
             )}
 
@@ -1957,14 +2465,24 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setIsPasswordModalOpen(true)}
-                      className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs rounded-xl transition-all flex items-center justify-center space-x-1.5 cursor-pointer shadow-xs self-start sm:self-auto"
-                    >
-                      <KeyRound className="w-4 h-4" />
-                      <span>Cambiar contraseña</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('teacher_account')}
+                        className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs rounded-xl transition-all flex items-center justify-center space-x-1.5 cursor-pointer"
+                      >
+                        <Wallet className="w-4 h-4 text-amber-600" />
+                        <span>Cuenta bancaria del profesor</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsPasswordModalOpen(true)}
+                        className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs rounded-xl transition-all flex items-center justify-center space-x-1.5 cursor-pointer shadow-xs"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        <span>Cambiar contraseña</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 

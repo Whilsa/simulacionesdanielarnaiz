@@ -2316,6 +2316,7 @@ async function syncRawMaterialOrderToSupabase(ord: RawMaterialOrder, client?: pg
       ON CONFLICT (id) DO UPDATE SET
         estado = EXCLUDED.estado,
         announcement_id = EXCLUDED.announcement_id,
+        seller_name = COALESCE(EXCLUDED.seller_name, materias_primas_pedidos.seller_name),
         fecha_aprobado = EXCLUDED.fecha_aprobado,
         fecha_estimada_entrega = EXCLUDED.fecha_estimada_entrega,
         fecha_entrega = EXCLUDED.fecha_entrega,
@@ -8944,6 +8945,165 @@ function generateIBAN(): string {
   return `ES${controlDigits}${bankCode}${branchCode}${accountNumber}`;
 }
 
+const PLACEHOLDER_TEACHER_IBAN = 'ES000000000000000000';
+
+// Longitudes oficiales ISO 13616 por código de país (con validación estructural estricta para ES)
+const ISO13616_COUNTRY_LENGTHS: Record<string, number> = {
+  AD: 24, AE: 23, AL: 28, AT: 20, AZ: 28, BA: 20, BE: 16, BG: 22, BH: 22, BI: 27,
+  BR: 29, BY: 28, CH: 21, CR: 22, CY: 28, CZ: 24, DE: 22, DJ: 27, DK: 18, DO: 28,
+  EE: 20, EG: 29, ES: 24, FI: 18, FO: 18, FR: 27, GB: 22, GE: 22, GI: 23, GL: 18,
+  GR: 27, GT: 28, HR: 21, HU: 28, IE: 22, IL: 23, IQ: 23, IS: 26, IT: 27, JO: 30,
+  KW: 30, KZ: 20, LB: 28, LC: 32, LI: 21, LT: 20, LU: 20, LV: 21, LY: 25, MC: 27,
+  MD: 24, ME: 22, MK: 19, MR: 27, MT: 31, MU: 30, NL: 18, NO: 15, PK: 24, PL: 28,
+  PS: 29, PT: 25, QA: 29, RO: 24, RS: 22, RU: 33, SA: 24, SC: 31, SD: 18, SE: 24,
+  SI: 19, SK: 24, SM: 27, SO: 23, ST: 25, SV: 28, TL: 23, TN: 24, TR: 26, UA: 29,
+  VA: 22, VG: 24, XK: 20
+};
+
+function normalizeIbanString(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, '').toUpperCase();
+}
+
+function formatIbanGrouped(iban: string): string {
+  const clean = normalizeIbanString(iban);
+  return clean.replace(/(.{4})/g, '$1 ').trim();
+}
+
+function computeIbanMod97(iban: string): number {
+  const rearranged = iban.slice(4) + iban.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (code >= 65 && code <= 90) {
+      const val = code - 55; // A=10 .. Z=35
+      remainder = (remainder * 10 + Math.floor(val / 10)) % 97;
+      remainder = (remainder * 10 + (val % 10)) % 97;
+    } else {
+      return -1;
+    }
+  }
+  return remainder;
+}
+
+function validateIbanISO13616(raw: unknown, options: { requireSpain?: boolean } = {}): { valid: boolean; normalized: string; error?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { valid: false, normalized: '', error: 'El IBAN es obligatorio.' };
+  }
+
+  const normalized = normalizeIbanString(raw);
+
+  if (normalized === PLACEHOLDER_TEACHER_IBAN) {
+    return {
+      valid: false,
+      normalized,
+      error: `El IBAN marcador ${PLACEHOLDER_TEACHER_IBAN} no es válido. Configura un IBAN español válido.`
+    };
+  }
+
+  if (!/^[A-Z0-9]+$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: 'El IBAN contiene caracteres no permitidos. Solo se admiten letras y dígitos.'
+    };
+  }
+
+  if (normalized.length < 15 || normalized.length > 34 || !/^[A-Z]{2}[0-9]{2}[A-Z0-9]+$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Formato de IBAN inválido según ISO 13616. Debe comenzar por 2 letras de país y 2 dígitos de control.'
+    };
+  }
+
+  const countryCode = normalized.slice(0, 2);
+  if (options.requireSpain && countryCode !== 'ES') {
+    return {
+      valid: false,
+      normalized,
+      error: 'El IBAN del profesor debe corresponder al formato español (comenzar por ES y tener 24 caracteres).'
+    };
+  }
+
+  const expectedLength = ISO13616_COUNTRY_LENGTHS[countryCode];
+  if (!expectedLength) {
+    return {
+      valid: false,
+      normalized,
+      error: `Código de país IBAN no reconocido (${countryCode}) conforme a ISO 13616.`
+    };
+  }
+
+  if (normalized.length !== expectedLength) {
+    return {
+      valid: false,
+      normalized,
+      error: countryCode === 'ES'
+        ? `El IBAN español debe tener exactamente 24 caracteres (actualmente tiene ${normalized.length}).`
+        : `Longitud de IBAN incorrecta para ${countryCode} (se esperan ${expectedLength} caracteres y tiene ${normalized.length}).`
+    };
+  }
+
+  if (countryCode === 'ES') {
+    if (!/^ES[0-9]{22}$/.test(normalized)) {
+      return {
+        valid: false,
+        normalized,
+        error: 'El IBAN español debe estar formado por "ES" seguido de 22 dígitos numéricos.'
+      };
+    }
+    if (/^ES\d{2}0{20}$/.test(normalized)) {
+      return {
+        valid: false,
+        normalized,
+        error: 'El IBAN introducido no corresponde a una cuenta válida.'
+      };
+    }
+  }
+
+  const mod97 = computeIbanMod97(normalized);
+  if (mod97 !== 1) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Los dígitos de control del IBAN son incorrectos (verificación módulo 97 ISO 13616 fallida).'
+    };
+  }
+
+  return { valid: true, normalized };
+}
+
+function generateValidSpanishIbanCandidate(existingNormalizedIbans: Set<string>): string {
+  const bankCode = '0001';
+  const branchCode = '0002';
+
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const accountDigits = Array.from({ length: 12 }, () => crypto.randomInt(0, 10)).join('');
+    const bban = `${bankCode}${branchCode}${accountDigits}`; // 20 dígitos
+    // Reordenamiento ISO 13616 con "ES00" -> bban + "142800"
+    const numericForCheck = `${bban}142800`;
+    let remainder = 0;
+    for (let i = 0; i < numericForCheck.length; i++) {
+      remainder = (remainder * 10 + (numericForCheck.charCodeAt(i) - 48)) % 97;
+    }
+    const checkDigits = String(98 - remainder).padStart(2, '0');
+    const candidate = `ES${checkDigits}${bban}`;
+
+    if (
+      candidate !== PLACEHOLDER_TEACHER_IBAN &&
+      !existingNormalizedIbans.has(candidate) &&
+      validateIbanISO13616(candidate, { requireSpain: true }).valid
+    ) {
+      return candidate;
+    }
+  }
+
+  throw new Error('No se pudo generar un IBAN español único tras múltiples intentos.');
+}
+
 // Generate unique IDs
 function generateId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).substr(2, 9)}`;
@@ -9071,7 +9231,7 @@ app.post('/api/supabase-sync', requireTeacher, async (req, res) => {
 
 // Authenticate / Login
 const loginHandler = async (req: express.Request, res: express.Response) => {
-  const { username, password } = req.body;
+  const { username, password } = req.body || {};
   
   console.log('[LOGIN] Request received. Username:', username, 'Password:', password ? '****' : 'empty');
 
@@ -9079,9 +9239,10 @@ const loginHandler = async (req: express.Request, res: express.Response) => {
   const cleanPassword = String(password || '').trim();
   const strippedUsername = cleanUsername.replace(/[^a-z0-9]/gi, '');
 
+  let db: DatabaseSchema | null = null;
   // Log to database systemLogs for diagnostic tracking
   try {
-    const db = readDb();
+    db = readDb();
     const newLog: SystemLog = {
       id: generateId('log-debug'),
       action: 'LOGIN_ATTEMPT',
@@ -9095,18 +9256,21 @@ const loginHandler = async (req: express.Request, res: express.Response) => {
   }
 
   if (!cleanUsername || !cleanPassword) {
-    console.log('[LOGIN] Failed: Missing username or password');
+    console.log('[LOGIN] Rejected: Missing username or password.');
     return res.status(400).json({ error: 'Usuario y contraseña requeridos' });
   }
 
-  const db = readDb();
+  if (!db) {
+    db = readDb();
+  }
+
   let user = db.users.find(u => {
     const uName = (u.username || '').trim().toLowerCase();
     const uPass = (u.password || '').trim();
     const nameMatch = (u.name || '').trim().toLowerCase() === cleanUsername;
-    const accountMatch = (u.accountNumber || '').trim().toLowerCase() === cleanUsername;
+    const accountMatch = (u.accountNumber || '').replace(/\s+/g, '').toLowerCase() === cleanUsername.replace(/\s+/g, '');
     const idMatch = (u.id || '').trim().toLowerCase() === cleanUsername;
-    const strippedMatch = uName.replace(/[^a-z0-9]/gi, '') === strippedUsername;
+    const strippedMatch = Boolean(strippedUsername) && uName.replace(/[^a-z0-9]/gi, '') === strippedUsername;
     const isTeacherUser = u.role === 'teacher' || u.id === 'profesor-1' || uName === 'pupdaniel';
     const isPasswordValid = uPass === cleanPassword || (!uPass && cleanPassword === (isTeacherUser ? '1987' : '123'));
     return (uName === cleanUsername || nameMatch || accountMatch || idMatch || strippedMatch) && isPasswordValid;
@@ -9115,34 +9279,43 @@ const loginHandler = async (req: express.Request, res: express.Response) => {
   // If not found in local db, query Supabase directly if connected
   if (!user && dbPool) {
     try {
+      const compactUsername = cleanUsername.replace(/\s+/g, '');
       const queryRes = await safeDbQuery(
-        `SELECT * FROM cuentas WHERE LOWER(usuario) = $1 OR LOWER(alumno) = $1 OR LOWER(account_number) = $1 OR LOWER(id) = $1 LIMIT 1`,
-        [cleanUsername]
+        `SELECT * FROM cuentas
+         WHERE LOWER(TRIM(COALESCE(usuario, ''))) = $1
+            OR LOWER(TRIM(COALESCE(alumno, ''))) = $1
+            OR LOWER(REPLACE(COALESCE(account_number, ''), ' ', '')) = $2
+            OR LOWER(TRIM(id)) = $1
+         LIMIT 10`,
+        [cleanUsername, compactUsername]
       );
       if (queryRes && queryRes.rows.length > 0) {
-        const row = queryRes.rows[0];
-        const isTeacherRow = row.role === 'teacher' || row.id === 'profesor-1' || (row.usuario && String(row.usuario).toLowerCase() === 'pupdaniel');
-        const defaultFallback = isTeacherRow ? '1987' : '123';
-        const dbPass = (row.password || defaultFallback).trim();
-        if (dbPass === cleanPassword || (!row.password && cleanPassword === defaultFallback)) {
-          const newUser: User = {
-            id: String(row.id),
-            name: String(row.alumno),
-            username: row.usuario ? String(row.usuario) : cleanUsername,
-            password: dbPass,
-            role: isTeacherRow ? 'teacher' : ((row.role as any) || 'student'),
-            accountNumber: row.account_number || generateIBAN(),
-            balance: Number(row.saldo) || 0,
-            level: row.level ? (Number(row.level) as 1 | 2 | 3) : 1
-          };
-          const existingIdx = db.users.findIndex(u => u.id === newUser.id);
-          if (existingIdx >= 0) {
-            db.users[existingIdx] = newUser;
-          } else {
-            db.users.push(newUser);
+        for (const row of queryRes.rows) {
+          const isTeacherRow = row.role === 'teacher' || row.id === 'profesor-1' || (row.usuario && String(row.usuario).trim().toLowerCase() === 'pupdaniel');
+          const defaultFallback = isTeacherRow ? '1987' : '123';
+          const rawPass = typeof row.password === 'string' ? row.password.trim() : '';
+          const dbPass = rawPass || defaultFallback;
+          if (dbPass === cleanPassword || (!rawPass && cleanPassword === defaultFallback)) {
+            const newUser: User = {
+              id: String(row.id),
+              name: String(row.alumno),
+              username: row.usuario ? String(row.usuario).trim() : cleanUsername,
+              password: dbPass,
+              role: isTeacherRow ? 'teacher' : ((row.role as any) || 'student'),
+              accountNumber: row.account_number || generateIBAN(),
+              balance: Number(row.saldo) || 0,
+              level: row.level ? (Number(row.level) as 1 | 2 | 3) : 1
+            };
+            const existingIdx = db.users.findIndex(u => u.id === newUser.id);
+            if (existingIdx >= 0) {
+              db.users[existingIdx] = newUser;
+            } else {
+              db.users.push(newUser);
+            }
+            writeDb(db);
+            user = newUser;
+            break;
           }
-          writeDb(db);
-          user = newUser;
         }
       }
     } catch (sbErr) {
@@ -9151,7 +9324,7 @@ const loginHandler = async (req: express.Request, res: express.Response) => {
   }
 
   if (!user) {
-    console.log('[LOGIN] Failed: Credentials do not match any active user. Username tried:', cleanUsername);
+    console.log('[LOGIN] Rejected: Invalid credentials for username:', cleanUsername);
     return res.status(401).json({ error: 'Credenciales inválidas. Comprueba tu usuario y contraseña.' });
   }
 
@@ -10033,14 +10206,182 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
 app.delete('/api/users/:id', requireTeacher, handleDeleteUserRoute);
 app.delete('/users/:id', requireTeacher, handleDeleteUserRoute);
 
-// Create transfer between students
+// Teacher Bank Account IBAN Generator & Persistence (Phase 1)
+app.post('/api/teacher/iban/generate', requireTeacher, async (req, res) => {
+  try {
+    const existingNormalized = new Set<string>([PLACEHOLDER_TEACHER_IBAN]);
+    const db = readDb();
+    for (const u of db.users || []) {
+      const norm = normalizeIbanString(u.accountNumber);
+      if (norm) existingNormalized.add(norm);
+    }
+
+    if (dbPool) {
+      const rowsRes = await safeDbQuery(
+        `SELECT REPLACE(UPPER(COALESCE(account_number, '')), ' ', '') AS norm_iban FROM cuentas WHERE account_number IS NOT NULL`
+      );
+      if (rowsRes && rowsRes.rows) {
+        for (const r of rowsRes.rows) {
+          if (r.norm_iban) existingNormalized.add(String(r.norm_iban));
+        }
+      }
+    }
+
+    const generatedIban = generateValidSpanishIbanCandidate(existingNormalized);
+    return res.json({
+      success: true,
+      iban: generatedIban,
+      formattedIban: formatIbanGrouped(generatedIban),
+      isSimulationOnly: true,
+      message: 'IBAN español válido matemáticamente (ISO 13616) generado para la simulación. Confirma y guarda para aplicarlo.'
+    });
+  } catch (err: any) {
+    console.error('[Teacher Generate IBAN Error]:', err);
+    return res.status(500).json({ error: err?.message || 'Error al generar el IBAN del profesor.' });
+  }
+});
+
+app.put('/api/teacher/iban', requireTeacher, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser;
+  const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+
+  // Reject any attempt to alter a student or any account other than profesor-1
+  const rawTargetIds = [body.userId, body.targetUserId, body.id, body.studentId]
+    .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
+    .map(v => String(v).trim());
+  for (const tid of rawTargetIds) {
+    if (tid !== 'profesor-1' && tid !== authUser.id) {
+      return res.status(403).json({
+        error: 'Acceso denegado: esta operación solo permite modificar el IBAN del profesor (profesor-1) y no el de ningún alumno.'
+      });
+    }
+  }
+
+  const rawIban = body.iban ?? body.accountNumber;
+  const validation = validateIbanISO13616(rawIban, { requireSpain: true });
+  if (!validation.valid) {
+    return res.status(400).json({ error: validation.error || 'El IBAN introducido no es válido.' });
+  }
+
+  const normalizedIban = validation.normalized;
+  const teacherId = 'profesor-1';
+
+  try {
+    let updatedTeacherRecord: any = null;
+
+    if (dbPool) {
+      updatedTeacherRecord = await withPostgresTransaction(async (client) => {
+        // Serialize concurrent attempts to claim the same IBAN
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`teacher_iban:${normalizedIban}`]);
+
+        const teacherLockRes = await client.query(
+          `SELECT id, alumno, usuario, role, saldo, level, account_number
+           FROM cuentas
+           WHERE id = $1
+           FOR UPDATE`,
+          [teacherId]
+        );
+
+        if (teacherLockRes.rows.length === 0) {
+          const err: any = new Error('No se encontró la cuenta del profesor (profesor-1) en la base de datos.');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const dupRes = await client.query(
+          `SELECT id, alumno
+           FROM cuentas
+           WHERE REPLACE(UPPER(COALESCE(account_number, '')), ' ', '') = $1
+             AND id <> $2
+           LIMIT 1`,
+          [normalizedIban, teacherId]
+        );
+
+        if (dupRes.rows.length > 0) {
+          const err: any = new Error('Ese IBAN ya está asignado a otra cuenta de la simulación. Introduce o genera uno distinto.');
+          err.statusCode = 409;
+          throw err;
+        }
+
+        await client.query(
+          `UPDATE cuentas SET account_number = $1 WHERE id = $2`,
+          [normalizedIban, teacherId]
+        );
+
+        const row = teacherLockRes.rows[0];
+        return {
+          id: String(row.id),
+          name: String(row.alumno || 'Profesor de Contabilidad'),
+          username: String(row.usuario || 'pupdaniel'),
+          role: 'teacher',
+          balance: Number(row.saldo || 0),
+          level: Number(row.level || 1),
+          accountNumber: normalizedIban
+        };
+      });
+    }
+
+    const db = readDb();
+    if (!db.users) db.users = [];
+
+    // Check duplicate against in-memory users as safeguard (even when dbPool is inactive)
+    const memDuplicate = db.users.find(
+      u => u.id !== teacherId && normalizeIbanString(u.accountNumber) === normalizedIban
+    );
+    if (memDuplicate) {
+      return res.status(409).json({
+        error: 'Ese IBAN ya está asignado a otra cuenta de la simulación. Introduce o genera uno distinto.'
+      });
+    }
+
+    let teacherUser = db.users.find(u => u.id === teacherId || u.role === 'teacher');
+    if (teacherUser) {
+      teacherUser.accountNumber = normalizedIban;
+      if (updatedTeacherRecord) {
+        teacherUser.balance = updatedTeacherRecord.balance;
+        teacherUser.name = updatedTeacherRecord.name;
+      }
+    } else if (updatedTeacherRecord) {
+      teacherUser = {
+        ...updatedTeacherRecord,
+        password: '1987'
+      };
+      db.users.push(teacherUser!);
+    }
+
+    if (!db.systemLogs) db.systemLogs = [];
+    db.systemLogs.unshift({
+      id: generateId('log'),
+      action: 'UPDATE_TEACHER_IBAN',
+      details: `IBAN bancario del profesor (${teacherId}) actualizado a ${formatIbanGrouped(normalizedIban)}.`,
+      timestamp: new Date().toISOString()
+    });
+
+    writeDb(db);
+    globalCatalogCache.users = null;
+
+    return res.json({
+      success: true,
+      accountNumber: normalizedIban,
+      formattedIban: formatIbanGrouped(normalizedIban),
+      user: sanitizeUserRecord(teacherUser || updatedTeacherRecord, true)
+    });
+  } catch (err: any) {
+    console.error('[Teacher Update IBAN Error]:', err);
+    return res.status(err?.statusCode || 500).json({
+      error: err?.message || 'Error al guardar el IBAN del profesor.'
+    });
+  }
+});
+
+// Create transfer between students (or to teacher by validated IBAN)
 const handleTransferRoute = async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
 
-  const { senderId: rawSenderId, receiverId: rawReceiverId, amount, concept } = req.body;
+  const { senderId: rawSenderId, receiverId: rawReceiverId, receiverIban: rawReceiverIban, amount, concept } = req.body || {};
   const requestedSenderId = rawSenderId !== undefined && rawSenderId !== null ? String(rawSenderId).trim() : '';
 
   if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
@@ -10050,25 +10391,58 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
 
   // Derive sender identity strictly from the server-verified HMAC token (teacher retains administrative flexibility)
   const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id) : authUser.id;
-  const receiverId = rawReceiverId !== undefined && rawReceiverId !== null ? String(rawReceiverId).trim() : '';
+  const directReceiverId = rawReceiverId !== undefined && rawReceiverId !== null ? String(rawReceiverId).trim() : '';
+  const hasReceiverIban = rawReceiverIban !== undefined && rawReceiverIban !== null && String(rawReceiverIban).trim() !== '';
 
-  if (!senderId || !receiverId || !amount || isNaN(Number(amount)) || Number(amount) <= 0) {
+  let validatedReceiverIban = '';
+  if (!directReceiverId && hasReceiverIban) {
+    const ibanCheck = validateIbanISO13616(String(rawReceiverIban));
+    if (!ibanCheck.valid) {
+      return res.status(400).json({ error: ibanCheck.error || 'El IBAN destinatario no es válido conforme a ISO 13616.' });
+    }
+    validatedReceiverIban = ibanCheck.normalized;
+  }
+
+  if (!senderId || (!directReceiverId && !validatedReceiverIban) || !amount || isNaN(Number(amount)) || Number(amount) <= 0) {
     return res.status(400).json({ error: 'Datos de transferencia inválidos o cantidad menor/igual a cero' });
   }
 
-  if (senderId === receiverId) {
+  if (directReceiverId && senderId === directReceiverId) {
     return res.status(400).json({ error: 'No puedes hacerte una transferencia a ti mismo' });
   }
 
   const transferAmount = Number(Number(amount).toFixed(2));
   const transferConcept = concept && concept.trim() !== '' ? concept.trim() : 'Transferencia inmediata';
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `tx_${senderId}_${receiverId}_${transferAmount.toFixed(2)}_${transferConcept}_${Math.floor(Date.now() / 4000)}`;
+  const targetIdemToken = directReceiverId || validatedReceiverIban;
+  const idemKey = rawIdemKey || `tx_${senderId}_${targetIdemToken}_${transferAmount.toFixed(2)}_${transferConcept}_${Math.floor(Date.now() / 4000)}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       if (dbPool) {
         return await withPostgresTransaction(async (client) => {
+          let receiverId = directReceiverId;
+          if (!receiverId && validatedReceiverIban) {
+            const lookupRes = await client.query(
+              `SELECT id
+               FROM cuentas
+               WHERE REPLACE(UPPER(COALESCE(account_number, '')), ' ', '') = $1
+               LIMIT 1`,
+              [validatedReceiverIban]
+            );
+            if (lookupRes.rows.length === 0) {
+              const err: any = new Error('No se encontró ninguna cuenta bancaria activa con el IBAN introducido.');
+              err.statusCode = 404;
+              throw err;
+            }
+            receiverId = String(lookupRes.rows[0].id);
+            if (senderId === receiverId) {
+              const err: any = new Error('No puedes hacerte una transferencia a ti mismo');
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+
           // Lock sender and receiver in sorted alphabetical order to prevent deadlocks
           const sortedIds = [senderId, receiverId].sort();
           const lockRes = await client.query(
@@ -10087,6 +10461,16 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
           if (!receiverRow) {
             const err: any = new Error('Destinatario no encontrado en la base de datos');
             err.statusCode = 404;
+            throw err;
+          }
+
+          if (
+            authUser.role !== 'teacher' &&
+            receiverRow.id === 'profesor-1' &&
+            normalizeIbanString(receiverRow.account_number) === PLACEHOLDER_TEACHER_IBAN
+          ) {
+            const err: any = new Error('El profesor aún no ha configurado un IBAN válido para recibir transferencias.');
+            err.statusCode = 400;
             throw err;
           }
 
@@ -10174,7 +10558,9 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
         // Fallback in-memory
         const db = readDb();
         const sender = db.users.find(u => u.id === senderId);
-        const receiver = db.users.find(u => u.id === receiverId);
+        const receiver = directReceiverId
+          ? db.users.find(u => u.id === directReceiverId)
+          : db.users.find(u => normalizeIbanString(u.accountNumber) === validatedReceiverIban);
 
         if (!sender) {
           const err: any = new Error('Emisor no encontrado');
@@ -10182,8 +10568,22 @@ const handleTransferRoute = async (req: express.Request, res: express.Response) 
           throw err;
         }
         if (!receiver) {
-          const err: any = new Error('Destinatario no encontrado');
+          const err: any = new Error(validatedReceiverIban ? 'No se encontró ninguna cuenta bancaria activa con el IBAN introducido.' : 'Destinatario no encontrado');
           err.statusCode = 404;
+          throw err;
+        }
+        if (sender.id === receiver.id) {
+          const err: any = new Error('No puedes hacerte una transferencia a ti mismo');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (
+          authUser.role !== 'teacher' &&
+          receiver.id === 'profesor-1' &&
+          normalizeIbanString(receiver.accountNumber) === PLACEHOLDER_TEACHER_IBAN
+        ) {
+          const err: any = new Error('El profesor aún no ha configurado un IBAN válido para recibir transferencias.');
+          err.statusCode = 400;
           throw err;
         }
 
@@ -10360,7 +10760,7 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
          ORDER BY fecha DESC, id DESC`,
         [targetUserId]
       );
-      if (movsRes && movsRes.rows && movsRes.rows.length > 0) {
+      if (movsRes && Array.isArray(movsRes.rows)) {
         const mapped = movsRes.rows.map(r => ({
           id: String(r.id),
           amount: Number(r.importe),
@@ -10401,16 +10801,17 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
   const db = readDb();
   let user: any = (db.users || []).find(u => u.id === id);
   let movements: any[] = [];
+  let pgMovsLoaded = false;
 
   if (dbPool) {
     try {
-      const userRes = await safeDbQuery('SELECT id, alumno, role, saldo, level, account_number FROM cuentas WHERE id = $1', [id]);
+      const userRes = await safeDbQuery('SELECT id, alumno, usuario, role, saldo, level, account_number FROM cuentas WHERE id = $1', [id]);
       if (userRes && userRes.rows && userRes.rows.length > 0) {
         const uRow = userRes.rows[0];
         user = {
           id: String(uRow.id),
           name: String(uRow.alumno || 'Estudiante'),
-          username: String(uRow.alumno || id),
+          username: String(uRow.usuario || uRow.alumno || id),
           role: String(uRow.role || 'student') as any,
           balance: Number(uRow.saldo || 0),
           level: Number(uRow.level || 1),
@@ -10424,7 +10825,8 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
          ORDER BY fecha DESC, id DESC`,
         [id]
       );
-      if (movsRes && movsRes.rows) {
+      if (movsRes && Array.isArray(movsRes.rows)) {
+        pgMovsLoaded = true;
         movements = sortTransfersDesc(movsRes.rows.map(r => ({
           id: String(r.id),
           amount: Number(r.importe),
@@ -10449,7 +10851,7 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
     return res.status(404).json({ error: 'Cuenta no encontrada' });
   }
 
-  if (movements.length === 0) {
+  if (!pgMovsLoaded && movements.length === 0) {
     movements = sortTransfersDesc((db.transfers || []).filter(tx => tx.senderId === id || tx.receiverId === id).map(tx => ({
       ...tx,
       fecha: (tx as any).date || tx.timestamp,
@@ -10462,6 +10864,72 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
       ...sanitizeUserRecord(user, true),
       movements
     }
+  });
+});
+
+// Get ONLY the authenticated user's own IBAN (no client-chosen user ID, no extra banking fields)
+app.get('/api/account/my-iban', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const candidateManipulatedIds = [
+    req.query.userId,
+    req.query.studentId,
+    req.query.accountId,
+    req.query.id,
+    req.headers['x-student-id'],
+    req.headers['x-user-id']
+  ]
+    .map(v => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+
+  for (const requestedId of candidateManipulatedIds) {
+    if (requestedId !== authUser.id) {
+      console.warn(`[Security Alert IBAN] Usuario ${authUser.id} intentó consultar el IBAN de ${requestedId}`);
+      return res.status(403).json({
+        error: 'Acceso denegado: solo puedes consultar el IBAN de tu propia cuenta bancaria.'
+      });
+    }
+  }
+
+  let rawAccountNumber: unknown = '';
+  let foundAccount = false;
+
+  if (dbPool) {
+    try {
+      const qRes = await safeDbQuery(
+        `SELECT id, account_number FROM cuentas WHERE id = $1 LIMIT 1`,
+        [authUser.id]
+      );
+      if (qRes && qRes.rows && qRes.rows.length > 0) {
+        foundAccount = true;
+        rawAccountNumber = qRes.rows[0].account_number;
+      }
+    } catch (err) {
+      console.warn('[GET /api/account/my-iban PG Warning]:', err);
+    }
+  }
+
+  if (!foundAccount) {
+    const db = readDb();
+    const memUser = (db.users || []).find(u => u.id === authUser.id);
+    if (!memUser) {
+      return res.status(404).json({ error: 'Cuenta bancaria no encontrada.' });
+    }
+    rawAccountNumber = memUser.accountNumber;
+  }
+
+  const normalized = normalizeIbanString(rawAccountNumber);
+  const isUnassigned =
+    !normalized ||
+    normalized === PLACEHOLDER_TEACHER_IBAN ||
+    /^ES\d{2}0{16,}$/.test(normalized);
+
+  return res.json({
+    success: true,
+    iban: isUnassigned ? null : normalized
   });
 });
 
@@ -14308,13 +14776,15 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
             // Case A: Debtor has sufficient funds (o cliente institucional con solvencia garantizada)
             const newPayerBal = Number((effectivePayerBalance - amount).toFixed(2));
             await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPayerBal, lockedPayer.id]);
+            const resolvedPayerName = pn.issuerName || lockedPayer.alumno || 'Empresa libradora';
+            const resolvedBenName = lockedBeneficiary.alumno || pn.beneficiaryName || 'Empresa beneficiaria';
 
             if (isDiscountedNote) {
-              const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${lockedPayer.alumno || pn.issuerName}`;
+              const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName}`;
               const payTransfer: Transfer = {
                 id: txId,
                 senderId: lockedPayer.id,
-                senderName: lockedPayer.alumno || pn.issuerName,
+                senderName: resolvedPayerName,
                 senderAccount: lockedPayer.account_number || pn.bankIban || 'ES210001000299887700',
                 receiverId: 'corp-banco-central',
                 receiverName: 'Banco Central Mercantil (Liquidación de descuento)',
@@ -14327,7 +14797,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txId + '-out', lockedPayer.id, amount, nowIso, transferConcept, lockedPayer.id, lockedPayer.alumno || pn.issuerName, lockedPayer.account_number || pn.bankIban, 'corp-banco-central', 'Banco Central Mercantil (Liquidación de descuento)', 'ES210001000299887700']
+                [txId + '-out', lockedPayer.id, amount, nowIso, transferConcept, lockedPayer.id, resolvedPayerName, lockedPayer.account_number || pn.bankIban, 'corp-banco-central', 'Banco Central Mercantil (Liquidación de descuento)', 'ES210001000299887700']
               );
 
               pn.status = 'pagado';
@@ -14344,10 +14814,10 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
                 id: generateId('msg'),
                 chatId: msgRow.chat_id,
                 senderId: lockedPayer.id,
-                senderName: lockedPayer.alumno || pn.issuerName,
+                senderName: resolvedPayerName,
                 recipientId: lockedBeneficiary.id,
-                recipientName: lockedBeneficiary.alumno || pn.beneficiaryName,
-                content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${lockedPayer.alumno || pn.issuerName} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
+                recipientName: resolvedBenName,
+                content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${resolvedPayerName} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
                 timestamp: nowIso,
                 read: false,
                 type: 'text'
@@ -14362,7 +14832,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifBenId = generateId('notif');
               const notifBenTitle = 'Pagaré descontado atendido al vencimiento';
-              const notifBenMsg = `El deudor ${lockedPayer.alumno || pn.issuerName} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`;
+              const notifBenMsg = `El deudor ${resolvedPayerName} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14372,7 +14842,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifPayerId = generateId('notif');
               const notifPayerTitle = 'Cargo de pagaré al vencimiento';
-              const notifPayerMsg = `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} emitido a favor de ${lockedBeneficiary.alumno || pn.beneficiaryName}.`;
+              const notifPayerMsg = `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} emitido a favor de ${resolvedBenName}.`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14416,14 +14886,14 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               const newBeneficiaryBal = Number((currentBeneficiaryBalance + amount).toFixed(2));
               await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBeneficiaryBal, lockedBeneficiary.id]);
 
-              const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${lockedPayer.alumno || pn.issuerName} -> Beneficiario: ${lockedBeneficiary.alumno || pn.beneficiaryName}`;
+              const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName} -> Beneficiario: ${resolvedBenName}`;
               const collectionPayTransfer: Transfer = {
                 id: txId,
                 senderId: lockedPayer.id,
-                senderName: lockedPayer.alumno || pn.issuerName,
+                senderName: resolvedPayerName,
                 senderAccount: lockedPayer.account_number || pn.bankIban || 'ES210001000299887700',
                 receiverId: lockedBeneficiary.id,
-                receiverName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                receiverName: resolvedBenName,
                 receiverAccount: lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000',
                 amount: amount,
                 concept: transferConcept,
@@ -14433,13 +14903,13 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txId + '-out', lockedPayer.id, amount, nowIso, transferConcept, lockedPayer.id, lockedPayer.alumno || pn.issuerName, lockedPayer.account_number || pn.bankIban, lockedBeneficiary.id, lockedBeneficiary.alumno || pn.beneficiaryName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000']
+                [txId + '-out', lockedPayer.id, amount, nowIso, transferConcept, lockedPayer.id, resolvedPayerName, lockedPayer.account_number || pn.bankIban, lockedBeneficiary.id, resolvedBenName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000']
               );
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txId + '-in', lockedBeneficiary.id, amount, nowIso, transferConcept, lockedPayer.id, lockedPayer.alumno || pn.issuerName, lockedPayer.account_number || pn.bankIban, lockedBeneficiary.id, lockedBeneficiary.alumno || pn.beneficiaryName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000']
+                [txId + '-in', lockedBeneficiary.id, amount, nowIso, transferConcept, lockedPayer.id, resolvedPayerName, lockedPayer.account_number || pn.bankIban, lockedBeneficiary.id, resolvedBenName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000']
               );
 
               pn.status = 'pagado';
@@ -14457,10 +14927,10 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
                 id: generateId('msg'),
                 chatId: msgRow.chat_id,
                 senderId: lockedPayer.id,
-                senderName: lockedPayer.alumno || pn.issuerName,
+                senderName: resolvedPayerName,
                 recipientId: lockedBeneficiary.id,
-                recipientName: lockedBeneficiary.alumno || pn.beneficiaryName,
-                content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${lockedPayer.alumno || pn.issuerName}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${lockedBeneficiary.alumno || pn.beneficiaryName}).`,
+                recipientName: resolvedBenName,
+                content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${resolvedPayerName}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${resolvedBenName}).`,
                 timestamp: nowIso,
                 read: false,
                 type: 'text'
@@ -14475,7 +14945,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifBenId = generateId('notif');
               const notifBenTitle = 'Pagaré en gestión de cobro cobrado con éxito';
-              const notifBenMsg = `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${lockedPayer.alumno || pn.issuerName} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`;
+              const notifBenMsg = `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${resolvedPayerName} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14485,7 +14955,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifPayerId = generateId('notif');
               const notifPayerTitle = 'Cargo de pagaré al vencimiento (gestión de cobro)';
-              const notifPayerMsg = `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} presentado en gestión de cobro por ${lockedBeneficiary.alumno || pn.beneficiaryName}.`;
+              const notifPayerMsg = `El banco ha cargado en tu cuenta ${formatNumber(amount)} € correspondiente al vencimiento del pagaré oficial ${pn.promissoryNoteNumber} presentado en gestión de cobro por ${resolvedBenName}.`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14530,6 +15000,8 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
             }
           } else {
             // Case B: Debtor does NOT have sufficient funds -> Return unpaid
+            const resolvedPayerName = pn.issuerName || lockedPayer.alumno || 'Empresa libradora';
+            const resolvedBenName = lockedBeneficiary.alumno || pn.beneficiaryName || 'Empresa beneficiaria';
             if (isDiscountedNote) {
               const unpaidCommission = Number((amount * 0.01).toFixed(2));
               const totalDebitVendor = Number((amount + unpaidCommission).toFixed(2));
@@ -14540,13 +15012,13 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               const txNominalId = generateId('tx');
               const txFeeId = generateId('tx');
 
-              const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${lockedPayer.alumno || pn.issuerName}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
+              const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${resolvedPayerName}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
               const feeReturnConcept = `Comisión bancaria por devolución de pagaré descontado impagado ${pn.promissoryNoteNumber} (1% sobre ${formatNumber(amount)} €) - Falta de fondos del librador: -${formatNumber(unpaidCommission)} €`;
 
               const nominalReturnTransfer: Transfer = {
                 id: txNominalId,
                 senderId: lockedBeneficiary.id,
-                senderName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                senderName: resolvedBenName,
                 senderAccount: lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000',
                 receiverId: 'corp-banco-central',
                 receiverName: 'Banco Central Mercantil (Reintegro nominal de descuento impagado)',
@@ -14559,7 +15031,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               const feeReturnTransfer: Transfer = {
                 id: txFeeId,
                 senderId: lockedBeneficiary.id,
-                senderName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                senderName: resolvedBenName,
                 senderAccount: lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000',
                 receiverId: 'corp-banco-central',
                 receiverName: 'Banco Central Mercantil (Comisión de devolución de efectos)',
@@ -14572,13 +15044,13 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txNominalId + '-out', lockedBeneficiary.id, amount, nowIso, nominalReturnConcept, lockedBeneficiary.id, lockedBeneficiary.alumno || pn.beneficiaryName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Reintegro nominal de descuento impagado)', 'ES210001000299887700']
+                [txNominalId + '-out', lockedBeneficiary.id, amount, nowIso, nominalReturnConcept, lockedBeneficiary.id, resolvedBenName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Reintegro nominal de descuento impagado)', 'ES210001000299887700']
               );
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txFeeId + '-out', lockedBeneficiary.id, unpaidCommission, new Date(now.getTime() + 1000).toISOString(), feeReturnConcept, lockedBeneficiary.id, lockedBeneficiary.alumno || pn.beneficiaryName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Comisión de devolución de efectos)', 'ES210001000299887700']
+                [txFeeId + '-out', lockedBeneficiary.id, unpaidCommission, new Date(now.getTime() + 1000).toISOString(), feeReturnConcept, lockedBeneficiary.id, resolvedBenName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Comisión de devolución de efectos)', 'ES210001000299887700']
               );
 
               pn.status = 'impagado';
@@ -14600,10 +15072,10 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
                 id: generateId('msg'),
                 chatId: msgRow.chat_id,
                 senderId: lockedBeneficiary.id,
-                senderName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                senderName: resolvedBenName,
                 recipientId: lockedPayer.id,
-                recipientName: lockedPayer.alumno || pn.issuerName,
-                content: `❌ Pagaré descontado devuelto por impago: El librador ${lockedPayer.alumno || pn.issuerName} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${lockedBeneficiary.alumno || pn.beneficiaryName}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
+                recipientName: resolvedPayerName,
+                content: `❌ Pagaré descontado devuelto por impago: El librador ${resolvedPayerName} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${resolvedBenName}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
                 timestamp: nowIso,
                 read: false,
                 type: 'text'
@@ -14618,7 +15090,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifBenId = generateId('notif');
               const notifBenTitle = 'Pagaré descontado devuelto por impago (cargo de nominal + comisión)';
-              const notifBenMsg = `El deudor ${lockedPayer.alumno || pn.issuerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`;
+              const notifBenMsg = `El deudor ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14628,7 +15100,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifPayerId = generateId('notif');
               const notifPayerTitle = 'Pagaré devuelto impagado al tenedor';
-              const notifPayerMsg = `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${lockedBeneficiary.alumno || pn.beneficiaryName}, quien podrá iniciar acciones ejecutivas judiciales.`;
+              const notifPayerMsg = `No disponías de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco ha devuelto el efecto como impagado a ${resolvedBenName}, quien podrá iniciar acciones ejecutivas judiciales.`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14675,11 +15147,11 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBeneficiaryBal, lockedBeneficiary.id]);
 
-              const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${lockedPayer.alumno || pn.issuerName}) - Tarifa bancaria fija: -40,00 €`;
+              const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${resolvedPayerName}) - Tarifa bancaria fija: -40,00 €`;
               const returnTransfer: Transfer = {
                 id: txId,
                 senderId: lockedBeneficiary.id,
-                senderName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                senderName: resolvedBenName,
                 senderAccount: lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000',
                 receiverId: 'corp-banco-central',
                 receiverName: 'Banco Central Mercantil (Devolución de efectos en gestión de cobro)',
@@ -14692,7 +15164,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [txId + '-out', lockedBeneficiary.id, unpaidCommission, nowIso, returnConcept, lockedBeneficiary.id, lockedBeneficiary.alumno || pn.beneficiaryName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Devolución de efectos en gestión de cobro)', 'ES210001000299887700']
+                [txId + '-out', lockedBeneficiary.id, unpaidCommission, nowIso, returnConcept, lockedBeneficiary.id, resolvedBenName, lockedBeneficiary.account_number || 'ES00 0000 0000 0000 0000', 'corp-banco-central', 'Banco Central Mercantil (Devolución de efectos en gestión de cobro)', 'ES210001000299887700']
               );
 
               pn.status = 'impagado';
@@ -14710,10 +15182,10 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
                 id: generateId('msg'),
                 chatId: msgRow.chat_id,
                 senderId: lockedBeneficiary.id,
-                senderName: lockedBeneficiary.alumno || pn.beneficiaryName,
+                senderName: resolvedBenName,
                 recipientId: lockedPayer.id,
-                recipientName: lockedPayer.alumno || pn.issuerName,
-                content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${lockedPayer.alumno || pn.issuerName} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${lockedBeneficiary.alumno || pn.beneficiaryName}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
+                recipientName: resolvedPayerName,
+                content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${resolvedPayerName} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${resolvedBenName}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
                 timestamp: nowIso,
                 read: false,
                 type: 'text'
@@ -14728,7 +15200,7 @@ async function processDiscountedPromissoryNotesMaturityPG(db: DatabaseSchema, ta
 
               const notifBenId = generateId('notif');
               const notifBenTitle = 'Pagaré en gestión de cobro devuelto por impago';
-              const notifBenMsg = `El librador ${lockedPayer.alumno || pn.issuerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`;
+              const notifBenMsg = `El librador ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`;
               await client.query(
                 `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
                  VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
@@ -14899,13 +15371,14 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   // Case A: Debtor has sufficient funds (o cliente institucional con solvencia garantizada)
                   const newPayerBal = Number((effectivePayerBalance - amount).toFixed(2));
                   await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPayerBal, payerRow.id]);
+                  const resolvedPayerName = pn.issuerName || payer.name;
 
                   if (isDiscountedNote) {
-                    const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${payer.name}`;
+                    const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName}`;
                     const payTransfer: Transfer = {
                       id: txId,
                       senderId: payer.id,
-                      senderName: payer.name,
+                      senderName: resolvedPayerName,
                       senderAccount: payer.accountNumber || pn.bankIban,
                       receiverId: 'corp-banco-central',
                       receiverName: 'Banco Central Mercantil (Liquidación de descuento)',
@@ -14918,17 +15391,17 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                     await client.query(
                       `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                        VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                      [txId + '-out', payerRow.id, amount, nowIso, transferConcept, payer.id, payer.name, payer.accountNumber || pn.bankIban, 'corp-banco-central', 'Banco Central Mercantil (Liquidación de descuento)', 'ES210001000299887700']
+                      [txId + '-out', payerRow.id, amount, nowIso, transferConcept, payer.id, resolvedPayerName, payer.accountNumber || pn.bankIban, 'corp-banco-central', 'Banco Central Mercantil (Liquidación de descuento)', 'ES210001000299887700']
                     );
 
                     const successMaturityMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
                       senderId: payer.id,
-                      senderName: payer.name,
+                      senderName: resolvedPayerName,
                       recipientId: beneficiary.id,
                       recipientName: beneficiary.name,
-                      content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${payer.name} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
+                      content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${resolvedPayerName} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
                       timestamp: nowIso,
                       read: false,
                       type: 'text'
@@ -14952,7 +15425,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                         currentDb,
                         beneficiary.id,
                         'Pagaré descontado atendido al vencimiento',
-                        `El deudor ${payer.name} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
+                        `El deudor ${resolvedPayerName} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
                         'transfer_received',
                         txId
                       );
@@ -14977,11 +15450,11 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                     const newBeneficiaryBal = Number((currentBeneficiaryBalance + amount).toFixed(2));
                     await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBeneficiaryBal, beneficiaryRow.id]);
 
-                    const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${payer.name} -> Beneficiario: ${beneficiary.name}`;
+                    const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName} -> Beneficiario: ${beneficiary.name}`;
                     const collectionPayTransfer: Transfer = {
                       id: txId,
                       senderId: payer.id,
-                      senderName: payer.name,
+                      senderName: resolvedPayerName,
                       senderAccount: payer.accountNumber || pn.bankIban,
                       receiverId: beneficiary.id,
                       receiverName: beneficiary.name,
@@ -14994,23 +15467,23 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                     await client.query(
                       `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                        VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                      [txId + '-out', payerRow.id, amount, nowIso, transferConcept, payer.id, payer.name, payer.accountNumber || pn.bankIban, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000']
+                      [txId + '-out', payerRow.id, amount, nowIso, transferConcept, payer.id, resolvedPayerName, payer.accountNumber || pn.bankIban, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000']
                     );
 
                     await client.query(
                       `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                        VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                      [txId + '-in', beneficiaryRow.id, amount, nowIso, transferConcept, payer.id, payer.name, payer.accountNumber || pn.bankIban, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000']
+                      [txId + '-in', beneficiaryRow.id, amount, nowIso, transferConcept, payer.id, resolvedPayerName, payer.accountNumber || pn.bankIban, beneficiary.id, beneficiary.name, beneficiary.accountNumber || 'ES00 0000 0000 0000 0000']
                     );
 
                     const successCollectionMsg: MarketMessage = {
                       id: generateId('msg'),
                       chatId: msg.chatId,
                       senderId: payer.id,
-                      senderName: payer.name,
+                      senderName: resolvedPayerName,
                       recipientId: beneficiary.id,
                       recipientName: beneficiary.name,
-                      content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${payer.name}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${beneficiary.name}).`,
+                      content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${resolvedPayerName}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${beneficiary.name}).`,
                       timestamp: nowIso,
                       read: false,
                       type: 'text'
@@ -15038,7 +15511,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                         currentDb,
                         beneficiary.id,
                         'Pagaré en gestión de cobro cobrado con éxito',
-                        `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${payer.name} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
+                        `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${resolvedPayerName} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
                         'transfer_received',
                         txId
                       );
@@ -15062,6 +15535,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   }
                 } else {
                   // Case B: Debtor does NOT have sufficient funds -> Return unpaid
+                  const resolvedPayerName = pn.issuerName || payer.name;
                   if (isDiscountedNote) {
                     const unpaidCommission = Number((amount * 0.01).toFixed(2));
                     const totalDebitVendor = Number((amount + unpaidCommission).toFixed(2));
@@ -15072,7 +15546,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                     const txNominalId = generateId('tx');
                     const txFeeId = generateId('tx');
 
-                    const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${payer.name}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
+                    const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${resolvedPayerName}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
                     const feeReturnConcept = `Comisión bancaria por devolución de pagaré descontado impagado ${pn.promissoryNoteNumber} (1% sobre ${formatNumber(amount)} €) - Falta de fondos del librador: -${formatNumber(unpaidCommission)} €`;
 
                     const nominalReturnTransfer: Transfer = {
@@ -15119,8 +15593,8 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       senderId: beneficiary.id,
                       senderName: beneficiary.name,
                       recipientId: payer.id,
-                      recipientName: payer.name,
-                      content: `❌ Pagaré descontado devuelto por impago: El librador ${payer.name} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${beneficiary.name}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
+                      recipientName: resolvedPayerName,
+                      content: `❌ Pagaré descontado devuelto por impago: El librador ${resolvedPayerName} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${beneficiary.name}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
                       timestamp: nowIso,
                       read: false,
                       type: 'text'
@@ -15151,7 +15625,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                         currentDb,
                         beneficiary.id,
                         'Pagaré descontado devuelto por impago (cargo de nominal + comisión)',
-                        `El deudor ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                        `El deudor ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
                         'transfer_received',
                         txNominalId
                       );
@@ -15178,7 +15652,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
 
                     await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBeneficiaryBal, beneficiaryRow.id]);
 
-                    const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${payer.name}) - Tarifa bancaria fija: -40,00 €`;
+                    const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${resolvedPayerName}) - Tarifa bancaria fija: -40,00 €`;
                     const returnTransfer: Transfer = {
                       id: txId,
                       senderId: beneficiary.id,
@@ -15204,8 +15678,8 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                       senderId: beneficiary.id,
                       senderName: beneficiary.name,
                       recipientId: payer.id,
-                      recipientName: payer.name,
-                      content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${payer.name} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${beneficiary.name}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
+                      recipientName: resolvedPayerName,
+                      content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${resolvedPayerName} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${beneficiary.name}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
                       timestamp: nowIso,
                       read: false,
                       type: 'text'
@@ -15231,7 +15705,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                         currentDb,
                         beneficiary.id,
                         'Pagaré en gestión de cobro devuelto por impago',
-                        `El librador ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                        `El librador ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
                         'transfer_received',
                         txId
                       );
@@ -15271,6 +15745,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
               (pn.issuerLevel as any) === 'Profesor' ||
               (pn.issuerLevel as any) === 'teacher'
             );
+            const resolvedPayerName = pn.issuerName || payer.name;
 
             if (isTeacherPayer && (payer.balance || 0) < amount) {
               payer.balance = Number((amount + 50000).toFixed(2));
@@ -15281,11 +15756,11 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
               const txId = generateId('tx');
 
               if (isDiscountedNote) {
-                const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${payer.name}`;
+                const transferConcept = `Liquidación al vencimiento de pagaré descontado ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName}`;
                 const payTransfer: Transfer = {
                   id: txId,
                   senderId: payer.id,
-                  senderName: payer.name,
+                  senderName: resolvedPayerName,
                   senderAccount: payer.accountNumber || pn.bankIban,
                   receiverId: 'corp-banco-central',
                   receiverName: 'Banco Central Mercantil (Liquidación de descuento)',
@@ -15308,7 +15783,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   db,
                   beneficiary.id,
                   'Pagaré descontado atendido al vencimiento',
-                  `El deudor ${payer.name} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
+                  `El deudor ${resolvedPayerName} ha liquidado correctamente al vencimiento el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € que habías descontado. Operación concluida con éxito sin costes adicionales.`,
                   'transfer_received',
                   txId
                 );
@@ -15326,10 +15801,10 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   id: generateId('msg'),
                   chatId: msg.chatId,
                   senderId: payer.id,
-                  senderName: payer.name,
+                  senderName: resolvedPayerName,
                   recipientId: beneficiary.id,
                   recipientName: beneficiary.name,
-                  content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${payer.name} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
+                  content: `🏦 Pagaré descontado liquidado al vencimiento: El deudor ${resolvedPayerName} ha atendido el cargo del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco confirma la liquidación definitiva. No procede ningún cargo adicional para el vendedor acreedor.`,
                   timestamp: now.toISOString(),
                   read: false,
                   type: 'text'
@@ -15337,12 +15812,12 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                 db.marketMessages.push(successMaturityMsg);
               } else if (isCollectionNote) {
                 beneficiary.balance = Number((beneficiary.balance + amount).toFixed(2));
-                const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${payer.name} -> Beneficiario: ${beneficiary.name}`;
+                const transferConcept = `Cobro automático al vencimiento por gestión de cobro de pagaré ${pn.promissoryNoteNumber} - Librador: ${resolvedPayerName} -> Beneficiario: ${beneficiary.name}`;
 
                 const collectionPayTransfer: Transfer = {
                   id: txId,
                   senderId: payer.id,
-                  senderName: payer.name,
+                  senderName: resolvedPayerName,
                   senderAccount: payer.accountNumber || pn.bankIban,
                   receiverId: beneficiary.id,
                   receiverName: beneficiary.name,
@@ -15366,7 +15841,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   db,
                   beneficiary.id,
                   'Pagaré en gestión de cobro cobrado con éxito',
-                  `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${payer.name} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
+                  `El pagaré oficial ${pn.promissoryNoteNumber} emitido por ${resolvedPayerName} ha vencido hoy y el banco ha tramitado el cobro automático. Se han ingresado +${formatNumber(amount)} € en tu cuenta corriente sin necesidad de ninguna acción adicional.`,
                   'transfer_received',
                   txId
                 );
@@ -15384,10 +15859,10 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   id: generateId('msg'),
                   chatId: msg.chatId,
                   senderId: payer.id,
-                  senderName: payer.name,
+                  senderName: resolvedPayerName,
                   recipientId: beneficiary.id,
                   recipientName: beneficiary.name,
-                  content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${payer.name}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${beneficiary.name}).`,
+                  content: `🏛️ PAGARÉ EN GESTIÓN DE COBRO LIQUIDADO AUTOMÁTICAMENTE: El banco ha tramitado con éxito el cobro automático al vencimiento del pagaré ${pn.promissoryNoteNumber}. Se han cargado ${formatNumber(amount)} € en la cuenta del comprador deudor (${resolvedPayerName}) y se han abonado íntegramente +${formatNumber(amount)} € en la cuenta del vendedor acreedor (${beneficiary.name}).`,
                   timestamp: now.toISOString(),
                   read: false,
                   type: 'text'
@@ -15405,7 +15880,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                 const txNominalId = generateId('tx');
                 const txFeeId = generateId('tx');
 
-                const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${payer.name}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
+                const nominalReturnConcept = `Reintegro del nominal de pagaré descontado devuelto por impago ${pn.promissoryNoteNumber} (librador: ${resolvedPayerName}) - Devolución de anticipo bancario: -${formatNumber(amount)} €`;
                 const feeReturnConcept = `Comisión bancaria por devolución de pagaré descontado impagado ${pn.promissoryNoteNumber} (1% sobre ${formatNumber(amount)} €) - Falta de fondos del librador: -${formatNumber(unpaidCommission)} €`;
 
                 const nominalReturnTransfer: Transfer = {
@@ -15453,7 +15928,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   db,
                   beneficiary.id,
                   'Pagaré descontado devuelto por impago (cargo de nominal + comisión)',
-                  `El deudor ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                  `El deudor ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). Al haber sido descontado anticipadamente, el banco ha adeudado en tu cuenta: 1) Reintegro del nominal adelantado: -${formatNumber(amount)} €; 2) Comisión de devolución (1%): -${formatNumber(unpaidCommission)} €. Total cargado: -${formatNumber(totalDebitVendor)} €. Puedes presentar demanda ejecutiva en el Juzgado (Portal Judicial).`,
                   'transfer_received',
                   txNominalId
                 );
@@ -15473,8 +15948,8 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   senderId: beneficiary.id,
                   senderName: beneficiary.name,
                   recipientId: payer.id,
-                  recipientName: payer.name,
-                  content: `❌ Pagaré descontado devuelto por impago: El librador ${payer.name} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${beneficiary.name}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
+                  recipientName: resolvedPayerName,
+                  content: `❌ Pagaré descontado devuelto por impago: El librador ${resolvedPayerName} no disponía de fondos suficientes para atender el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su vencimiento. Al haber sido descontado previamente, el banco ha cargado en la cuenta del vendedor acreedor (${beneficiary.name}):\n• Reintegro del nominal anticipado: -${formatNumber(amount)} €\n• Comisión bancaria por devolución (1%): -${formatNumber(unpaidCommission)} €\n• Total adeudado: -${formatNumber(totalDebitVendor)} €\nEl efecto queda en estado de impago con plena fuerza ejecutiva cambiaria.`,
                   timestamp: now.toISOString(),
                   read: false,
                   type: 'text'
@@ -15483,7 +15958,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
               } else if (isCollectionNote) {
                 const unpaidCommission = 40.00;
                 beneficiary.balance = Number((beneficiary.balance - unpaidCommission).toFixed(2));
-                const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${payer.name}) - Tarifa bancaria fija: -40,00 €`;
+                const returnConcept = `Comisión por devolución de pagaré impagado en gestión de cobro ${pn.promissoryNoteNumber} por falta de fondos del librador (${resolvedPayerName}) - Tarifa bancaria fija: -40,00 €`;
 
                 const returnTransfer: Transfer = {
                   id: txId,
@@ -15512,7 +15987,7 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   db,
                   beneficiary.id,
                   'Pagaré en gestión de cobro devuelto por impago',
-                  `El librador ${payer.name} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
+                  `El librador ${resolvedPayerName} no disponía de saldo para atender el pagaré ${pn.promissoryNoteNumber} (${formatNumber(amount)} €). El banco te lo ha devuelto como IMPAGADO con un cargo de 40,00 € por comisión de devolución. Puedes interponer demanda ejecutiva en el Juzgado (Portal Judicial).`,
                   'transfer_received',
                   txId
                 );
@@ -15532,8 +16007,8 @@ async function processDiscountedPromissoryNotesMaturity(db: DatabaseSchema, targ
                   senderId: beneficiary.id,
                   senderName: beneficiary.name,
                   recipientId: payer.id,
-                  recipientName: payer.name,
-                  content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${payer.name} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${beneficiary.name}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
+                  recipientName: resolvedPayerName,
+                  content: `❌ PAGARÉ EN GESTIÓN DE COBRO DEVUELTO POR IMPAGO: El deudor ${resolvedPayerName} no disponía de saldo suficiente para atender el vencimiento del pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €. El banco ha devuelto el pagaré al vendedor acreedor (${beneficiary.name}) como IMPAGADO con un cargo de 40,00 € en concepto de comisión por efecto devuelto. El pagaré conserva plena fuerza ejecutiva cambiaria para su reclamación judicial.`,
                   timestamp: now.toISOString(),
                   read: false,
                   type: 'text'
@@ -37403,6 +37878,26 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
   res.json({ success: true, message: msg });
 });
 
+function validateTeacherCommercialName(
+  rawValue: unknown,
+  fieldLabel: string = 'nombre comercial / razón social'
+): { ok: true; value: string; error?: undefined } | { ok: false; value?: undefined; error: string } {
+  if (typeof rawValue !== 'string') {
+    return { ok: false, error: `El ${fieldLabel} es obligatorio para el profesor y debe ser un texto válido.` };
+  }
+  if (/[\u0000-\u001F\u007F]/.test(rawValue)) {
+    return { ok: false, error: `El ${fieldLabel} contiene caracteres de control no permitidos.` };
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return { ok: false, error: `El ${fieldLabel} es obligatorio y no puede estar vacío.` };
+  }
+  if (trimmed.length > 120) {
+    return { ok: false, error: `El ${fieldLabel} no puede superar los 120 caracteres.` };
+  }
+  return { ok: true, value: trimmed };
+}
+
 app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
@@ -37411,6 +37906,8 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
   const {
     senderId: rawSenderId,
     recipientId: rawRecipientId,
+    issuerName: rawIssuerName,
+    sellerName: rawSellerName,
     concept,
     items: rawItems,
     discountAmount: rawDiscount,
@@ -37430,6 +37927,16 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     return res.status(400).json({ error: 'Emisor y receptor requeridos.' });
   }
 
+  let customTeacherSellerName: string | null = null;
+  if (authUser.role === 'teacher') {
+    const candidateName = rawIssuerName !== undefined ? rawIssuerName : rawSellerName;
+    const check = validateTeacherCommercialName(candidateName, 'nombre comercial / razón social emisora');
+    if (!check.ok) {
+      return res.status(400).json({ error: check.error });
+    }
+    customTeacherSellerName = check.value;
+  }
+
   const db = readDb();
   let sender: any = await resolveMarketUserRecord(db, String(senderId));
   let recipient: any = await resolveMarketUserRecord(db, String(recipientId));
@@ -37444,6 +37951,12 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       error: contactCheck.reason || 'No está permitido contactar ni emitir facturas por mensajería con este usuario.'
     });
   }
+
+  // Solo el profesor puede personalizar libremente el nombre comercial por factura;
+  // para alumnos se fuerza siempre su razón social oficial (ignorando cualquier valor enviado).
+  const effectiveSellerName = (authUser.role === 'teacher' && customTeacherSellerName)
+    ? customTeacherSellerName
+    : sender.name;
 
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
   if (!db.marketMessages) db.marketMessages = [];
@@ -37524,6 +38037,8 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       linkedOrder.status = 'facturado';
       linkedOrder.invoiceNumber = finalInvoiceNum;
       linkedOrder.invoicedAt = finalInvoicedAt;
+      linkedOrder.sellerId = linkedOrder.sellerId || senderId;
+      linkedOrder.sellerName = effectiveSellerName;
       linkedOrder.sellerLevel = sender.level || linkedOrder.sellerLevel || 1;
       linkedOrder.buyerLevel = recipient.level || linkedOrder.buyerLevel || 1;
       linkedOrder.deliveryAddress = linkedOrder.deliveryAddress || 'Dirección comercial registrada';
@@ -37551,7 +38066,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         subtotal: i.subtotal,
         totalCost: i.subtotal
       }));
-      syncRawMaterialOrderToSupabase(linkedOrder).catch(e => console.error(e));
+      await syncRawMaterialOrderToSupabase(linkedOrder).catch(e => console.error(e));
     }
   }
 
@@ -37564,7 +38079,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       studentId: recipientId,
       studentName: recipient.name,
       sellerId: senderId,
-      sellerName: sender.name,
+      sellerName: effectiveSellerName,
       sellerLevel: sender.level || 1,
       buyerLevel: recipient.level || 1,
       announcementId: 'manual_invoice',
@@ -37617,7 +38132,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     id: generateId('msg'),
     chatId: [senderId, recipientId].sort().join('_'),
     senderId,
-    senderName: sender.name,
+    senderName: effectiveSellerName,
     recipientId,
     recipientName: recipient.name,
     content: msgContent,
@@ -37648,7 +38163,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       totalAmount,
       issuedAt: finalOrderInvoicedAt,
       sellerId: senderId,
-      sellerName: sender.name,
+      sellerName: effectiveSellerName,
       sellerLevel: sender.level || 1,
       buyerId: recipientId,
       buyerName: recipient.name,
@@ -37673,7 +38188,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     db,
     recipientId,
     'Nueva factura recibida en chat',
-    `${sender.name} te ha enviado la factura oficial ${finalOrderInvoiceNum} por un importe total de ${totalAmount.toFixed(2)} € en mensajería directa.`,
+    `${effectiveSellerName} te ha enviado la factura oficial ${finalOrderInvoiceNum} por un importe total de ${totalAmount.toFixed(2)} € en mensajería directa.`,
     'order_approved',
     linkedOrder.id
   );
@@ -37696,6 +38211,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
   const {
     senderId: rawSenderId,
     recipientId,
+    issuerName: rawIssuerName,
     amount: rawAmount,
     dueDate: rawDueDate,
     issuePlace: rawIssuePlace,
@@ -37720,9 +38236,18 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
     return res.status(403).json({ error: 'Acceso denegado: no puedes firmar ni emitir pagarés en nombre de otra empresa.' });
   }
 
-  const senderId = authUser.role === 'teacher' ? requestedSenderId : authUser.id;
+  const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
   if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Emisor (firmante/comprador) y receptor (tomador/vendedor) requeridos.' });
+  }
+
+  let customTeacherIssuerName: string | null = null;
+  if (authUser.role === 'teacher') {
+    const check = validateTeacherCommercialName(rawIssuerName, 'nombre comercial / razón social del librador');
+    if (!check.ok) {
+      return res.status(400).json({ error: check.error });
+    }
+    customTeacherIssuerName = check.value;
   }
 
   const amount = Number(rawAmount);
@@ -37850,6 +38375,11 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         const recipientNif = String(rawBeneficiaryNif || (recipientUser.id?.startsWith('user-') ? recipientUser.id : `user-${recipientUser.id}`)).trim();
         const senderAddress = (senderUser as any).address || 'Domicilio social registrado, Madrid';
 
+        // Solo el profesor puede personalizar el nombre comercial del librador por documento
+        const effectiveIssuerName = (authUser.role === 'teacher' && customTeacherIssuerName)
+          ? customTeacherIssuerName
+          : senderUser.alumno;
+
         const promissoryId = req.body.promissoryId || generateId('pn');
         const signatureHash = `FIRM-DIGITAL-CAMBIARIA-ART94-${Math.random().toString(36).substring(2, 10).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
         const messageId = req.body.messageId || generateId('msg');
@@ -37896,7 +38426,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
             beneficiaryNifCif: recipientNif,
             beneficiaryLevel: recipientUser.level || 1,
             issuerId: senderUser.id,
-            issuerName: senderUser.alumno,
+            issuerName: effectiveIssuerName,
             issuerNifCif: senderNif,
             issuerAddress: senderAddress,
             issuerLevel: senderUser.level || 1,
@@ -37907,7 +38437,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
             status: 'pendiente'
           };
 
-          const currentMsgContent = `📑 PAGARÉ FIRMADO: ${candidateNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} en favor de ${recipientUser.alumno} (Librador: ${senderUser.alumno}). Pago manual por transferencia.`;
+          const currentMsgContent = `📑 PAGARÉ FIRMADO: ${candidateNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} en favor de ${recipientUser.alumno} (Librador: ${effectiveIssuerName}). Pago manual por transferencia.`;
 
           await client.query('SAVEPOINT sp_insert_promissory');
           try {
@@ -37918,7 +38448,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
                 messageId,
                 chatId,
                 senderUser.id,
-                senderUser.alumno,
+                effectiveIssuerName,
                 recipientUser.id,
                 recipientUser.alumno,
                 currentMsgContent,
@@ -37953,7 +38483,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         // 3. Notificación atómica en PostgreSQL
         const notifId = generateId('notif');
         const notifTitle = 'Nuevo pagaré cambiario recibido';
-        const notifMessage = `${senderUser.alumno} ha firmado y emitido a tu favor el pagaré cambiario oficial ${finalPromissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} (pago directo por transferencia al vencimiento).`;
+        const notifMessage = `${effectiveIssuerName} ha firmado y emitido a tu favor el pagaré cambiario oficial ${finalPromissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} (pago directo por transferencia al vencimiento).`;
 
         await client.query(
           `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
@@ -37973,7 +38503,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
           id: messageId,
           chatId,
           senderId: senderUser.id,
-          senderName: senderUser.alumno,
+          senderName: effectiveIssuerName,
           recipientId: recipientUser.id,
           recipientName: recipientUser.alumno,
           content: finalMsgContent,
@@ -38041,9 +38571,13 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
       const recipientNif = String(rawBeneficiaryNif || (recipient.id?.startsWith('user-') ? recipient.id : `user-${recipient.id}`)).trim();
       const senderAddress = (sender as any).address || 'Domicilio social registrado, Madrid';
 
+      const effectiveIssuerName = (authUser.role === 'teacher' && customTeacherIssuerName)
+        ? customTeacherIssuerName
+        : sender.name;
+
       const promissoryId = req.body.promissoryId || generateId('pn');
       const signatureHash = `FIRM-DIGITAL-CAMBIARIA-ART94-${Math.random().toString(36).substring(2, 10).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
-      const msgContent = `📑 PAGARÉ FIRMADO: ${promissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} en favor de ${recipient.name} (Librador: ${sender.name}). Pago manual por transferencia.`;
+      const msgContent = `📑 PAGARÉ FIRMADO: ${promissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} en favor de ${recipient.name} (Librador: ${effectiveIssuerName}). Pago manual por transferencia.`;
 
       const promissoryData: PromissoryNoteData = {
         id: promissoryId,
@@ -38060,7 +38594,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         beneficiaryNifCif: recipientNif,
         beneficiaryLevel: recipient.level || 1,
         issuerId: sender.id,
-        issuerName: sender.name,
+        issuerName: effectiveIssuerName,
         issuerNifCif: senderNif,
         issuerAddress: senderAddress,
         issuerLevel: sender.level || 1,
@@ -38075,7 +38609,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         id: req.body.messageId || generateId('msg'),
         chatId: [senderId, recipientId].sort().join('_'),
         senderId,
-        senderName: sender.name,
+        senderName: effectiveIssuerName,
         recipientId,
         recipientName: recipient.name,
         content: msgContent,
@@ -38091,7 +38625,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         db,
         recipientId,
         'Nuevo pagaré cambiario recibido',
-        `${sender.name} ha firmado y emitido a tu favor el pagaré cambiario oficial ${promissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} (pago directo por transferencia al vencimiento).`,
+        `${effectiveIssuerName} ha firmado y emitido a tu favor el pagaré cambiario oficial ${promissoryNum} por ${formatNumber(amount)} € con vencimiento el ${new Date(formattedDueDate).toLocaleDateString('es-ES')} (pago directo por transferencia al vencimiento).`,
         'transfer_received',
         promissoryId
       );
@@ -38286,7 +38820,7 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
 
         const beneficiaryRow = benRes.rows[0];
 
-        // Resolver pagador (librador) para descripciones y notificaciones
+        // Resolver pagador (librador) para descripciones y notificaciones (priorizando pn.issuerName personalizado)
         let payerName = pn.issuerName || 'Empresa libradora';
         const payerRes = await client.query(
           `SELECT id, alumno, usuario, account_number
@@ -38295,7 +38829,7 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
            LIMIT 1`,
           [pn.issuerId, pn.issuerName]
         );
-        if (payerRes && payerRes.rows.length > 0) {
+        if (!pn.issuerName && payerRes && payerRes.rows.length > 0) {
           payerName = payerRes.rows[0].alumno || payerName;
         }
 
@@ -38632,14 +39166,15 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
       pn.discountNetReceived = netAmount;
       pn.discountTransferId = txId;
 
+      const payerDisplayName = pn.issuerName || payer.name;
       const discountMsg: MarketMessage = {
         id: generateId('msg'),
         chatId: msg.chatId,
         senderId: beneficiary.id,
         senderName: beneficiary.name,
         recipientId: payer.id,
-        recipientName: payer.name,
-        content: `🏦 Pagaré descontado en banco: El acreedor vendedor ${beneficiary.name} ha anticipado el cobro del pagaré oficial ${pn.promissoryNoteNumber} en su entidad financiera.\n• Importe nominal: ${formatNumber(amount)} €\n• Descuento financiero (6,00% nominal anual, ${daysRemaining} días hasta vencimiento): -${formatNumber(discountInterest)} €\n• Comisión de descuento (0,50% sobre nominal): -${formatNumber(discountCommission)} €\n• Líquido ingresado en cuenta: ${formatNumber(netAmount)} €.\nAl vencimiento (${new Date(pn.dueDate).toLocaleDateString('es-ES')}), el banco cargará el importe íntegro (${formatNumber(amount)} €) en la cuenta del comprador deudor (${payer.name}).`,
+        recipientName: payerDisplayName,
+        content: `🏦 Pagaré descontado en banco: El acreedor vendedor ${beneficiary.name} ha anticipado el cobro del pagaré oficial ${pn.promissoryNoteNumber} en su entidad financiera.\n• Importe nominal: ${formatNumber(amount)} €\n• Descuento financiero (6,00% nominal anual, ${daysRemaining} días hasta vencimiento): -${formatNumber(discountInterest)} €\n• Comisión de descuento (0,50% sobre nominal): -${formatNumber(discountCommission)} €\n• Líquido ingresado en cuenta: ${formatNumber(netAmount)} €.\nAl vencimiento (${new Date(pn.dueDate).toLocaleDateString('es-ES')}), el banco cargará el importe íntegro (${formatNumber(amount)} €) en la cuenta del comprador deudor (${payerDisplayName}).`,
         timestamp: nowIso,
         read: false,
         type: 'text'
@@ -38863,7 +39398,7 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
 
         const beneficiaryRow = benRes.rows[0];
 
-        // Resolver pagador (librador) para descripciones y notificaciones
+        // Resolver pagador (librador) para descripciones y notificaciones (priorizando pn.issuerName personalizado)
         let payerName = pn.issuerName || 'Empresa libradora';
         const payerRes = await client.query(
           `SELECT id, alumno, usuario, account_number
@@ -38873,7 +39408,9 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
           [pn.issuerId, pn.issuerName]
         );
         if (payerRes && payerRes.rows.length > 0) {
-          payerName = payerRes.rows[0].alumno || payerName;
+          if (!pn.issuerName) {
+            payerName = payerRes.rows[0].alumno || payerName;
+          }
         } else {
           const currentDb = readDb();
           const payerInDb = (currentDb.users || []).find(u => u.id === pn.issuerId || u.name?.toLowerCase() === pn.issuerName?.toLowerCase());
@@ -39184,13 +39721,14 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
       pn.collectionCommission = commission;
       pn.collectionTransferId = txId;
 
+      const payerDisplayName = pn.issuerName || payer.name;
       const collectionMsg: MarketMessage = {
         id: generateId('msg'),
         chatId: msg.chatId,
         senderId: beneficiary.id,
         senderName: beneficiary.name,
         recipientId: payer.id,
-        recipientName: payer.name,
+        recipientName: payerDisplayName,
         content: `🏛️ Pagaré en gestión de cobro: El vendedor acreedor (${beneficiary.name}) ha entregado el pagaré oficial ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € a su banco en gestión de cobro (comisión abonada: ${formatNumber(commission)} €). El banco tramitará e ingresará automáticamente el nominal en cuenta al llegar su vencimiento (${new Date(pn.dueDate).toLocaleDateString('es-ES')}) sin necesidad de pulsar cobrar.`,
         timestamp: nowIso,
         read: false,
@@ -39486,6 +40024,8 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
           effectivePayerBalance = guaranteedFunds;
         }
 
+        const payerDisplayName = pn.issuerName || payerRow.alumno || 'Empresa libradora';
+
         // PASO 7A: Caso de fondos insuficientes en la cuenta del librador (solo para alumnos libradores; el profesor/cliente comercial cuenta con fondos garantizados)
         if (!isTeacherPayer && effectivePayerBalance < amount) {
           const impagadoUpdate = {
@@ -39502,7 +40042,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
           );
 
           const protestMsgId = generateId('msg');
-          const protestContent = `❌ Pagaré impagado por falta de fondos: El tomador ${beneficiaryRow.alumno} ha presentado al cobro bancario el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €, pero la cuenta del librador (${payerRow.alumno}) no dispone de saldo suficiente (${formatCurrency(currentPayerBalance)} disponibles). El efecto queda en estado de impago con fuerza ejecutiva.`;
+          const protestContent = `❌ Pagaré impagado por falta de fondos: El tomador ${beneficiaryRow.alumno} ha presentado al cobro bancario el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} €, pero la cuenta del librador (${payerDisplayName}) no dispone de saldo suficiente (${formatCurrency(currentPayerBalance)} disponibles). El efecto queda en estado de impago con fuerza ejecutiva.`;
 
           await client.query(
             `INSERT INTO market_messages (id, chat_id, sender_id, sender_name, recipient_id, recipient_name, content, timestamp, read, type)
@@ -39513,7 +40053,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
               beneficiaryRow.id,
               beneficiaryRow.alumno,
               payerRow.id,
-              payerRow.alumno,
+              payerDisplayName,
               protestContent,
               nowIso
             ]
@@ -39530,7 +40070,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
               notifBenId,
               beneficiaryRow.id,
               'Pagaré impagado por falta de fondos',
-              `El pagaré ${pn.promissoryNoteNumber} de ${formatNumber(amount)} € emitido por ${payerRow.alumno} ha resultado impagado por saldo insuficiente.`,
+              `El pagaré ${pn.promissoryNoteNumber} de ${formatNumber(amount)} € emitido por ${payerDisplayName} ha resultado impagado por saldo insuficiente.`,
               nowIso,
               pn.id || messageId
             ]
@@ -39572,7 +40112,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
             senderId: beneficiaryRow.id,
             senderName: beneficiaryRow.alumno,
             recipientId: payerRow.id,
-            recipientName: payerRow.alumno,
+            recipientName: payerDisplayName,
             content: protestContent,
             timestamp: nowIso,
             read: false,
@@ -39582,7 +40122,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
           return {
             success: false,
             isImpagado: true,
-            error: `Pagaré impagado: El comprador (${payerRow.alumno}) no dispone de saldo suficiente (${formatCurrency(currentPayerBalance)}) en su cuenta bancaria.`,
+            error: `Pagaré impagado: El comprador (${payerDisplayName}) no dispone de saldo suficiente (${formatCurrency(currentPayerBalance)}) en su cuenta bancaria.`,
             updatedMessage,
             _meta: {
               protestChatMsg,
@@ -39606,7 +40146,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
         const newTransfer: Transfer = {
           id: txId,
           senderId: payerRow.id,
-          senderName: payerRow.alumno,
+          senderName: payerDisplayName,
           senderAccount: payerRow.account_number || pn.bankIban || 'ES00 0000 0000 0000 0000',
           receiverId: beneficiaryRow.id,
           receiverName: beneficiaryRow.alumno,
@@ -39626,7 +40166,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
             nowIso,
             transferConcept,
             payerRow.id,
-            payerRow.alumno,
+            payerDisplayName,
             payerRow.account_number || pn.bankIban || 'ES00 0000 0000 0000 0000',
             beneficiaryRow.id,
             beneficiaryRow.alumno,
@@ -39644,7 +40184,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
             nowIso,
             transferConcept,
             payerRow.id,
-            payerRow.alumno,
+            payerDisplayName,
             payerRow.account_number || pn.bankIban || 'ES00 0000 0000 0000 0000',
             beneficiaryRow.id,
             beneficiaryRow.alumno,
@@ -39679,7 +40219,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
             beneficiaryRow.id,
             beneficiaryRow.alumno,
             payerRow.id,
-            payerRow.alumno,
+            payerDisplayName,
             successContent,
             nowIso
           ]
@@ -39696,7 +40236,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
             notifBenId,
             beneficiaryRow.id,
             'Pagaré cobrado exitosamente',
-            `Has cobrado en el banco el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € de ${payerRow.alumno}. Saldo abonado en tu cuenta.`,
+            `Has cobrado en el banco el pagaré ${pn.promissoryNoteNumber} por ${formatNumber(amount)} € de ${payerDisplayName}. Saldo abonado en tu cuenta.`,
             nowIso,
             txId
           ]
@@ -39738,7 +40278,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
           senderId: beneficiaryRow.id,
           senderName: beneficiaryRow.alumno,
           recipientId: payerRow.id,
-          recipientName: payerRow.alumno,
+          recipientName: payerDisplayName,
           content: successContent,
           timestamp: nowIso,
           read: false,
@@ -39884,7 +40424,7 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
         return {
           success: false,
           isImpagado: true,
-          error: `Pagaré impagado: El comprador (${payer.name}) no dispone de saldo suficiente (${formatCurrency(payer.balance || 0)}) en su cuenta bancaria.`,
+          error: `Pagaré impagado: El comprador (${pn.issuerName || payer.name}) no dispone de saldo suficiente (${formatCurrency(payer.balance || 0)}) en su cuenta bancaria.`,
           updatedMessage: msg
         };
       }
