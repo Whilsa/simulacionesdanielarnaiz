@@ -29288,6 +29288,69 @@ function ensureTransportInvoicesForTransfers(db: any) {
   return changed;
 }
 
+const RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS = `
+  id, alumno_id, alumno_nombre, announcement_id, materia_tipo, materia_titulo,
+  cantidad, peso_unitario_kg, peso_total_kg, precio_base, importe_iva,
+  coste_transporte, importe_total, necesita_transporte, direccion_entrega,
+  vehiculo_recogida_id, estado, fecha_pedido, fecha_aprobado,
+  fecha_estimada_entrega, fecha_entrega, shipped_at, invoiced_at,
+  invoice_number, items, seller_id, seller_name, seller_level, buyer_level,
+  discount_percentage, insurance_fee, transport_method, last_turn_user_id,
+  inventory_credited, destination_nave_id, rejection_reason
+`;
+
+function mapRawMaterialOrderListRowFromPg(row: any): RawMaterialOrder {
+  const isFacturadoState = String(row.estado) === 'facturado' || Boolean(row.invoice_number);
+  const rawInvoicedAt = row.invoiced_at
+    ? new Date(row.invoiced_at).toISOString()
+    : (isFacturadoState
+        ? (row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : undefined)
+        : undefined);
+  const hasManualItems = Boolean(row.items && typeof row.items === 'string' && (row.items.includes('manual_invoice') || row.items.includes('manual_item')));
+  const isDirectMessageInvoice = row.announcement_id === 'manual_invoice' || String(row.announcement_id).startsWith('manual') || hasManualItems;
+  return {
+    id: String(row.id),
+    studentId: String(row.alumno_id),
+    studentName: String(row.alumno_nombre),
+    announcementId: String(row.announcement_id),
+    materialType: String(row.materia_tipo) as any,
+    materialTitle: String(row.materia_titulo),
+    quantity: Number(row.cantidad),
+    unitWeightKg: Number(row.peso_unitario_kg),
+    totalKg: Number(row.peso_total_kg),
+    basePrice: Number(row.precio_base),
+    ivaAmount: Number(row.importe_iva),
+    transportCost: Number(row.coste_transporte),
+    totalAmount: Number(row.importe_total),
+    needsTransport: Boolean(row.necesita_transporte),
+    deliveryAddress: String(row.direccion_entrega || ''),
+    pickupVehicleId: row.vehiculo_recogida_id ? String(row.vehiculo_recogida_id) : undefined,
+    status: String(row.estado) as any,
+    requestedAt: row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : (row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : (row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : '2026-09-01T00:00:00.000Z')),
+    approvedAt: row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : undefined,
+    shippedAt: row.shipped_at ? new Date(row.shipped_at).toISOString() : undefined,
+    estimatedDeliveryAt: row.fecha_estimada_entrega ? new Date(row.fecha_estimada_entrega).toISOString() : undefined,
+    deliveredAt: row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : undefined,
+    invoicedAt: rawInvoicedAt,
+    invoiceNumber: row.invoice_number ? String(row.invoice_number) : (rawInvoicedAt && isFacturadoState ? `FACT-2026-${String(row.id).slice(-4)}` : undefined),
+    items: row.items ? (typeof row.items === 'string' ? JSON.parse(row.items) : row.items) : undefined,
+    sellerId: row.seller_id ? String(row.seller_id) : undefined,
+    sellerName: row.seller_name ? String(row.seller_name) : undefined,
+    sellerLevel: row.seller_level === 'official' ? 'official' : (row.seller_level ? Number(row.seller_level) : undefined),
+    buyerLevel: row.buyer_level ? Number(row.buyer_level) : undefined,
+    discountPercentage: row.discount_percentage ? Number(row.discount_percentage) : 0,
+    insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
+    transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
+    lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
+    inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
+    destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined,
+    rejectionReason: row.rejection_reason ? String(row.rejection_reason) : undefined,
+    isDirectMessageInvoice,
+    isChatInvoice: isDirectMessageInvoice,
+    source: isDirectMessageInvoice ? 'chat' : undefined
+  };
+}
+
 app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
@@ -29304,76 +29367,80 @@ app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'Acceso denegado: solo puedes consultar tus propios pedidos comerciales.' });
     }
   }
-  const db = readDb();
+
   if (dbPool) {
     try {
-      const resRawOrders = await safeDbQuery('SELECT * FROM materias_primas_pedidos ORDER BY fecha_pedido DESC');
-      if (resRawOrders && resRawOrders.rows && resRawOrders.rows.length > 0) {
-        db.rawMaterialOrders = resRawOrders.rows.map((row: any) => {
-          const isFacturadoState = String(row.estado) === 'facturado' || Boolean(row.invoice_number);
-          const rawInvoicedAt = row.invoiced_at
-            ? new Date(row.invoiced_at).toISOString()
-            : (isFacturadoState
-                ? (row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : undefined)
-                : undefined);
-          const hasManualItems = Boolean(row.items && typeof row.items === 'string' && (row.items.includes('manual_invoice') || row.items.includes('manual_item')));
-          const isDirectMessageInvoice = row.announcement_id === 'manual_invoice' || String(row.announcement_id).startsWith('manual') || hasManualItems;
-          return {
-            id: String(row.id),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre),
-            announcementId: String(row.announcement_id),
-            materialType: String(row.materia_tipo) as any,
-            materialTitle: String(row.materia_titulo),
-            quantity: Number(row.cantidad),
-            unitWeightKg: Number(row.peso_unitario_kg),
-            totalKg: Number(row.peso_total_kg),
-            basePrice: Number(row.precio_base),
-            ivaAmount: Number(row.importe_iva),
-            transportCost: Number(row.coste_transporte),
-            totalAmount: Number(row.importe_total),
-            needsTransport: Boolean(row.necesita_transporte),
-            deliveryAddress: String(row.direccion_entrega || ''),
-            pickupVehicleId: row.vehiculo_recogida_id ? String(row.vehiculo_recogida_id) : undefined,
-            status: String(row.estado) as any,
-            requestedAt: row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : (row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : (row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : '2026-09-01T00:00:00.000Z')),
-            approvedAt: row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : undefined,
-            shippedAt: row.shipped_at ? new Date(row.shipped_at).toISOString() : undefined,
-            estimatedDeliveryAt: row.fecha_estimada_entrega ? new Date(row.fecha_estimada_entrega).toISOString() : undefined,
-            deliveredAt: row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : undefined,
-            invoicedAt: rawInvoicedAt,
-            invoiceNumber: row.invoice_number ? String(row.invoice_number) : (rawInvoicedAt && isFacturadoState ? `FACT-2026-${String(row.id).slice(-4)}` : undefined),
-            items: row.items ? (typeof row.items === 'string' ? JSON.parse(row.items) : row.items) : undefined,
-            sellerId: row.seller_id ? String(row.seller_id) : undefined,
-            sellerName: row.seller_name ? String(row.seller_name) : undefined,
-            sellerLevel: row.seller_level === 'official' ? 'official' : (row.seller_level ? Number(row.seller_level) : undefined),
-            buyerLevel: row.buyer_level ? Number(row.buyer_level) : undefined,
-            discountPercentage: row.discount_percentage ? Number(row.discount_percentage) : 0,
-            insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
-            transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
-            lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-            negotiationHistory: row.negotiation_history ? (typeof row.negotiation_history === 'string' ? JSON.parse(row.negotiation_history) : row.negotiation_history) : undefined,
-            inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
-            destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined,
-            isDirectMessageInvoice,
-            isChatInvoice: isDirectMessageInvoice,
-            source: isDirectMessageInvoice ? 'chat' : undefined
-          };
-        });
+      let resRawOrders: any = null;
+      if (authUser.role !== 'teacher') {
+        const studentLookup = await safeDbQuery(
+          `SELECT id FROM cuentas WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student' LIMIT 1`,
+          [authUser.id]
+        );
+        const canonicalId = studentLookup?.rows?.[0]?.id ? String(studentLookup.rows[0].id).trim() : '';
+        const allowedStudentIds = Array.from(new Set([authUser.id, canonicalId].filter(Boolean)));
+        resRawOrders = await safeDbQuery(
+          `SELECT ${RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS}
+           FROM materias_primas_pedidos
+           WHERE alumno_id = ANY($1::text[]) OR seller_id = ANY($1::text[])
+           ORDER BY fecha_pedido DESC`,
+          [allowedStudentIds]
+        );
+      } else if (wantsAll) {
+        resRawOrders = await safeDbQuery(
+          `SELECT ${RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS}
+           FROM materias_primas_pedidos
+           ORDER BY fecha_pedido DESC`
+        );
+      } else if (!requestedStudentId || requestedStudentId === 'profesor-1') {
+        resRawOrders = await safeDbQuery(
+          `SELECT ${RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS}
+           FROM materias_primas_pedidos
+           WHERE alumno_id = 'profesor-1'
+              OR seller_id IN ('profesor-1', 'proveedor-materia-prima')
+              OR seller_id IS NULL
+              OR seller_id = ''
+           ORDER BY fecha_pedido DESC`
+        );
+      } else {
+        const targetLookup = await safeDbQuery(
+          `SELECT id FROM cuentas WHERE id = $1 OR LOWER(usuario) = LOWER($1) LIMIT 1`,
+          [requestedStudentId]
+        );
+        const canonicalTargetId = targetLookup?.rows?.[0]?.id ? String(targetLookup.rows[0].id).trim() : '';
+        const targetIds = Array.from(new Set([requestedStudentId, canonicalTargetId].filter(Boolean)));
+        resRawOrders = await safeDbQuery(
+          `SELECT ${RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS}
+           FROM materias_primas_pedidos
+           WHERE alumno_id = ANY($1::text[]) OR seller_id = ANY($1::text[])
+           ORDER BY fecha_pedido DESC`,
+          [targetIds]
+        );
+      }
+
+      if (resRawOrders && Array.isArray(resRawOrders.rows)) {
+        const orders = resRawOrders.rows.map(mapRawMaterialOrderListRowFromPg);
+        orders.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+        return res.json({ success: true, orders: orders.map(stripOrderNegotiationHistory) });
       }
     } catch (e) {
       console.warn('[Supabase Real-Time Read Warning for Raw Material Orders]:', e);
     }
   }
 
+  const db = readDb();
   // GET is strictly read-only: no synthetic mutations or background sync side-effects
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
 
   let orders = db.rawMaterialOrders;
   if (authUser.role !== 'teacher') {
+    const uname = String(authUser.username || '').trim().toLowerCase();
+    const memStudent = (db.users || []).find(
+      u => (u.id === authUser.id || (uname !== '' && u.username?.toLowerCase() === uname)) && u.role === 'student'
+    );
+    const allowedIds = new Set([authUser.id, memStudent?.id].filter(Boolean).map(v => String(v)));
     orders = orders.filter(o =>
-      o.studentId === authUser.id ||
-      o.sellerId === authUser.id
+      allowedIds.has(String(o.studentId || '')) ||
+      (o.sellerId ? allowedIds.has(String(o.sellerId)) : false)
     );
   } else if (wantsAll) {
     // Return all orders without P2P filtering (teacher only)
@@ -40069,6 +40136,101 @@ function addBusinessDays(startDate: Date, days: number): Date {
   return curDate;
 }
 
+function stripCourtAttachmentDataUrl(att: any): CourtAttachment {
+  if (!att || typeof att !== 'object') return att;
+  const { dataUrl: _omittedDataUrl, ...meta } = att;
+  return meta as CourtAttachment;
+}
+
+function stripCourtLawsuitAttachments(lawsuit: CourtLawsuit): CourtLawsuit {
+  return {
+    ...lawsuit,
+    attachments: Array.isArray(lawsuit.attachments)
+      ? lawsuit.attachments.map(stripCourtAttachmentDataUrl)
+      : lawsuit.attachments,
+    defendantAnswerAttachments: Array.isArray(lawsuit.defendantAnswerAttachments)
+      ? lawsuit.defendantAnswerAttachments.map(stripCourtAttachmentDataUrl)
+      : lawsuit.defendantAnswerAttachments
+  };
+}
+
+function buildCourtAttachmentMetadataSqlProjection(columnName: 'archivos_adjuntos' | 'contestacion_adjuntos'): string {
+  return `CASE
+    WHEN jsonb_typeof(${columnName}) = 'array' THEN (
+      SELECT COALESCE(
+        jsonb_agg(
+          CASE
+            WHEN jsonb_typeof(t.elem) = 'object' THEN t.elem - 'dataUrl'
+            ELSE t.elem
+          END
+          ORDER BY t.ord
+        ),
+        '[]'::jsonb
+      )
+      FROM jsonb_array_elements(${columnName}) WITH ORDINALITY AS t(elem, ord)
+    )
+    ELSE ${columnName}
+  END AS ${columnName}`;
+}
+
+const COURT_LAWSUIT_LIST_SQL_COLUMNS = [
+  'id',
+  'numero_autos',
+  'juzgado',
+  'tipo',
+  'subtipo',
+  'demandante_id',
+  'demandante_nombre',
+  'demandante_nif',
+  'demandante_iban',
+  'demandado_id',
+  'demandado_nombre',
+  'demandado_nif',
+  'demandado_iban',
+  'cuantia_reclamada',
+  'intereses_costas',
+  'cuantia_total',
+  'fecha_contrato',
+  'descripcion_bienes',
+  'hechos',
+  'fundamentos_derecho',
+  'petitum',
+  'resumen_prueba',
+  buildCourtAttachmentMetadataSqlProjection('archivos_adjuntos'),
+  'pedido_relacionado_id',
+  'pagare_numero',
+  'pagare_id',
+  'pagare_vencimiento',
+  'pagare_datos',
+  'estado',
+  'fecha_creacion',
+  'fecha_actualizacion',
+  'fecha_admision',
+  'notas_admision',
+  'fecha_resolucion',
+  'notas_resolucion',
+  'comentarios_juez',
+  'transferencia_ejecucion_id',
+  'minuta_abogado',
+  'minuta_iva',
+  'minuta_total',
+  'minuta_factura_num',
+  'embargo_fecha',
+  'embargo_importe',
+  'embargo_transfer_id',
+  'embargo_notas',
+  'contestacion_realizada',
+  'contestacion_fecha',
+  'contestacion_tipo',
+  'contestacion_hechos',
+  buildCourtAttachmentMetadataSqlProjection('contestacion_adjuntos'),
+  'plazo_limite_contestacion',
+  'minuta_demandado_base',
+  'minuta_demandado_iva',
+  'minuta_demandado_total',
+  'minuta_demandado_factura_num'
+].join(', ');
+
 // Get all lawsuits for a user (or all if teacher/judge; PostgreSQL as source of truth when configured)
 app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
@@ -40090,11 +40252,11 @@ app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
     try {
       if (authUser.role === 'teacher') {
         if (!requestedUserId) {
-          const allRes = await safeDbQuery(`SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
+          const allRes = await safeDbQuery(`SELECT ${COURT_LAWSUIT_LIST_SQL_COLUMNS} FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
           if (!allRes || !Array.isArray(allRes.rows)) {
             return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
           }
-          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg) });
+          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg).map(stripCourtLawsuitAttachments) });
         }
 
         const userLookup = await safeDbQuery(
@@ -40124,32 +40286,32 @@ app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
         }
 
         if (isJudgeTarget) {
-          const allRes = await safeDbQuery(`SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
+          const allRes = await safeDbQuery(`SELECT ${COURT_LAWSUIT_LIST_SQL_COLUMNS} FROM demandas_judiciales ORDER BY fecha_creacion DESC`);
           if (!allRes || !Array.isArray(allRes.rows)) {
             return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
           }
-          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg) });
+          return res.json({ success: true, lawsuits: allRes.rows.map(mapCourtLawsuitRowFromPg).map(stripCourtLawsuitAttachments) });
         }
 
         const canonicalTargetId = String(targetRow.id);
         const targetRes = await safeDbQuery(
-          `SELECT * FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
+          `SELECT ${COURT_LAWSUIT_LIST_SQL_COLUMNS} FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
           [canonicalTargetId]
         );
         if (!targetRes || !Array.isArray(targetRes.rows)) {
           return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
         }
-        return res.json({ success: true, lawsuits: targetRes.rows.map(mapCourtLawsuitRowFromPg) });
+        return res.json({ success: true, lawsuits: targetRes.rows.map(mapCourtLawsuitRowFromPg).map(stripCourtLawsuitAttachments) });
       }
 
       const studentLawsuitsRes = await safeDbQuery(
-        `SELECT * FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
+        `SELECT ${COURT_LAWSUIT_LIST_SQL_COLUMNS} FROM demandas_judiciales WHERE demandante_id = $1 OR demandado_id = $1 ORDER BY fecha_creacion DESC`,
         [authUser.id]
       );
       if (!studentLawsuitsRes || !Array.isArray(studentLawsuitsRes.rows)) {
         return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
       }
-      return res.json({ success: true, lawsuits: studentLawsuitsRes.rows.map(mapCourtLawsuitRowFromPg) });
+      return res.json({ success: true, lawsuits: studentLawsuitsRes.rows.map(mapCourtLawsuitRowFromPg).map(stripCourtLawsuitAttachments) });
     } catch (err) {
       console.error('[GET /api/court/lawsuits PG Error]:', err);
       return res.status(503).json({ error: 'Error al consultar los expedientes judiciales en la base de datos.' });
@@ -40161,7 +40323,7 @@ app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
 
   if (authUser.role === 'teacher') {
     if (!requestedUserId) {
-      return res.json({ success: true, lawsuits: allLawsuits });
+      return res.json({ success: true, lawsuits: allLawsuits.map(stripCourtLawsuitAttachments) });
     }
 
     const user = (db.users || []).find(u => u.id === requestedUserId || u.username?.toLowerCase() === requestedUserId.toLowerCase());
@@ -40184,21 +40346,146 @@ app.get('/api/court/lawsuits', requireAuth, async (req, res) => {
     }
 
     if (isJudgeTarget) {
-      return res.json({ success: true, lawsuits: allLawsuits });
+      return res.json({ success: true, lawsuits: allLawsuits.map(stripCourtLawsuitAttachments) });
     }
 
     const canonicalTargetId = user ? user.id : requestedUserId;
     const targetLawsuits = allLawsuits.filter(
       l => l.plaintiffId === canonicalTargetId || l.defendantId === canonicalTargetId
     );
-    return res.json({ success: true, lawsuits: targetLawsuits });
+    return res.json({ success: true, lawsuits: targetLawsuits.map(stripCourtLawsuitAttachments) });
   }
 
   const userLawsuits = allLawsuits.filter(
     l => l.plaintiffId === authUser.id || l.defendantId === authUser.id
   );
 
-  return res.json({ success: true, lawsuits: userLawsuits });
+  return res.json({ success: true, lawsuits: userLawsuits.map(stripCourtLawsuitAttachments) });
+});
+
+// Get full Base64 attachments for a specific lawsuit on demand (strictly read-only, same authorization as GET /api/court/lawsuits)
+app.get('/api/court/lawsuits/:id/attachments', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const lawsuitId = String(req.params.id || '').trim();
+  if (!lawsuitId) {
+    return res.status(400).json({ error: 'El identificador del procedimiento judicial es requerido.' });
+  }
+
+  const requestedUserId = String(req.query.userId || req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedUserId &&
+    requestedUserId !== authUser.id &&
+    (!authUser.username || requestedUserId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los documentos de otro usuario.' });
+  }
+
+  const canAccessLawsuit = async (plaintiffId?: string, defendantId?: string): Promise<boolean> => {
+    if (authUser.role === 'teacher') {
+      return true;
+    }
+    const pId = String(plaintiffId || '').trim();
+    const dId = String(defendantId || '').trim();
+    const allowedIds = new Set<string>([authUser.id]);
+
+    if (pId === authUser.id || dId === authUser.id) {
+      return true;
+    }
+
+    if (dbPool) {
+      try {
+        const studentRes = await safeDbQuery(
+          `SELECT id FROM cuentas WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student' LIMIT 1`,
+          [authUser.id]
+        );
+        const sRow = studentRes?.rows?.[0];
+        if (sRow?.id) {
+          allowedIds.add(String(sRow.id).trim());
+        }
+      } catch (lookupErr) {
+        console.warn('[GET /api/court/lawsuits/:id/attachments] Error verificando permisos en cuentas:', lookupErr);
+      }
+    } else {
+      const memDb = readDb();
+      const uname = String(authUser.username || '').trim().toLowerCase();
+      const memUser = (memDb.users || []).find(
+        u => (u.id === authUser.id || (uname !== '' && u.username?.toLowerCase() === uname)) && u.role === 'student'
+      );
+      if (memUser?.id) {
+        allowedIds.add(String(memUser.id).trim());
+      }
+    }
+
+    return (pId !== '' && allowedIds.has(pId)) || (dId !== '' && allowedIds.has(dId));
+  };
+
+  if (dbPool) {
+    try {
+      const pgRes = await safeDbQuery(
+        `SELECT id, demandante_id, demandado_id, archivos_adjuntos, contestacion_adjuntos
+         FROM demandas_judiciales
+         WHERE id = $1
+         LIMIT 1`,
+        [lawsuitId]
+      );
+      if (!pgRes || !Array.isArray(pgRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los documentos del expediente judicial en la base de datos.' });
+      }
+      const row = pgRes.rows[0];
+      if (!row) {
+        return res.status(404).json({ error: 'Procedimiento judicial no encontrado.' });
+      }
+
+      const authorized = await canAccessLawsuit(row.demandante_id, row.demandado_id);
+      if (!authorized) {
+        return res.status(403).json({
+          error: 'Acceso denegado: no tienes permiso para consultar los documentos de este expediente judicial.'
+        });
+      }
+
+      const atts = safeParseJsonField<any[]>(row.archivos_adjuntos, []);
+      const defAtts = row.contestacion_adjuntos
+        ? safeParseJsonField<any[]>(row.contestacion_adjuntos, undefined as any)
+        : undefined;
+
+      return res.json({
+        success: true,
+        lawsuitId: String(row.id),
+        attachments: Array.isArray(atts) ? atts : [],
+        defendantAnswerAttachments: Array.isArray(defAtts) ? defAtts : undefined
+      });
+    } catch (pgErr) {
+      console.error('[GET /api/court/lawsuits/:id/attachments PG Error]:', pgErr);
+      return res.status(503).json({ error: 'Error al consultar los documentos del expediente judicial en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  const memLawsuit = (db.courtLawsuits || []).find(l => l.id === lawsuitId);
+  if (!memLawsuit) {
+    return res.status(404).json({ error: 'Procedimiento judicial no encontrado.' });
+  }
+
+  const authorized = await canAccessLawsuit(memLawsuit.plaintiffId, memLawsuit.defendantId);
+  if (!authorized) {
+    return res.status(403).json({
+      error: 'Acceso denegado: no tienes permiso para consultar los documentos de este expediente judicial.'
+    });
+  }
+
+  return res.json({
+    success: true,
+    lawsuitId: memLawsuit.id,
+    attachments: Array.isArray(memLawsuit.attachments) ? memLawsuit.attachments : [],
+    defendantAnswerAttachments: Array.isArray(memLawsuit.defendantAnswerAttachments)
+      ? memLawsuit.defendantAnswerAttachments
+      : undefined
+  });
 });
 
 // Get unpaid/overdue promissory notes for a user to make cambiario claim easy

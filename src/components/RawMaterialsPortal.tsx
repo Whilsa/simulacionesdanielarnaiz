@@ -30,6 +30,11 @@ import {
   setCachedOrderNegotiationHistory
 } from '../lib/orderNegotiationHistory.js';
 import {
+  applyCompanyProfileFormat,
+  renderCompanyProfileDescription,
+  type CompanyProfileFormatTag
+} from '../lib/companyProfileFormat.js';
+import {
   Package,
   Layers,
   Truck,
@@ -80,7 +85,11 @@ import {
   ArrowUpRight,
   User as UserIcon,
   TrendingDown,
-  Megaphone
+  Megaphone,
+  Bold,
+  Italic,
+  Underline,
+  Eye
 } from 'lucide-react';
 
 interface RawMaterialsPortalProps {
@@ -470,6 +479,8 @@ export default function RawMaterialsPortal({
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [profileDescription, setProfileDescription] = useState('');
+  const [showProfileDescriptionPreview, setShowProfileDescriptionPreview] = useState(false);
+  const profileTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [profileLogoPreviewUrl, setProfileLogoPreviewUrl] = useState('');
   const [profileExternalLogoUrl, setProfileExternalLogoUrl] = useState('');
   const [profileLogoAction, setProfileLogoAction] = useState<'keep' | 'replace' | 'clear'>('keep');
@@ -677,6 +688,7 @@ export default function RawMaterialsPortal({
     const myProfile = companyProfiles.find(p => p.studentId === currentUser.id);
     const currentLogo = myProfile?.logoUrl || '';
     setProfileDescription(myProfile?.description || '');
+    setShowProfileDescriptionPreview(false);
     setProfileLogoPreviewUrl(currentLogo);
     setProfileExternalLogoUrl(
       currentLogo && !isInternalSignedLogoUrl(currentLogo) && !/^data:/i.test(currentLogo)
@@ -687,6 +699,25 @@ export default function RawMaterialsPortal({
     setProfileLogoNewValue('');
     setProfileLogoError(null);
     setIsProfileModalOpen(true);
+  };
+
+  const handleApplyProfileFormat = (tag: CompanyProfileFormatTag) => {
+    const textarea = profileTextareaRef.current;
+    const start = textarea ? textarea.selectionStart ?? profileDescription.length : profileDescription.length;
+    const end = textarea ? textarea.selectionEnd ?? profileDescription.length : profileDescription.length;
+    const formatted = applyCompanyProfileFormat(profileDescription, start, end, tag);
+    setProfileDescription(formatted.value);
+
+    requestAnimationFrame(() => {
+      const el = profileTextareaRef.current;
+      if (!el) return;
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+      el.setSelectionRange(formatted.selectionStart, formatted.selectionEnd);
+    });
   };
 
   const handleSaveCompanyProfile = async () => {
@@ -4034,9 +4065,11 @@ export default function RawMaterialsPortal({
                       </div>
 
                       {/* Description */}
-                      <p className="text-xs text-slate-300 bg-slate-950/60 p-3 rounded-xl border border-slate-800/80 leading-relaxed line-clamp-3 min-h-[64px]">
-                        {p.description || 'Esta empresa aún no ha personalizado su descripción comercial.'}
-                      </p>
+                      <div className="text-xs text-slate-300 bg-slate-950/60 p-3 rounded-xl border border-slate-800/80 leading-relaxed min-h-[84px] max-h-[196px] overflow-y-auto whitespace-pre-wrap break-words [scrollbar-width:thin] [scrollbar-color:rgb(71_85_105)_transparent]">
+                        {p.description && p.description.trim()
+                          ? renderCompanyProfileDescription(p.description)
+                          : 'Esta empresa aún no ha personalizado su descripción comercial.'}
+                      </div>
                     </div>
 
                     {/* Action Button */}
@@ -6885,7 +6918,7 @@ export default function RawMaterialsPortal({
       {/* Company Profile Publishing Modal */}
       {isProfileModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 max-w-lg w-full p-6 rounded-2xl shadow-2xl space-y-5 animate-in fade-in zoom-in-95">
+          <div className="bg-slate-900 border border-slate-800 max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 rounded-2xl shadow-2xl space-y-5 animate-in fade-in zoom-in-95">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <Building2 className="w-5 h-5 text-indigo-400" />
@@ -6914,17 +6947,95 @@ export default function RawMaterialsPortal({
               </div>
 
               {/* Description & Business Info */}
-              <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Información y descripción de la empresa
-                </label>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-bold text-slate-300">
+                    Información y descripción de la empresa
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileDescriptionPreview(prev => !prev)}
+                    className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-1 rounded-lg border transition-colors ${
+                      showProfileDescriptionPreview
+                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                        : 'bg-slate-950 text-slate-400 hover:text-slate-200 border-slate-800'
+                    }`}
+                    title="Mostrar u ocultar cómo se verá la descripción en el mercado"
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>{showProfileDescriptionPreview ? 'Ocultar vista previa' : 'Vista previa'}</span>
+                  </button>
+                </div>
+
+                {/* Compact Formatting Toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/90 border border-slate-800 rounded-xl px-2.5 py-1.5">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleApplyProfileFormat('b')}
+                      aria-label="Aplicar negrita"
+                      title="Negrita (Ctrl+B)"
+                      className="inline-flex items-center justify-center w-8 h-7 rounded-lg bg-slate-900 hover:bg-indigo-600/25 text-slate-200 hover:text-white border border-slate-700/80 hover:border-indigo-500/50 transition-colors"
+                    >
+                      <Bold className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleApplyProfileFormat('i')}
+                      aria-label="Aplicar cursiva"
+                      title="Cursiva (Ctrl+I)"
+                      className="inline-flex items-center justify-center w-8 h-7 rounded-lg bg-slate-900 hover:bg-indigo-600/25 text-slate-200 hover:text-white border border-slate-700/80 hover:border-indigo-500/50 transition-colors"
+                    >
+                      <Italic className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleApplyProfileFormat('u')}
+                      aria-label="Aplicar subrayado"
+                      title="Subrayado (Ctrl+U)"
+                      className="inline-flex items-center justify-center w-8 h-7 rounded-lg bg-slate-900 hover:bg-indigo-600/25 text-slate-200 hover:text-white border border-slate-700/80 hover:border-indigo-500/50 transition-colors"
+                    >
+                      <Underline className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    Selecciona texto y elige estilo · Respeta saltos de línea
+                  </span>
+                </div>
+
                 <textarea
-                  rows={4}
+                  ref={profileTextareaRef}
+                  rows={5}
                   value={profileDescription}
                   onChange={(e) => setProfileDescription(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+                      const k = e.key.toLowerCase();
+                      if (k === 'b' || k === 'i' || k === 'u') {
+                        e.preventDefault();
+                        handleApplyProfileFormat(k as CompanyProfileFormatTag);
+                      }
+                    }
+                  }}
                   placeholder="Describe la actividad de tu empresa, productos disponibles en tu catálogo, capacidad de suministro y condiciones comerciales para tus clientes..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 leading-relaxed resize-y"
                 />
+
+                {showProfileDescriptionPreview && (
+                  <div className="space-y-1">
+                    <span className="block text-[10px] font-semibold uppercase tracking-wider text-indigo-400">
+                      Vista previa en el mercado
+                    </span>
+                    <div className="text-xs text-slate-300 bg-slate-950/60 p-3 rounded-xl border border-indigo-500/30 leading-relaxed min-h-[84px] max-h-[196px] overflow-y-auto whitespace-pre-wrap break-words [scrollbar-width:thin] [scrollbar-color:rgb(71_85_105)_transparent]">
+                      {profileDescription && profileDescription.trim()
+                        ? renderCompanyProfileDescription(profileDescription)
+                        : 'Esta empresa aún no ha personalizado su descripción comercial.'}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Logo Upload & URL */}

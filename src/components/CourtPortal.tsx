@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, PromissoryNoteData, CourtAttachment } from '../types.js';
 import { 
   Scale, Gavel, ShieldAlert, FileText, CheckCircle2, Clock, AlertTriangle, 
@@ -51,6 +51,39 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
 
   // Selected lawsuit for document modal
   const [selectedLawsuitForView, setSelectedLawsuitForView] = useState<CourtLawsuit | null>(null);
+
+  // On-demand attachment loading state (strictly in-memory for the active component session)
+  const [loadedAttachmentsById, setLoadedAttachmentsById] = useState<
+    Record<string, { attachments: CourtAttachment[]; defendantAnswerAttachments?: CourtAttachment[] }>
+  >({});
+  const [loadingAttachmentIds, setLoadingAttachmentIds] = useState<Record<string, boolean>>({});
+  const [attachmentErrorsById, setAttachmentErrorsById] = useState<Record<string, string | null>>({});
+  const loadedAttachmentsRef = useRef<
+    Record<string, { attachments: CourtAttachment[]; defendantAnswerAttachments?: CourtAttachment[] }>
+  >({});
+  const inflightAttachmentsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const openExpedienteIdsRef = useRef<Set<string>>(new Set());
+  const activeUserIdRef = useRef<string>(currentUser.id);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeUserIdRef.current = currentUser.id;
+    loadedAttachmentsRef.current = {};
+    inflightAttachmentsRef.current.clear();
+    openExpedienteIdsRef.current.clear();
+    setLoadedAttachmentsById({});
+    setLoadingAttachmentIds({});
+    setAttachmentErrorsById({});
+    setSelectedLawsuitForView(null);
+    setRulingLawsuit(null);
+  }, [currentUser.id]);
 
   // Filter for expediente list
   const [filterType, setFilterType] = useState<'all' | 'plaintiff' | 'defendant' | 'cambiaria' | 'ordinaria'>('all');
@@ -136,6 +169,143 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       setIsLoading(false);
     }
   };
+
+  const hasMissingAttachmentData = (lawsuit: CourtLawsuit): boolean => {
+    if (!Array.isArray(lawsuit.attachments)) {
+      return true;
+    }
+    if (lawsuit.attachments.some((att) => !att?.dataUrl)) {
+      return true;
+    }
+    if (
+      Array.isArray(lawsuit.defendantAnswerAttachments) &&
+      lawsuit.defendantAnswerAttachments.some((att) => !att?.dataUrl)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const loadLawsuitAttachments = useCallback(
+    async (lawsuit: CourtLawsuit, options?: { force?: boolean }): Promise<void> => {
+      const targetId = lawsuit.id;
+      const targetUserId = currentUser.id;
+      const force = Boolean(options?.force);
+
+      if (!targetId || !targetUserId) return;
+
+      if (!force) {
+        if (loadedAttachmentsRef.current[targetId]) {
+          return;
+        }
+        if (!hasMissingAttachmentData(lawsuit)) {
+          return;
+        }
+      }
+
+      const existingInflight = inflightAttachmentsRef.current.get(targetId);
+      if (existingInflight) {
+        return existingInflight;
+      }
+
+      setAttachmentErrorsById((prev) => {
+        if (!prev[targetId]) return prev;
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+      setLoadingAttachmentIds((prev) => ({ ...prev, [targetId]: true }));
+
+      const requestPromise = (async () => {
+        try {
+          const res = await authFetch(
+            `/api/court/lawsuits/${encodeURIComponent(targetId)}/attachments`,
+            {},
+            currentUser.sessionToken
+          );
+          const contentType = res.headers.get('content-type') || '';
+          const payload = contentType.includes('application/json')
+            ? await res.json().catch(() => ({}))
+            : {};
+
+          if (!res.ok || !payload?.success) {
+            throw new Error(
+              payload?.error || 'No se pudieron descargar los documentos adjuntos del expediente.'
+            );
+          }
+
+          // Ignore late responses if unmounted, user switched, or expediente was closed
+          if (
+            !isMountedRef.current ||
+            activeUserIdRef.current !== targetUserId ||
+            !openExpedienteIdsRef.current.has(targetId)
+          ) {
+            return;
+          }
+
+          const nextEntry = {
+            attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+            defendantAnswerAttachments: Array.isArray(payload.defendantAnswerAttachments)
+              ? payload.defendantAnswerAttachments
+              : undefined
+          };
+
+          loadedAttachmentsRef.current = {
+            ...loadedAttachmentsRef.current,
+            [targetId]: nextEntry
+          };
+          setLoadedAttachmentsById((prev) => ({
+            ...prev,
+            [targetId]: nextEntry
+          }));
+          setAttachmentErrorsById((prev) => {
+            if (!prev[targetId]) return prev;
+            const next = { ...prev };
+            delete next[targetId];
+            return next;
+          });
+        } catch (err: any) {
+          if (
+            isMountedRef.current &&
+            activeUserIdRef.current === targetUserId &&
+            openExpedienteIdsRef.current.has(targetId)
+          ) {
+            setAttachmentErrorsById((prev) => ({
+              ...prev,
+              [targetId]:
+                err?.message || 'Error al descargar los documentos PDF adjuntos del expediente.'
+            }));
+          }
+        } finally {
+          inflightAttachmentsRef.current.delete(targetId);
+          if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
+            setLoadingAttachmentIds((prev) => {
+              if (!prev[targetId]) return prev;
+              return { ...prev, [targetId]: false };
+            });
+          }
+        }
+      })();
+
+      inflightAttachmentsRef.current.set(targetId, requestPromise);
+      return requestPromise;
+    },
+    [currentUser.id, currentUser.sessionToken]
+  );
+
+  useEffect(() => {
+    const nextOpenIds = new Set<string>();
+    if (selectedLawsuitForView?.id) nextOpenIds.add(selectedLawsuitForView.id);
+    if (rulingLawsuit?.id) nextOpenIds.add(rulingLawsuit.id);
+    openExpedienteIdsRef.current = nextOpenIds;
+
+    if (selectedLawsuitForView) {
+      void loadLawsuitAttachments(selectedLawsuitForView);
+    }
+    if (rulingLawsuit && rulingLawsuit.id !== selectedLawsuitForView?.id) {
+      void loadLawsuitAttachments(rulingLawsuit);
+    }
+  }, [selectedLawsuitForView, rulingLawsuit, loadLawsuitAttachments]);
 
   useEffect(() => {
     fetchCourtData(false);
@@ -355,9 +525,17 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
         onUserBalanceUpdated(data.newBalance);
       }
 
+      const answeredLawsuitId = answeringLawsuit.id;
+      if (loadedAttachmentsRef.current[answeredLawsuitId]) {
+        const nextLoaded = { ...loadedAttachmentsRef.current };
+        delete nextLoaded[answeredLawsuitId];
+        loadedAttachmentsRef.current = nextLoaded;
+        setLoadedAttachmentsById(nextLoaded);
+      }
+
       setAnsweringLawsuit(null);
       fetchCourtData(true);
-      if (selectedLawsuitForView && selectedLawsuitForView.id === answeringLawsuit.id) {
+      if (selectedLawsuitForView && selectedLawsuitForView.id === answeredLawsuitId) {
         setSelectedLawsuitForView(data.lawsuit);
       }
     } catch (err: any) {
@@ -778,6 +956,46 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     }
     return true;
   });
+
+  const viewLoadedAttachments = selectedLawsuitForView
+    ? loadedAttachmentsById[selectedLawsuitForView.id]
+    : undefined;
+  const effectiveViewLawsuit: CourtLawsuit | null = selectedLawsuitForView
+    ? {
+        ...selectedLawsuitForView,
+        attachments: viewLoadedAttachments?.attachments ?? selectedLawsuitForView.attachments,
+        defendantAnswerAttachments:
+          viewLoadedAttachments && 'defendantAnswerAttachments' in viewLoadedAttachments
+            ? viewLoadedAttachments.defendantAnswerAttachments
+            : selectedLawsuitForView.defendantAnswerAttachments
+      }
+    : null;
+  const isViewAttachmentsLoading = Boolean(
+    selectedLawsuitForView && loadingAttachmentIds[selectedLawsuitForView.id]
+  );
+  const viewAttachmentsError = selectedLawsuitForView
+    ? attachmentErrorsById[selectedLawsuitForView.id] || null
+    : null;
+
+  const rulingLoadedAttachments = rulingLawsuit
+    ? loadedAttachmentsById[rulingLawsuit.id]
+    : undefined;
+  const effectiveRulingLawsuit: CourtLawsuit | null = rulingLawsuit
+    ? {
+        ...rulingLawsuit,
+        attachments: rulingLoadedAttachments?.attachments ?? rulingLawsuit.attachments,
+        defendantAnswerAttachments:
+          rulingLoadedAttachments && 'defendantAnswerAttachments' in rulingLoadedAttachments
+            ? rulingLoadedAttachments.defendantAnswerAttachments
+            : rulingLawsuit.defendantAnswerAttachments
+      }
+    : null;
+  const isRulingAttachmentsLoading = Boolean(
+    rulingLawsuit && loadingAttachmentIds[rulingLawsuit.id]
+  );
+  const rulingAttachmentsError = rulingLawsuit
+    ? attachmentErrorsById[rulingLawsuit.id] || null
+    : null;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans flex flex-col">
@@ -1826,7 +2044,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => openPrintableLawsuitWindow(selectedLawsuitForView)}
+                  onClick={() => openPrintableLawsuitWindow(effectiveViewLawsuit || selectedLawsuitForView)}
                   className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition flex items-center gap-1.5 border border-slate-700 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
@@ -1895,13 +2113,33 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                     <span>IV. Documentación probatoria aportada (archivos PDF)</span>
                   </h4>
                   <span className="text-[10px] text-slate-400">
-                    {selectedLawsuitForView.attachments?.length || 0} {(selectedLawsuitForView.attachments?.length || 0) === 1 ? 'documento' : 'documentos'}
+                    {effectiveViewLawsuit?.attachments?.length || 0} {(effectiveViewLawsuit?.attachments?.length || 0) === 1 ? 'documento' : 'documentos'}
                   </span>
                 </div>
 
-                {selectedLawsuitForView.attachments && selectedLawsuitForView.attachments.length > 0 ? (
+                {isViewAttachmentsLoading ? (
+                  <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-amber-300 text-[11px] flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>Descargando documentos PDF adjuntos del expediente...</span>
+                  </div>
+                ) : viewAttachmentsError ? (
+                  <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{viewAttachmentsError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadLawsuitAttachments(selectedLawsuitForView, { force: true })}
+                      className="px-3 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-bold text-[11px] transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Reintentar descarga</span>
+                    </button>
+                  </div>
+                ) : effectiveViewLawsuit?.attachments && effectiveViewLawsuit.attachments.length > 0 ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {selectedLawsuitForView.attachments.map((att, idx) => (
+                    {effectiveViewLawsuit.attachments.map((att, idx) => (
                       <div
                         key={att.id || idx}
                         className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2"
@@ -2004,9 +2242,26 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                       <span>Documentos probatorios aportados por la parte demandada (PDF):</span>
                     </span>
 
-                    {selectedLawsuitForView.defendantAnswerAttachments && selectedLawsuitForView.defendantAnswerAttachments.length > 0 ? (
+                    {isViewAttachmentsLoading ? (
+                      <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-emerald-300 text-[11px] flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>Descargando documentos PDF aportados por la defensa...</span>
+                      </div>
+                    ) : viewAttachmentsError ? (
+                      <div className="p-2.5 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                        <span>{viewAttachmentsError}</span>
+                        <button
+                          type="button"
+                          onClick={() => void loadLawsuitAttachments(selectedLawsuitForView, { force: true })}
+                          className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-bold text-[10px] transition flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Reintentar</span>
+                        </button>
+                      </div>
+                    ) : effectiveViewLawsuit?.defendantAnswerAttachments && effectiveViewLawsuit.defendantAnswerAttachments.length > 0 ? (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {selectedLawsuitForView.defendantAnswerAttachments.map((att, idx) => (
+                        {effectiveViewLawsuit.defendantAnswerAttachments.map((att, idx) => (
                           <div
                             key={att.id || idx}
                             className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2"
@@ -2065,7 +2320,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => openPrintableLawsuitWindow(selectedLawsuitForView)}
+                  onClick={() => openPrintableLawsuitWindow(effectiveViewLawsuit || selectedLawsuitForView)}
                   className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition flex items-center gap-1.5 border border-slate-700 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5 text-slate-400" />
@@ -2515,14 +2770,31 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
               </div>
 
               {/* Attachments review for the Judge (Plaintiff) */}
-              {rulingLawsuit.attachments && rulingLawsuit.attachments.length > 0 && (
+              {isRulingAttachmentsLoading ? (
+                <div className="p-3 bg-slate-950/80 rounded-xl border border-slate-800 text-[11px] text-amber-300 flex items-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>Descargando documentos PDF probatorios del expediente...</span>
+                </div>
+              ) : rulingAttachmentsError ? (
+                <div className="p-3 bg-rose-950/40 rounded-xl border border-rose-500/40 text-[11px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>{rulingAttachmentsError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadLawsuitAttachments(rulingLawsuit, { force: true })}
+                    className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white font-bold text-[10px] transition flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Reintentar</span>
+                  </button>
+                </div>
+              ) : effectiveRulingLawsuit?.attachments && effectiveRulingLawsuit.attachments.length > 0 && (
                 <div className="p-3 bg-slate-950/80 rounded-xl border border-slate-800 space-y-2">
                   <div className="text-[11px] font-bold text-amber-400 flex items-center gap-1.5">
                     <Paperclip className="w-3.5 h-3.5" />
-                    <span>Pruebas del actor ({rulingLawsuit.attachments.length} archivos PDF):</span>
+                    <span>Pruebas del actor ({effectiveRulingLawsuit.attachments.length} archivos PDF):</span>
                   </div>
                   <div className="space-y-1 max-h-28 overflow-y-auto">
-                    {rulingLawsuit.attachments.map((att, idx) => (
+                    {effectiveRulingLawsuit.attachments.map((att, idx) => (
                       <div key={att.id || idx} className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px]">
                         <span className="truncate text-slate-200">{idx + 1}. {att.name} ({(att.size / 1024).toFixed(1)} KB)</span>
                         {att.dataUrl && (
@@ -2558,14 +2830,17 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                     <span className="font-bold text-slate-200">Alegaciones: </span>
                     {rulingLawsuit.defendantAnswerFacts || 'Sin alegaciones de texto adicionales.'}
                   </div>
-                  {rulingLawsuit.defendantAnswerAttachments && rulingLawsuit.defendantAnswerAttachments.length > 0 && (
+                  {!isRulingAttachmentsLoading &&
+                    !rulingAttachmentsError &&
+                    effectiveRulingLawsuit?.defendantAnswerAttachments &&
+                    effectiveRulingLawsuit.defendantAnswerAttachments.length > 0 && (
                     <div className="space-y-1">
                       <div className="text-[10px] text-amber-400 font-bold flex items-center gap-1">
                         <Paperclip className="w-3 h-3" />
                         <span>Pruebas aportadas por el demandado:</span>
                       </div>
                       <div className="space-y-1 max-h-28 overflow-y-auto">
-                        {rulingLawsuit.defendantAnswerAttachments.map((att, idx) => (
+                        {effectiveRulingLawsuit.defendantAnswerAttachments.map((att, idx) => (
                           <div key={att.id || idx} className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px]">
                             <span className="truncate text-slate-200">{att.name} ({(att.size / 1024).toFixed(1)} KB)</span>
                             {att.dataUrl && (
