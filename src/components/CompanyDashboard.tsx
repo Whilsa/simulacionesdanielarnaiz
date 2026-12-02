@@ -2424,64 +2424,6 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                   </div>
                 )}
               </div>
-
-              {/* Total Real Estate Value */}
-              <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500">
-                    Activo inmobiliario
-                  </span>
-                  <div className="p-2 bg-blue-50 rounded-xl text-blue-600">
-                    <Building2 className="w-4 h-4" />
-                  </div>
-                </div>
-                <div className="text-2xl font-black text-slate-900">
-                  {formatNumber(data.summary.totalRealEstateAssetsValue)} €
-                </div>
-                <span className="text-[10px] text-blue-700 font-medium mt-1 block">
-                  {data.summary.ownedPropertiesCount} inmueble(s) en propiedad
-                </span>
-              </div>
-
-              {/* Obligations & Commitments */}
-              <div
-                onClick={() => setShowDebtDetailsModal(true)}
-                className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs hover:border-red-400 hover:shadow-md transition-all cursor-pointer group relative overflow-hidden flex flex-col justify-between"
-                title="Haz clic para ver el desglose completo de deudas por operación origen"
-              >
-                <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold text-slate-600 group-hover:text-red-700 transition-colors">
-                        Deudas pendientes
-                      </span>
-                      <span className="text-[10px] bg-red-100 text-red-800 font-bold px-2 py-0.5 rounded-full">
-                        Ver detalle
-                      </span>
-                    </div>
-                    <div className="p-2 bg-red-50 group-hover:bg-red-100 rounded-xl text-red-600 transition-colors">
-                      <CreditCard className="w-4 h-4" />
-                    </div>
-                  </div>
-                  <div className="text-2xl font-black text-red-700">
-                    {formatNumber(data.summary.totalPendingObligations)} €
-                  </div>
-                </div>
-
-                <div className="mt-3 pt-2 border-t border-slate-100 space-y-1 text-[11px] text-slate-500">
-                  <div className="flex justify-between items-center">
-                    <span>Préstamos hipotecarios:</span>
-                    <span className="font-bold text-slate-800">
-                      {formatNumber(data.summary.totalLoansPendingAmount || 0)}{" "}
-                      €
-                    </span>
-                  </div>
-                  <div className="pt-1.5 flex items-center justify-between text-red-600 font-bold text-[11px] group-hover:translate-x-0.5 transition-transform">
-                    <span>Desglose por operación origen</span>
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </div>
-                </div>
-              </div>
             </div>
 
             {/* Navigation Tabs - Modern Executive Pill Deck Layout */}
