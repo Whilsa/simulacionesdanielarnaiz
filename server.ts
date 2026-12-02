@@ -37913,7 +37913,11 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     discountAmount: rawDiscount,
     transportCost: rawTransport,
     insuranceFee: rawInsurance,
-    orderId
+    orderId,
+    paymentMethod: rawPaymentMethod,
+    paymentTermDays: rawPaymentTermDays,
+    sellerIban: rawSellerIban,
+    iban: rawIbanFallback
   } = req.body || {};
 
   const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
@@ -37958,10 +37962,70 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     ? customTeacherSellerName
     : sender.name;
 
+  // Validar modalidad de pago, plazo (si aplica) e IBAN introducido manualmente por el emisor
+  const ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS = ['contado_transferencia', 'plazo_transferencia', 'plazo_pagare'] as const;
+  type ManualInvoicePaymentMethod = typeof ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS[number];
+
+  let effectivePaymentMethod: ManualInvoicePaymentMethod = 'contado_transferencia';
+  if (rawPaymentMethod !== undefined && rawPaymentMethod !== null && String(rawPaymentMethod).trim() !== '') {
+    const candidateMethod = String(rawPaymentMethod).trim();
+    if (!(ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS as readonly string[]).includes(candidateMethod)) {
+      return res.status(400).json({
+        error: 'Modalidad de pago no válida. Las opciones permitidas son: Al contado (inmediato), A plazo (transferencia bancaria) o A plazo (pagaré).'
+      });
+    }
+    effectivePaymentMethod = candidateMethod as ManualInvoicePaymentMethod;
+  }
+
+  let validatedPaymentTermDays: number | null = null;
+  if (effectivePaymentMethod === 'plazo_transferencia' || effectivePaymentMethod === 'plazo_pagare') {
+    if (
+      rawPaymentTermDays === undefined ||
+      rawPaymentTermDays === null ||
+      typeof rawPaymentTermDays === 'boolean' ||
+      String(rawPaymentTermDays).trim() === ''
+    ) {
+      return res.status(400).json({
+        error: 'El plazo de pago en días naturales es obligatorio para las modalidades a plazo.'
+      });
+    }
+    const rawTermStr = String(rawPaymentTermDays).trim();
+    const parsedTerm = typeof rawPaymentTermDays === 'number'
+      ? rawPaymentTermDays
+      : (/^\d+$/.test(rawTermStr) ? Number(rawTermStr) : NaN);
+    if (!Number.isFinite(parsedTerm) || !Number.isInteger(parsedTerm) || parsedTerm < 1 || parsedTerm > 365) {
+      return res.status(400).json({
+        error: 'El plazo acordado debe ser un número entero positivo de días naturales entre 1 y 365.'
+      });
+    }
+    validatedPaymentTermDays = parsedTerm;
+  }
+
+  let validatedSellerIban: string | null = null;
+  const candidateIbanRaw = rawSellerIban !== undefined && rawSellerIban !== null ? rawSellerIban : rawIbanFallback;
+  if (effectivePaymentMethod === 'contado_transferencia' || effectivePaymentMethod === 'plazo_transferencia') {
+    if (typeof candidateIbanRaw !== 'string' || !candidateIbanRaw.trim()) {
+      return res.status(400).json({
+        error: 'Debes introducir manualmente un IBAN válido para recibir el pago por transferencia bancaria.'
+      });
+    }
+    const ibanValidation = validateIbanISO13616(candidateIbanRaw);
+    if (!ibanValidation.valid) {
+      return res.status(400).json({
+        error: ibanValidation.error || 'El IBAN introducido para recibir el pago no es válido según la norma ISO 13616.'
+      });
+    }
+    validatedSellerIban = ibanValidation.normalized;
+  }
+
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
   if (!db.marketMessages) db.marketMessages = [];
 
   const now = new Date();
+  const computedPaymentDueDate: string | null =
+    validatedPaymentTermDays !== null
+      ? new Date(now.getTime() + validatedPaymentTermDays * 24 * 60 * 60 * 1000).toISOString()
+      : null;
   const year = now.getFullYear();
   const randomNum = Math.floor(1000 + Math.random() * 9000);
   const invoiceNum = `FACT-${year}-${randomNum}`;
@@ -38056,6 +38120,10 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       linkedOrder.isChatInvoice = true;
       linkedOrder.source = 'chat';
       linkedOrder.announcementId = 'manual_invoice';
+      linkedOrder.paymentMethod = effectivePaymentMethod;
+      linkedOrder.paymentTermDays = validatedPaymentTermDays;
+      linkedOrder.paymentDueDate = computedPaymentDueDate;
+      linkedOrder.sellerIban = validatedSellerIban;
       linkedOrder.note = concept || 'Factura emitida manualmente por chat de mensajería';
       linkedOrder.items = items.map(i => ({
         announcementId: 'manual_item',
@@ -38115,6 +38183,10 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       requestedAt: emissionDate,
       deliveryAddress: 'Dirección comercial registrada',
       note: concept || 'Factura emitida manualmente por chat de mensajería',
+      paymentMethod: effectivePaymentMethod,
+      paymentTermDays: validatedPaymentTermDays,
+      paymentDueDate: computedPaymentDueDate,
+      sellerIban: validatedSellerIban,
       isDirectMessageInvoice: true,
       isChatInvoice: true,
       source: 'chat'
@@ -38169,7 +38241,10 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       buyerName: recipient.name,
       buyerLevel: recipient.level || 1,
       deliveryAddress: 'Dirección comercial registrada',
-      paymentMethod: 'Transferencia bancaria directa',
+      paymentMethod: effectivePaymentMethod,
+      paymentTermDays: validatedPaymentTermDays,
+      paymentDueDate: computedPaymentDueDate,
+      sellerIban: validatedSellerIban,
       status: 'facturado'
     }
   };

@@ -546,7 +546,10 @@ export interface RawMaterialOrder {
   vatRate?: number;
   vatAmount?: number;
   unitPrice?: number;
-  paymentMethod?: 'contado' | 'pagare';
+  paymentMethod?: 'contado' | 'pagare' | 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | string;
+  paymentTermDays?: number | null;
+  paymentDueDate?: string | null;
+  sellerIban?: string | null;
   promissoryNoteNumber?: string;
   promissoryDueDate?: string;
   promissoryDaysTerm?: number;
@@ -660,7 +663,10 @@ export interface MarketMessage {
     buyerName: string;
     buyerLevel?: number | string;
     deliveryAddress?: string;
-    paymentMethod?: string;
+    paymentMethod?: 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | string;
+    paymentTermDays?: number | null;
+    paymentDueDate?: string | null;
+    sellerIban?: string | null;
     status?: 'facturado' | 'cobrado';
   };
   promissoryNoteData?: PromissoryNoteData;

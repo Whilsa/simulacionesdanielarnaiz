@@ -138,6 +138,224 @@ function formatMarketIbanGrouped(raw: string): string {
   return clean.replace(/(.{4})/g, '$1 ').trim();
 }
 
+const MARKET_ISO13616_COUNTRY_LENGTHS: Record<string, number> = {
+  AD: 24, AE: 23, AL: 28, AT: 20, AZ: 28, BA: 20, BE: 16, BG: 22, BH: 22, BI: 27,
+  BR: 29, BY: 28, CH: 21, CR: 22, CY: 28, CZ: 24, DE: 22, DJ: 27, DK: 18, DO: 28,
+  EE: 20, EG: 29, ES: 24, FI: 18, FO: 18, FR: 27, GB: 22, GE: 22, GI: 23, GL: 18,
+  GR: 27, GT: 28, HR: 21, HU: 28, IE: 22, IL: 23, IQ: 23, IS: 26, IT: 27, JO: 30,
+  KW: 30, KZ: 20, LB: 28, LC: 32, LI: 21, LT: 20, LU: 20, LV: 21, LY: 25, MC: 27,
+  MD: 24, ME: 22, MK: 19, MR: 27, MT: 31, MU: 30, NL: 18, NO: 15, PK: 24, PL: 28,
+  PS: 29, PT: 25, QA: 29, RO: 24, RS: 22, RU: 33, SA: 24, SC: 31, SD: 18, SE: 24,
+  SI: 19, SK: 24, SM: 27, SO: 23, ST: 25, SV: 28, TL: 23, TN: 24, TR: 26, UA: 29,
+  VA: 22, VG: 24, XK: 20
+};
+
+function computeMarketIbanMod97(iban: string): number {
+  const rearranged = iban.slice(4) + iban.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (code >= 65 && code <= 90) {
+      const val = code - 55;
+      remainder = (remainder * 10 + Math.floor(val / 10)) % 97;
+      remainder = (remainder * 10 + (val % 10)) % 97;
+    } else {
+      return -1;
+    }
+  }
+  return remainder;
+}
+
+function validateManualInvoiceIbanISO13616(raw: unknown): { valid: boolean; normalized: string; error?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { valid: false, normalized: '', error: 'El IBAN para recibir el pago es obligatorio.' };
+  }
+
+  const normalized = normalizeMarketOwnIban(raw);
+
+  if (normalized === PLACEHOLDER_UNASSIGNED_IBAN) {
+    return {
+      valid: false,
+      normalized,
+      error: `El IBAN marcador ${PLACEHOLDER_UNASSIGNED_IBAN} no es válido. Introduce un IBAN operativo válido.`
+    };
+  }
+
+  if (!/^[A-Z0-9]+$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: 'El IBAN contiene caracteres no permitidos. Solo se admiten letras y dígitos.'
+    };
+  }
+
+  if (normalized.length < 15 || normalized.length > 34 || !/^[A-Z]{2}[0-9]{2}[A-Z0-9]+$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Formato de IBAN inválido según ISO 13616. Debe comenzar por 2 letras de país y 2 dígitos de control.'
+    };
+  }
+
+  const countryCode = normalized.slice(0, 2);
+  const expectedLength = MARKET_ISO13616_COUNTRY_LENGTHS[countryCode];
+  if (!expectedLength) {
+    return {
+      valid: false,
+      normalized,
+      error: `Código de país IBAN no reconocido (${countryCode}) conforme a ISO 13616.`
+    };
+  }
+
+  if (normalized.length !== expectedLength) {
+    return {
+      valid: false,
+      normalized,
+      error: countryCode === 'ES'
+        ? `El IBAN español debe tener exactamente 24 caracteres (actualmente tiene ${normalized.length}).`
+        : `Longitud de IBAN incorrecta para ${countryCode} (se esperan ${expectedLength} caracteres y tiene ${normalized.length}).`
+    };
+  }
+
+  if (countryCode === 'ES') {
+    if (!/^ES[0-9]{22}$/.test(normalized)) {
+      return {
+        valid: false,
+        normalized,
+        error: 'El IBAN español debe estar formado por "ES" seguido de 22 dígitos numéricos.'
+      };
+    }
+    if (/^ES\d{2}0{20}$/.test(normalized)) {
+      return {
+        valid: false,
+        normalized,
+        error: 'El IBAN introducido no corresponde a una cuenta válida.'
+      };
+    }
+  }
+
+  if (computeMarketIbanMod97(normalized) !== 1) {
+    return {
+      valid: false,
+      normalized,
+      error: 'Los dígitos de control del IBAN son incorrectos (verificación módulo 97 ISO 13616 fallida).'
+    };
+  }
+
+  return { valid: true, normalized };
+}
+
+type ManualInvoicePaymentMethod = 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare';
+
+interface ResolvedInvoicePaymentSummary {
+  kind: 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | 'formal_pagare' | 'legacy_contado';
+  label: string;
+  termDays: number | null;
+  dueDateText: string | null;
+  ibanRaw: string | null;
+  ibanGrouped: string | null;
+  promissoryNoteNumber: string | null;
+  noteText: string | null;
+}
+
+function formatInvoiceDateEs(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parsed = new Date(raw);
+  if (isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleDateString('es-ES');
+}
+
+function resolveInvoicePaymentSummary(source: {
+  paymentMethod?: string | null;
+  paymentTermDays?: number | null;
+  paymentDueDate?: string | null;
+  sellerIban?: string | null;
+  promissoryNoteNumber?: string | null;
+  promissoryDueDate?: string | null;
+  promissoryDaysTerm?: number | null;
+} | null | undefined): ResolvedInvoicePaymentSummary {
+  const pm = source?.paymentMethod ? String(source.paymentMethod).trim() : '';
+  const rawIban = source?.sellerIban && isAssignedMarketIban(source.sellerIban)
+    ? normalizeMarketOwnIban(source.sellerIban)
+    : '';
+  const ibanRaw = rawIban || null;
+  const ibanGrouped = ibanRaw ? formatMarketIbanGrouped(ibanRaw) : null;
+
+  const parsedTermDays =
+    source?.paymentTermDays !== undefined && source?.paymentTermDays !== null && Number(source.paymentTermDays) > 0
+      ? Number(source.paymentTermDays)
+      : null;
+  const dueDateText = formatInvoiceDateEs(source?.paymentDueDate);
+
+  if (pm === 'pagare' || Boolean(source?.promissoryNoteNumber)) {
+    const legacyDays = source?.promissoryDaysTerm ? Number(source.promissoryDaysTerm) : parsedTermDays;
+    return {
+      kind: 'formal_pagare',
+      label: `Pago aplazado mediante pagaré${legacyDays ? ` a ${legacyDays} días` : ''}`,
+      termDays: legacyDays,
+      dueDateText: formatInvoiceDateEs(source?.promissoryDueDate) || dueDateText || '—',
+      ibanRaw: null,
+      ibanGrouped: null,
+      promissoryNoteNumber: source?.promissoryNoteNumber ? String(source.promissoryNoteNumber) : '—',
+      noteText: 'Pagaré oficial emitido a favor del vendedor, depositado en la plataforma y liquidable a su vencimiento o mediante descuento comercial anticipado.'
+    };
+  }
+
+  if (pm === 'plazo_pagare') {
+    return {
+      kind: 'plazo_pagare',
+      label: 'A plazo (pagaré)',
+      termDays: parsedTermDays,
+      dueDateText,
+      ibanRaw: null,
+      ibanGrouped: null,
+      promissoryNoteNumber: null,
+      noteText: 'Esta indicación refleja la forma de pago acordada en la factura. No genera ni firma automáticamente ningún pagaré.'
+    };
+  }
+
+  if (pm === 'plazo_transferencia') {
+    return {
+      kind: 'plazo_transferencia',
+      label: 'A plazo (transferencia bancaria)',
+      termDays: parsedTermDays,
+      dueDateText,
+      ibanRaw,
+      ibanGrouped,
+      promissoryNoteNumber: null,
+      noteText: ibanGrouped
+        ? 'Transferencia bancaria al IBAN indicado por el emisor dentro del plazo acordado.'
+        : null
+    };
+  }
+
+  if (pm === 'contado_transferencia') {
+    return {
+      kind: 'contado_transferencia',
+      label: 'Al contado (inmediato) — Transferencia bancaria',
+      termDays: null,
+      dueDateText: null,
+      ibanRaw,
+      ibanGrouped,
+      promissoryNoteNumber: null,
+      noteText: 'Pago inmediato mediante transferencia bancaria al IBAN indicado por el emisor.'
+    };
+  }
+
+  return {
+    kind: 'legacy_contado',
+    label: 'Pago inmediato (al contado)',
+    termDays: null,
+    dueDateText: null,
+    ibanRaw,
+    ibanGrouped,
+    promissoryNoteNumber: null,
+    noteText: null
+  };
+}
+
 const PRODUCT_PRESETS = {
   hierro: {
     materialType: 'hierro' as const,
@@ -435,6 +653,7 @@ export default function RawMaterialsPortal({
   const [isLoadingOwnIban, setIsLoadingOwnIban] = useState<boolean>(false);
   const [ownIbanCopied, setOwnIbanCopied] = useState<boolean>(false);
   const ownIbanCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatInvoiceIbanCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchedStudentIbanFallbackRef = useRef<string>('');
   const fetchedTeacherIbanInMensajeriaRef = useRef<boolean>(false);
 
@@ -444,6 +663,9 @@ export default function RawMaterialsPortal({
       isMountedRef.current = false;
       if (ownIbanCopyTimeoutRef.current) {
         clearTimeout(ownIbanCopyTimeoutRef.current);
+      }
+      if (chatInvoiceIbanCopyTimeoutRef.current) {
+        clearTimeout(chatInvoiceIbanCopyTimeoutRef.current);
       }
     };
   }, []);
@@ -566,6 +788,11 @@ export default function RawMaterialsPortal({
   const [manualInvoiceTransport, setManualInvoiceTransport] = useState<number | string>(0);
   const [manualInvoiceInsurance, setManualInvoiceInsurance] = useState<number | string>(0);
   const [manualInvoiceSelectedOrderId, setManualInvoiceSelectedOrderId] = useState<string>('');
+  const [manualInvoicePaymentMethod, setManualInvoicePaymentMethod] = useState<ManualInvoicePaymentMethod>('contado_transferencia');
+  const [manualInvoicePaymentTermDays, setManualInvoicePaymentTermDays] = useState<string>('30');
+  const [manualInvoiceSellerIban, setManualInvoiceSellerIban] = useState<string>('');
+  const [manualInvoicePaymentError, setManualInvoicePaymentError] = useState<string>('');
+  const [copiedChatInvoiceIbanMsgId, setCopiedChatInvoiceIbanMsgId] = useState<string | null>(null);
   const [isSubmittingManualInvoice, setIsSubmittingManualInvoice] = useState(false);
 
   // Invoice Modal State
@@ -1309,6 +1536,10 @@ export default function RawMaterialsPortal({
     setManualInvoiceTransport(0);
     setManualInvoiceInsurance(0);
     setManualInvoiceSelectedOrderId('');
+    setManualInvoicePaymentMethod('contado_transferencia');
+    setManualInvoicePaymentTermDays('30');
+    setManualInvoiceSellerIban('');
+    setManualInvoicePaymentError('');
     setIsManualInvoiceModalOpen(true);
   };
 
@@ -1378,6 +1609,38 @@ export default function RawMaterialsPortal({
       setManualInvoiceIssuerError('');
     }
 
+    let validatedTermDays: number | undefined;
+    if (manualInvoicePaymentMethod === 'plazo_transferencia' || manualInvoicePaymentMethod === 'plazo_pagare') {
+      const termStr = manualInvoicePaymentTermDays.trim();
+      if (!/^\d+$/.test(termStr)) {
+        const errText = 'El plazo acordado debe ser un número entero positivo de días naturales (entre 1 y 365).';
+        setManualInvoicePaymentError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      const parsedDays = Number(termStr);
+      if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+        const errText = 'El plazo acordado debe estar comprendido entre 1 y 365 días naturales.';
+        setManualInvoicePaymentError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      validatedTermDays = parsedDays;
+    }
+
+    let normalizedManualIban: string | undefined;
+    if (manualInvoicePaymentMethod === 'contado_transferencia' || manualInvoicePaymentMethod === 'plazo_transferencia') {
+      const ibanCheck = validateManualInvoiceIbanISO13616(manualInvoiceSellerIban);
+      if (!ibanCheck.valid) {
+        const errText = ibanCheck.error || 'Introduce un IBAN válido según ISO 13616 para recibir el pago.';
+        setManualInvoicePaymentError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      normalizedManualIban = ibanCheck.normalized;
+    }
+    setManualInvoicePaymentError('');
+
     setIsSubmittingManualInvoice(true);
     try {
       const payload: Record<string, any> = {
@@ -1388,7 +1651,10 @@ export default function RawMaterialsPortal({
         discountAmount: Number(manualInvoiceDiscount) || 0,
         transportCost: Number(manualInvoiceTransport) || 0,
         insuranceFee: Number(manualInvoiceInsurance) || 0,
-        orderId: manualInvoiceSelectedOrderId || undefined
+        orderId: manualInvoiceSelectedOrderId || undefined,
+        paymentMethod: manualInvoicePaymentMethod,
+        paymentTermDays: validatedTermDays !== undefined ? validatedTermDays : null,
+        sellerIban: normalizedManualIban !== undefined ? normalizedManualIban : null
       };
       if (isTeacher) {
         payload.issuerName = trimmedTeacherIssuerName;
@@ -2187,6 +2453,10 @@ export default function RawMaterialsPortal({
         ivaAmount: invData.vatAmount || existingOrder.ivaAmount,
         vatAmount: invData.vatAmount || existingOrder.vatAmount,
         totalAmount: invData.totalAmount || existingOrder.totalAmount,
+        paymentMethod: invData.paymentMethod || existingOrder.paymentMethod,
+        paymentTermDays: invData.paymentTermDays !== undefined ? invData.paymentTermDays : existingOrder.paymentTermDays,
+        paymentDueDate: invData.paymentDueDate !== undefined ? invData.paymentDueDate : existingOrder.paymentDueDate,
+        sellerIban: invData.sellerIban !== undefined ? invData.sellerIban : existingOrder.sellerIban,
         items: (invData.items && invData.items.length > 0) ? invData.items : existingOrder.items
       });
       setSelectedInvoiceOrder(normalized);
@@ -2225,6 +2495,10 @@ export default function RawMaterialsPortal({
       totalAmount: invData.totalAmount || 0,
       needsTransport: Boolean(invData.transportCost > 0),
       deliveryAddress: invData.deliveryAddress || 'Dirección comercial registrada',
+      paymentMethod: invData.paymentMethod,
+      paymentTermDays: invData.paymentTermDays ?? null,
+      paymentDueDate: invData.paymentDueDate ?? null,
+      sellerIban: invData.sellerIban ?? null,
       status: 'facturado',
       requestedAt: invData.issuedAt || invData.invoicedAt || invData.timestamp || '2026-09-01T00:00:00.000Z',
       invoicedAt: invData.issuedAt || invData.invoicedAt || invData.timestamp || '2026-09-01T00:00:00.000Z',
@@ -2551,20 +2825,49 @@ export default function RawMaterialsPortal({
       </div>
     </div>
 
-    ${order.paymentMethod === 'pagare' || order.promissoryNoteNumber ? `
+    ${(() => {
+      const paymentInfo = resolveInvoicePaymentSummary(order);
+      if (paymentInfo.kind === 'formal_pagare') {
+        return `
     <div style="margin-top: 24px; padding: 14px 18px; background: #fffbeb; border: 1px solid #fef3c7; border-radius: 8px; font-size: 12px; color: #92400e;">
       <div style="font-weight: bold; font-size: 13px; margin-bottom: 4px; display: flex; justify-content: space-between;">
-        <span>FORMA DE PAGO: PAGO APLAZADO MEDIANTE PAGARÉ${order.promissoryDaysTerm ? ` A ${escapeHtml(order.promissoryDaysTerm)} DÍAS` : ''}</span>
-        <span style="font-family: monospace;">${escapeHtml(order.promissoryNoteNumber || '')}</span>
+        <span>FORMA DE PAGO: ${escapeHtml(paymentInfo.label.toUpperCase())}</span>
+        <span style="font-family: monospace;">${escapeHtml(paymentInfo.promissoryNoteNumber && paymentInfo.promissoryNoteNumber !== '—' ? paymentInfo.promissoryNoteNumber : '')}</span>
       </div>
-      <div>Vencimiento del pagaré: <strong>${escapeHtml(order.promissoryDueDate ? new Date(order.promissoryDueDate).toLocaleDateString('es-ES') : '—')}</strong></div>
-      <div style="font-size: 11px; color: #b45309; margin-top: 4px;">Pagaré oficial emitido a favor del vendedor, depositado en la plataforma y liquidable a su vencimiento o mediante descuento comercial anticipado.</div>
-    </div>
-    ` : `
+      <div>Vencimiento del pagaré: <strong>${escapeHtml(paymentInfo.dueDateText || '—')}</strong></div>
+      <div style="font-size: 11px; color: #b45309; margin-top: 4px;">${escapeHtml(paymentInfo.noteText)}</div>
+    </div>`;
+      }
+      if (paymentInfo.kind === 'plazo_pagare') {
+        return `
+    <div style="margin-top: 24px; padding: 14px 18px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; font-size: 12px; color: #92400e;">
+      <div style="font-weight: bold; font-size: 13px; margin-bottom: 4px;">
+        <span>FORMA DE PAGO: ${escapeHtml(paymentInfo.label)}</span>
+      </div>
+      ${paymentInfo.termDays !== null ? `<div>Plazo acordado: <strong>${escapeHtml(paymentInfo.termDays)} días naturales</strong></div>` : ''}
+      ${paymentInfo.dueDateText ? `<div>Fecha de vencimiento: <strong>${escapeHtml(paymentInfo.dueDateText)}</strong></div>` : ''}
+      <div style="font-size: 11px; color: #b45309; margin-top: 4px;">${escapeHtml(paymentInfo.noteText)}</div>
+    </div>`;
+      }
+      if (paymentInfo.kind === 'plazo_transferencia') {
+        return `
+    <div style="margin-top: 24px; padding: 14px 18px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 12px; color: #1e293b;">
+      <div style="font-weight: bold; font-size: 13px; margin-bottom: 4px;">
+        <span>FORMA DE PAGO: ${escapeHtml(paymentInfo.label)}</span>
+      </div>
+      ${paymentInfo.termDays !== null ? `<div>Plazo acordado: <strong>${escapeHtml(paymentInfo.termDays)} días naturales</strong></div>` : ''}
+      ${paymentInfo.dueDateText ? `<div>Fecha de vencimiento: <strong>${escapeHtml(paymentInfo.dueDateText)}</strong></div>` : ''}
+      ${paymentInfo.ibanGrouped ? `<div>IBAN para recibir el pago: <strong style="font-family: monospace;">${escapeHtml(paymentInfo.ibanGrouped)}</strong></div>` : ''}
+      ${paymentInfo.noteText ? `<div style="font-size: 11px; color: #475569; margin-top: 4px;">${escapeHtml(paymentInfo.noteText)}</div>` : ''}
+    </div>`;
+      }
+      return `
     <div style="margin-top: 24px; padding: 12px 18px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 12px; color: #334155;">
-      <span style="font-weight: bold;">FORMA DE PAGO:</span> Pago inmediato (al contado)
-    </div>
-    `}
+      <div><span style="font-weight: bold;">FORMA DE PAGO:</span> ${escapeHtml(paymentInfo.label)}</div>
+      ${paymentInfo.ibanGrouped ? `<div style="margin-top: 4px;">IBAN para recibir el pago: <strong style="font-family: monospace;">${escapeHtml(paymentInfo.ibanGrouped)}</strong></div>` : ''}
+      ${paymentInfo.noteText ? `<div style="font-size: 11px; color: #475569; margin-top: 4px;">${escapeHtml(paymentInfo.noteText)}</div>` : ''}
+    </div>`;
+    })()}
   </div>
   <script>
     setTimeout(function() {
@@ -5209,6 +5512,101 @@ export default function RawMaterialsPortal({
                                   </div>
                                 </div>
 
+                                {(() => {
+                                  const chatPaymentInfo = resolveInvoicePaymentSummary(msg.invoiceData);
+                                  const handleCopyChatInvoiceIban = async () => {
+                                    if (!chatPaymentInfo.ibanRaw) return;
+                                    let copied = false;
+                                    try {
+                                      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                                        await navigator.clipboard.writeText(chatPaymentInfo.ibanRaw);
+                                        copied = true;
+                                      }
+                                    } catch {
+                                      copied = false;
+                                    }
+                                    if (!copied) {
+                                      try {
+                                        const textarea = document.createElement('textarea');
+                                        textarea.value = chatPaymentInfo.ibanRaw;
+                                        textarea.setAttribute('readonly', '');
+                                        textarea.style.position = 'fixed';
+                                        textarea.style.opacity = '0';
+                                        document.body.appendChild(textarea);
+                                        textarea.select();
+                                        copied = document.execCommand('copy');
+                                        document.body.removeChild(textarea);
+                                      } catch {
+                                        copied = false;
+                                      }
+                                    }
+                                    if (copied && isMountedRef.current) {
+                                      setCopiedChatInvoiceIbanMsgId(msg.id);
+                                      if (chatInvoiceIbanCopyTimeoutRef.current) {
+                                        clearTimeout(chatInvoiceIbanCopyTimeoutRef.current);
+                                      }
+                                      chatInvoiceIbanCopyTimeoutRef.current = setTimeout(() => {
+                                        if (isMountedRef.current) {
+                                          setCopiedChatInvoiceIbanMsgId(null);
+                                        }
+                                      }, 2500);
+                                    }
+                                  };
+                                  return (
+                                    <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5 text-[11px] space-y-1">
+                                      <div className="flex flex-wrap items-center justify-between gap-1 text-slate-300">
+                                        <span className="text-slate-400">Forma de pago:</span>
+                                        <span className="font-semibold text-amber-200 text-right">{chatPaymentInfo.label}</span>
+                                      </div>
+                                      {chatPaymentInfo.termDays !== null && (
+                                        <div className="flex items-center justify-between text-slate-300">
+                                          <span className="text-slate-400">Plazo acordado:</span>
+                                          <span className="font-mono font-semibold text-slate-200">{chatPaymentInfo.termDays} días naturales</span>
+                                        </div>
+                                      )}
+                                      {chatPaymentInfo.dueDateText && (
+                                        <div className="flex items-center justify-between text-slate-300">
+                                          <span className="text-slate-400">Vencimiento:</span>
+                                          <span className="font-mono font-semibold text-slate-200">{chatPaymentInfo.dueDateText}</span>
+                                        </div>
+                                      )}
+                                      {chatPaymentInfo.ibanGrouped && (
+                                        <div className="pt-1 border-t border-slate-800/80 space-y-1">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-slate-400">IBAN de pago:</span>
+                                            <button
+                                              type="button"
+                                              onClick={handleCopyChatInvoiceIban}
+                                              className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 transition cursor-pointer"
+                                              title="Copiar IBAN sin espacios"
+                                            >
+                                              {copiedChatInvoiceIbanMsgId === msg.id ? (
+                                                <>
+                                                  <Check className="w-3 h-3 text-emerald-400" />
+                                                  <span className="text-emerald-300">Copiado</span>
+                                                </>
+                                              ) : (
+                                                <>
+                                                  <Copy className="w-3 h-3" />
+                                                  <span>Copiar IBAN</span>
+                                                </>
+                                              )}
+                                            </button>
+                                          </div>
+                                          <div className="font-mono text-[11px] font-bold text-slate-100 break-all">
+                                            {chatPaymentInfo.ibanGrouped}
+                                          </div>
+                                        </div>
+                                      )}
+                                      {chatPaymentInfo.kind === 'plazo_pagare' && chatPaymentInfo.noteText && (
+                                        <p className="text-[10px] text-amber-200/80 leading-snug pt-0.5">
+                                          {chatPaymentInfo.noteText}
+                                        </p>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
                                   <button
                                     type="button"
@@ -5871,22 +6269,45 @@ export default function RawMaterialsPortal({
                       </div>
                     </div>
 
-                    <div className="pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-1 bg-slate-50 p-3 rounded-lg">
-                      <div className="font-bold text-slate-800 flex items-center justify-between">
-                        <span>Forma de pago:</span>
-                        <span className="font-mono text-purple-800">
-                          {selectedInvoiceOrder.paymentMethod === 'pagare' || selectedInvoiceOrder.promissoryNoteNumber
-                            ? `Pago aplazado mediante pagaré${selectedInvoiceOrder.promissoryDaysTerm ? ` a ${selectedInvoiceOrder.promissoryDaysTerm} días` : ''}`
-                            : 'Pago inmediato (al contado)'}
-                        </span>
-                      </div>
-                      {(selectedInvoiceOrder.paymentMethod === 'pagare' || selectedInvoiceOrder.promissoryNoteNumber) && (
-                        <div className="text-[11px] text-slate-600 flex justify-between pt-0.5">
-                          <span>Nº Pagaré: <strong className="font-mono text-slate-800">{selectedInvoiceOrder.promissoryNoteNumber || '—'}</strong></span>
-                          <span>Vencimiento: <strong className="font-mono text-slate-800">{selectedInvoiceOrder.promissoryDueDate ? new Date(selectedInvoiceOrder.promissoryDueDate).toLocaleDateString('es-ES') : '—'}</strong></span>
+                    {(() => {
+                      const modalPaymentInfo = resolveInvoicePaymentSummary(selectedInvoiceOrder);
+                      return (
+                        <div className="pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-1 bg-slate-50 p-3 rounded-lg">
+                          <div className="font-bold text-slate-800 flex items-center justify-between gap-2">
+                            <span>Forma de pago:</span>
+                            <span className="font-mono text-purple-800 text-right">
+                              {modalPaymentInfo.label}
+                            </span>
+                          </div>
+                          {modalPaymentInfo.kind === 'formal_pagare' && (
+                            <div className="text-[11px] text-slate-600 flex justify-between pt-0.5">
+                              <span>Nº Pagaré: <strong className="font-mono text-slate-800">{modalPaymentInfo.promissoryNoteNumber || '—'}</strong></span>
+                              <span>Vencimiento: <strong className="font-mono text-slate-800">{modalPaymentInfo.dueDateText || '—'}</strong></span>
+                            </div>
+                          )}
+                          {(modalPaymentInfo.kind === 'plazo_transferencia' || modalPaymentInfo.kind === 'plazo_pagare') && (
+                            <div className="text-[11px] text-slate-600 flex flex-wrap justify-between gap-2 pt-0.5">
+                              {modalPaymentInfo.termDays !== null && (
+                                <span>Plazo acordado: <strong className="font-mono text-slate-800">{modalPaymentInfo.termDays} días naturales</strong></span>
+                              )}
+                              {modalPaymentInfo.dueDateText && (
+                                <span>Vencimiento: <strong className="font-mono text-slate-800">{modalPaymentInfo.dueDateText}</strong></span>
+                              )}
+                            </div>
+                          )}
+                          {modalPaymentInfo.ibanGrouped && (
+                            <div className="text-[11px] text-slate-700 pt-0.5">
+                              IBAN para recibir el pago: <strong className="font-mono text-slate-900">{modalPaymentInfo.ibanGrouped}</strong>
+                            </div>
+                          )}
+                          {modalPaymentInfo.noteText && (
+                            <div className="text-[11px] text-slate-500 pt-0.5">
+                              {modalPaymentInfo.noteText}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
                   </>
                 );
               })()}
@@ -7691,51 +8112,68 @@ export default function RawMaterialsPortal({
                 <div className="space-y-2">
                   {manualInvoiceItems.map((item, idx) => {
                     const lineSubtotal = (Number(item.quantity) || 0) * (Number(item.unitPrice) || 0);
+                    const titleInputId = `manual-invoice-item-title-${idx}`;
+                    const qtyInputId = `manual-invoice-item-qty-${idx}`;
+                    const priceInputId = `manual-invoice-item-price-${idx}`;
                     return (
-                      <div key={idx} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-950 p-2.5 rounded-xl border border-slate-800">
-                        <input
-                          type="text"
-                          value={item.title}
-                          onChange={(e) => handleUpdateManualInvoiceItem(idx, 'title', e.target.value)}
-                          placeholder="Descripción del concepto"
-                          className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
-                        />
-                        <div className="flex items-center gap-2">
-                          <div className="w-20">
+                      <div key={idx} className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5 bg-slate-950 p-3 rounded-xl border border-slate-800">
+                        <div className="flex-1 min-w-0">
+                          <label htmlFor={titleInputId} className="block text-[11px] font-medium text-slate-400 mb-1">
+                            Concepto
+                          </label>
+                          <input
+                            id={titleInputId}
+                            type="text"
+                            value={item.title}
+                            onChange={(e) => handleUpdateManualInvoiceItem(idx, 'title', e.target.value)}
+                            placeholder="Descripción del concepto"
+                            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        <div className="flex flex-wrap sm:flex-nowrap items-end gap-2">
+                          <div className="w-[calc(50%-0.85rem)] sm:w-28">
+                            <label htmlFor={qtyInputId} className="block text-[11px] font-medium text-slate-400 mb-1 whitespace-nowrap">
+                              Unidades vendidas
+                            </label>
                             <input
+                              id={qtyInputId}
                               type="number"
                               min="1"
                               value={item.quantity}
                               onChange={(e) => handleUpdateManualInvoiceItem(idx, 'quantity', e.target.value)}
-                              placeholder="Cant"
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white text-center focus:outline-none focus:border-amber-500"
                             />
                           </div>
-                          <span className="text-slate-500 text-xs">x</span>
-                          <div className="w-24">
+                          <span className="text-slate-500 text-xs pb-2">x</span>
+                          <div className="w-[calc(50%-0.85rem)] sm:w-32">
+                            <label htmlFor={priceInputId} className="block text-[11px] font-medium text-slate-400 mb-1 whitespace-nowrap">
+                              Precio unitario (€)
+                            </label>
                             <input
+                              id={priceInputId}
                               type="number"
                               step="0.01"
                               min="0"
                               value={item.unitPrice}
                               onChange={(e) => handleUpdateManualInvoiceItem(idx, 'unitPrice', e.target.value)}
-                              placeholder="Precio €"
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white text-right focus:outline-none focus:border-amber-500"
                             />
                           </div>
-                          <div className="w-24 text-right font-mono font-bold text-xs text-amber-300 px-1">
-                            {formatNumber(lineSubtotal)} €
+                          <div className="flex items-center justify-end gap-1.5 w-full sm:w-auto pb-0.5">
+                            <div className="sm:w-24 text-right font-mono font-bold text-xs text-amber-300 px-1 py-1">
+                              {formatNumber(lineSubtotal)} €
+                            </div>
+                            {manualInvoiceItems.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveManualInvoiceItem(idx)}
+                                className="p-1 text-slate-500 hover:text-rose-400 transition cursor-pointer"
+                                title="Eliminar línea"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
-                          {manualInvoiceItems.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveManualInvoiceItem(idx)}
-                              className="p-1 text-slate-500 hover:text-rose-400 transition cursor-pointer"
-                              title="Eliminar línea"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
                         </div>
                       </div>
                     );
@@ -7786,6 +8224,188 @@ export default function RawMaterialsPortal({
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white text-right focus:outline-none focus:border-amber-500"
                   />
                 </div>
+              </div>
+
+              {/* Payment Method Section */}
+              <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
+                    <CreditCard className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Forma de pago</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">Obligatoria</span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label
+                    className={`p-2.5 rounded-xl border cursor-pointer transition text-left ${
+                      manualInvoicePaymentMethod === 'contado_transferencia'
+                        ? 'bg-amber-500/15 border-amber-500/60 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <input
+                        type="radio"
+                        name="manualInvoicePaymentMethod"
+                        checked={manualInvoicePaymentMethod === 'contado_transferencia'}
+                        onChange={() => {
+                          setManualInvoicePaymentMethod('contado_transferencia');
+                          if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                        }}
+                        className="mt-0.5 text-amber-500 focus:ring-amber-500"
+                      />
+                      <div>
+                        <div className="text-xs font-bold">Al contado (inmediato)</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                          Transferencia bancaria al IBAN indicado.
+                        </div>
+                      </div>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`p-2.5 rounded-xl border cursor-pointer transition text-left ${
+                      manualInvoicePaymentMethod === 'plazo_transferencia'
+                        ? 'bg-amber-500/15 border-amber-500/60 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <input
+                        type="radio"
+                        name="manualInvoicePaymentMethod"
+                        checked={manualInvoicePaymentMethod === 'plazo_transferencia'}
+                        onChange={() => {
+                          setManualInvoicePaymentMethod('plazo_transferencia');
+                          if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                        }}
+                        className="mt-0.5 text-amber-500 focus:ring-amber-500"
+                      />
+                      <div>
+                        <div className="text-xs font-bold">A plazo (transferencia bancaria)</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                          Plazo acordado e IBAN de destino.
+                        </div>
+                      </div>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`p-2.5 rounded-xl border cursor-pointer transition text-left ${
+                      manualInvoicePaymentMethod === 'plazo_pagare'
+                        ? 'bg-amber-500/15 border-amber-500/60 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <input
+                        type="radio"
+                        name="manualInvoicePaymentMethod"
+                        checked={manualInvoicePaymentMethod === 'plazo_pagare'}
+                        onChange={() => {
+                          setManualInvoicePaymentMethod('plazo_pagare');
+                          if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                        }}
+                        className="mt-0.5 text-amber-500 focus:ring-amber-500"
+                      />
+                      <div>
+                        <div className="text-xs font-bold">A plazo (pagaré)</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                          Indica vencimiento sin emitir pagaré.
+                        </div>
+                      </div>
+                    </div>
+                  </label>
+                </div>
+
+                {(manualInvoicePaymentMethod === 'plazo_transferencia' || manualInvoicePaymentMethod === 'plazo_pagare') && (() => {
+                  const trimmedTerm = manualInvoicePaymentTermDays.trim();
+                  const validDaysPreview = /^\d+$/.test(trimmedTerm) && Number(trimmedTerm) >= 1 && Number(trimmedTerm) <= 365
+                    ? Number(trimmedTerm)
+                    : null;
+                  const estimatedDueDate = validDaysPreview !== null
+                    ? new Date(Date.now() + validDaysPreview * 24 * 60 * 60 * 1000).toLocaleDateString('es-ES')
+                    : null;
+                  return (
+                    <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label htmlFor="manual-invoice-term-days" className="text-[11px] font-semibold text-slate-300">
+                          Plazo acordado (días naturales, 1–365) <span className="text-rose-400">*</span>
+                        </label>
+                        {estimatedDueDate && (
+                          <span className="text-[11px] font-mono text-amber-300">
+                            Vencimiento estimado: {estimatedDueDate}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(['30', '60', '90'] as const).map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setManualInvoicePaymentTermDays(preset);
+                              if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                              manualInvoicePaymentTermDays.trim() === preset
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/60'
+                                : 'bg-slate-950 text-slate-300 border-slate-700 hover:border-slate-600'
+                            }`}
+                          >
+                            {preset} días
+                          </button>
+                        ))}
+                        <input
+                          id="manual-invoice-term-days"
+                          type="number"
+                          min="1"
+                          max="365"
+                          step="1"
+                          value={manualInvoicePaymentTermDays}
+                          onChange={(e) => {
+                            setManualInvoicePaymentTermDays(e.target.value);
+                            if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                          }}
+                          placeholder="Días (1-365)"
+                          className="w-28 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white text-center focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                      {manualInvoicePaymentMethod === 'plazo_pagare' && (
+                        <div className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-2 leading-snug">
+                          Esta indicación refleja la forma de pago acordada en la factura. No genera ni firma automáticamente ningún pagaré.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(manualInvoicePaymentMethod === 'contado_transferencia' || manualInvoicePaymentMethod === 'plazo_transferencia') && (
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-1.5">
+                    <label htmlFor="manual-invoice-seller-iban" className="block text-[11px] font-semibold text-slate-300">
+                      IBAN para recibir el pago <span className="text-rose-400">*</span>
+                    </label>
+                    <input
+                      id="manual-invoice-seller-iban"
+                      type="text"
+                      value={manualInvoiceSellerIban}
+                      onChange={(e) => {
+                        setManualInvoiceSellerIban(e.target.value);
+                        if (manualInvoicePaymentError) setManualInvoicePaymentError('');
+                      }}
+                      placeholder="Introduce manualmente el IBAN (ej. ES21 0049 1500 0512 3456 7890)"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                    />
+                    <p className="text-[10px] text-slate-400">
+                      Se validará conforme a ISO 13616 (módulo 97) y se guardará únicamente en esta factura.
+                    </p>
+                  </div>
+                )}
+
+                {manualInvoicePaymentError && (
+                  <p className="text-[11px] text-rose-400 font-medium">{manualInvoicePaymentError}</p>
+                )}
               </div>
 
               {/* Totals Summary Card */}
