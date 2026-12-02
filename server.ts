@@ -1249,9 +1249,47 @@ function invalidateGlobalCatalogCache(key?: keyof GlobalCatalogCache) {
   }
 }
 
+let marketGateRevisionSequence = 0;
+const studentMarketGateRevisions = new Map<string, number>();
+
+function nextMarketGateRevisionValue(): number {
+  marketGateRevisionSequence += 1;
+  return marketGateRevisionSequence;
+}
+
+function getStudentMarketGateRevision(studentId: string): number | undefined {
+  if (!studentId) return undefined;
+  return studentMarketGateRevisions.get(String(studentId).trim());
+}
+
+function getOrInitStudentMarketGateRevision(studentId: string): number {
+  const sId = String(studentId || '').trim();
+  if (!sId) return nextMarketGateRevisionValue();
+  const existing = studentMarketGateRevisions.get(sId);
+  if (existing && existing > 0) return existing;
+  const created = nextMarketGateRevisionValue();
+  studentMarketGateRevisions.set(sId, created);
+  return created;
+}
+
+function bumpStudentMarketGateRevision(studentId?: string | null): number | undefined {
+  if (!studentId) return undefined;
+  const sId = String(studentId).trim();
+  if (!sId) return undefined;
+  const nextVal = nextMarketGateRevisionValue();
+  studentMarketGateRevisions.set(sId, nextVal);
+  return nextVal;
+}
+
+function bumpAllStudentMarketGateRevisions(): void {
+  studentMarketGateRevisions.clear();
+  marketGateRevisionSequence += 1;
+}
+
 function clearAllSessionCaches() {
   studentSessionCache.clear();
   invalidateGlobalCatalogCache();
+  bumpAllStudentMarketGateRevisions();
 }
 
 const inFlightOperations = new Map<string, Promise<any>>();
@@ -9612,6 +9650,7 @@ app.put('/api/users/:id', requireTeacher, async (req, res) => {
 
   writeDb(db);
   globalCatalogCache.users = null;
+  bumpStudentMarketGateRevision(user.id);
   res.json({ user: sanitizeUserRecord(user, true) });
 });
 
@@ -10189,6 +10228,7 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
       });
 
       writeDb(db);
+      bumpStudentMarketGateRevision(userId);
     }
 
     return res.json({
@@ -12148,6 +12188,7 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
     }
 
     const { _postCommitData, ...publicResponse } = (responseData || {}) as any;
+    bumpStudentMarketGateRevision(studentId);
     return res.json(publicResponse);
   } catch (err: any) {
     console.error('[Buy-Rent Concurrency Error]:', err);
@@ -18941,91 +18982,596 @@ function computeStudentMarketGate(params: {
   };
 }
 
-app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
-  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+interface MarketAccessCanonicalUser {
+  id: string;
+  name: string;
+  username: string;
+  accountNumber: string;
+  balance: number;
+  role: 'teacher' | 'student';
+  level: 1 | 2 | 3;
+}
+
+type MarketAccessVerificationResult =
+  | {
+      allowed: true;
+      isTeacher: true;
+      canonicalUser?: undefined;
+      marketGate?: undefined;
+    }
+  | {
+      allowed: true;
+      isTeacher: false;
+      canonicalUser: MarketAccessCanonicalUser;
+      marketGate: ReturnType<typeof computeStudentMarketGate>;
+    }
+  | {
+      allowed: false;
+      isTeacher: false;
+      statusCode: 401 | 403 | 404 | 503;
+      error: string;
+      marketGate?: ReturnType<typeof computeStudentMarketGate>;
+    };
+
+interface VerifyStudentMarketAccessDeps {
+  hasDbPool?: boolean;
+  queryFn?: (text: string, params?: any[]) => Promise<{ rows: any[] } | null>;
+  readDbFn?: () => DatabaseSchema;
+  preloadedUser?: MarketAccessCanonicalUser | null;
+  preloadedAcquisitions?: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }>;
+  preloadedPurchasedVehicles?: Array<{ vehicleType?: string }>;
+  preloadedEmployees?: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }>;
+}
+
+async function verifyStudentMarketAccess(
+  authUser: AuthenticatedUser | undefined,
+  deps: VerifyStudentMarketAccessDeps = {}
+): Promise<MarketAccessVerificationResult> {
   if (!authUser || !authUser.id) {
-    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+    return {
+      allowed: false,
+      isTeacher: false,
+      statusCode: 401,
+      error: 'No autorizado: se requiere una sesión válida.'
+    };
   }
 
-  if (authUser.role !== 'student') {
-    return res.status(403).json({ error: 'Acceso denegado: este endpoint es exclusivo para alumnos.' });
+  // Teachers always keep full unrestricted access to Mercado & Mensajería
+  if (authUser.role === 'teacher') {
+    return {
+      allowed: true,
+      isTeacher: true
+    };
   }
 
-  // Identity is taken exclusively from the verified HMAC token (authUser.id).
-  // Reject explicit attempts to inspect another student's hub data.
-  const requestedId = String((req.headers['x-student-id'] as string) || (req.query.studentId as string) || (req.query.userId as string) || '').trim();
-  if (requestedId && requestedId !== authUser.id) {
-    console.warn(`[Security Alert HubBootstrap] Alumno ${authUser.id} intentó consultar el Hub de ${requestedId}`);
-    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los datos de otro alumno.' });
-  }
+  const hasDbPool = deps.hasDbPool !== undefined ? deps.hasDbPool : Boolean(dbPool);
+  const queryFn = deps.queryFn || ((text: string, params?: any[]) => safeDbQuery(text, params));
+  const readDbFn = deps.readDbFn || readDb;
 
-  const cleanId = authUser.id;
-  let canonicalUser: User | null = null;
-  let usedPg = false;
+  const cleanId = String(authUser.id).trim();
+  let canonicalUser: MarketAccessCanonicalUser | null = deps.preloadedUser || null;
+  let memDbSnapshot: DatabaseSchema | null = null;
 
-  if (dbPool) {
-    try {
-      const userRes = await safeDbQuery(
-        `SELECT id, alumno, saldo, usuario, account_number, role, level
-         FROM cuentas
-         WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
-         LIMIT 1`,
-        [cleanId]
-      );
-      if (userRes && Array.isArray(userRes.rows)) {
-        usedPg = true;
+  if (!canonicalUser) {
+    if (hasDbPool) {
+      try {
+        const userRes = await queryFn(
+          `SELECT id, alumno, saldo, usuario, account_number, role, level
+           FROM cuentas
+           WHERE id = $1 OR LOWER(usuario) = LOWER($1)
+           LIMIT 1`,
+          [cleanId]
+        );
+        if (!userRes || !Array.isArray(userRes.rows)) {
+          return {
+            allowed: false,
+            isTeacher: false,
+            statusCode: 503,
+            error: 'No se pudo verificar el acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+          };
+        }
         if (userRes.rows.length === 0) {
-          return res.status(404).json({ error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' });
+          return {
+            allowed: false,
+            isTeacher: false,
+            statusCode: 404,
+            error: 'Alumno no encontrado en el sistema. Inicia sesión nuevamente.'
+          };
         }
         const row = userRes.rows[0];
+        const dbRole = String(row.role || '').trim().toLowerCase();
+        if (dbRole !== 'student' && dbRole !== 'alumno' && dbRole !== 'estudiante') {
+          return {
+            allowed: false,
+            isTeacher: false,
+            statusCode: 403,
+            error: 'Acceso denegado: la cuenta no corresponde a un alumno autorizado para operar en el Mercado.'
+          };
+        }
         canonicalUser = {
           id: String(row.id),
-          name: String(row.alumno),
+          name: String(row.alumno || ''),
           username: row.usuario ? String(row.usuario) : cleanId,
           accountNumber: String(row.account_number || ''),
           balance: Number(row.saldo || 0),
           role: 'student',
           level: (Number(row.level || 1) as 1 | 2 | 3)
         };
+      } catch (dbErr) {
+        console.error('[Market Access Guard] Error consultando cuenta de alumno en PostgreSQL (fail closed):', dbErr);
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 503,
+          error: 'No se pudo verificar el acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+        };
       }
-    } catch (dbErr) {
-      console.warn('[Hub Bootstrap] Error consultando alumno en PostgreSQL:', dbErr);
+    } else {
+      try {
+        memDbSnapshot = readDbFn();
+        const memUser = (memDbSnapshot.users || []).find(
+          (u) => (u.id === cleanId || (u.username && u.username.toLowerCase() === cleanId.toLowerCase())) && u.role === 'student'
+        );
+        if (!memUser) {
+          return {
+            allowed: false,
+            isTeacher: false,
+            statusCode: 404,
+            error: 'Alumno no encontrado en el sistema. Inicia sesión nuevamente.'
+          };
+        }
+        canonicalUser = {
+          id: memUser.id,
+          name: memUser.name,
+          username: memUser.username,
+          accountNumber: memUser.accountNumber,
+          balance: Number(memUser.balance || 0),
+          role: 'student',
+          level: (Number(memUser.level || 1) as 1 | 2 | 3)
+        };
+      } catch (memErr) {
+        console.error('[Market Access Guard] Error leyendo datos locales de alumno (fail closed):', memErr);
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 503,
+          error: 'No se pudo verificar el acceso al Mercado en este momento. Inténtalo de nuevo más tarde.'
+        };
+      }
     }
-  }
-
-  let db: DatabaseSchema | null = null;
-  if (!canonicalUser) {
-    db = readDb();
-    const memUser = (db.users || []).find(
-      (u) => (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
-    );
-    if (!memUser) {
-      return res.status(404).json({ error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' });
-    }
-    canonicalUser = {
-      id: memUser.id,
-      name: memUser.name,
-      username: memUser.username,
-      accountNumber: memUser.accountNumber,
-      balance: Number(memUser.balance || 0),
-      role: 'student',
-      level: (Number(memUser.level || 1) as 1 | 2 | 3)
-    };
   }
 
   const sId = canonicalUser.id;
   const userLevel = Number(canonicalUser.level || 1);
 
+  let telecomContracts: Array<{ status?: string }> = [];
+  let officeOrders: Array<{ items?: any[]; cartItems?: any[] }> = [];
+  let acquisitions: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }> = deps.preloadedAcquisitions || [];
+  let electricityContracts: Array<{ status?: string; propertyId?: string }> = [];
+  let purchasedVehicles: Array<{ vehicleType?: string }> = deps.preloadedPurchasedVehicles || [];
+  let employees: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }> = deps.preloadedEmployees || [];
+
+  if (hasDbPool) {
+    try {
+      const [
+        telConRes,
+        offOrdRes,
+        acqRes,
+        elecConRes,
+        vehRes,
+        empRes
+      ] = await Promise.all([
+        queryFn(
+          `SELECT estado FROM contratos_telecom WHERE alumno_id = $1 AND estado = 'active' LIMIT 1`,
+          [sId]
+        ),
+        queryFn(
+          `SELECT items FROM pedidos_oficina WHERE alumno_id = $1`,
+          [sId]
+        ),
+        userLevel >= 2 && !deps.preloadedAcquisitions
+          ? queryFn(`SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo FROM adquisiciones WHERE alumno_id = $1`, [sId])
+          : Promise.resolve({ rows: [] }),
+        userLevel >= 2
+          ? queryFn(`SELECT inmueble_id, estado FROM contratos_electricos WHERE alumno_id = $1 AND estado = 'active'`, [sId])
+          : Promise.resolve({ rows: [] }),
+        userLevel >= 2 && !deps.preloadedPurchasedVehicles
+          ? queryFn(`SELECT vehiculo_tipo FROM vehiculos_comprados WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' LIMIT 1`, [sId])
+          : Promise.resolve({ rows: [] }),
+        userLevel >= 2 && !deps.preloadedEmployees
+          ? queryFn(`SELECT puesto, estado FROM empleados_contratados WHERE alumno_id = $1`, [sId])
+          : Promise.resolve({ rows: [] })
+      ]);
+
+      if (
+        !telConRes || !Array.isArray(telConRes.rows) ||
+        !offOrdRes || !Array.isArray(offOrdRes.rows) ||
+        (userLevel >= 2 && !deps.preloadedAcquisitions && (!acqRes || !Array.isArray(acqRes.rows))) ||
+        (userLevel >= 2 && (!elecConRes || !Array.isArray(elecConRes.rows))) ||
+        (userLevel >= 2 && !deps.preloadedPurchasedVehicles && (!vehRes || !Array.isArray(vehRes.rows))) ||
+        (userLevel >= 2 && !deps.preloadedEmployees && (!empRes || !Array.isArray(empRes.rows)))
+      ) {
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 503,
+          error: 'No se pudieron verificar los requisitos de acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+        };
+      }
+
+      telecomContracts = telConRes.rows.map((r: any) => ({ status: String(r.estado || '') }));
+      officeOrders = offOrdRes.rows.map((r: any) => {
+        let parsedItems: any[] = [];
+        if (r.items) {
+          try {
+            parsedItems = typeof r.items === 'string' ? JSON.parse(r.items) : r.items;
+          } catch {
+            parsedItems = [];
+          }
+        }
+        return { items: Array.isArray(parsedItems) ? parsedItems : [] };
+      });
+
+      if (userLevel >= 2) {
+        if (!deps.preloadedAcquisitions && acqRes) {
+          acquisitions = acqRes.rows.map((r: any) => ({
+            id: String(r.id),
+            propertyId: String(r.inmueble_id || ''),
+            propertyType: String(r.inmueble_tipo || ''),
+            propertyTitle: String(r.inmueble_titulo || '')
+          }));
+        }
+        if (elecConRes) {
+          electricityContracts = elecConRes.rows.map((r: any) => ({
+            propertyId: r.inmueble_id ? String(r.inmueble_id) : undefined,
+            status: String(r.estado || '')
+          }));
+        }
+        if (!deps.preloadedPurchasedVehicles && vehRes) {
+          purchasedVehicles = vehRes.rows.map((r: any) => ({
+            vehicleType: String(r.vehiculo_tipo || '')
+          }));
+        }
+        if (!deps.preloadedEmployees && empRes) {
+          employees = empRes.rows.map((r: any) => ({
+            role: String(r.puesto || ''),
+            status: String(r.estado || 'activo')
+          }));
+        }
+      }
+    } catch (dbErr) {
+      console.error('[Market Access Guard] Error verificando requisitos en PostgreSQL (fail closed):', dbErr);
+      return {
+        allowed: false,
+        isTeacher: false,
+        statusCode: 503,
+        error: 'No se pudieron verificar los requisitos de acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+      };
+    }
+  } else {
+    try {
+      const memDb = memDbSnapshot || readDbFn();
+      telecomContracts = (memDb.telecomContracts || []).filter((c) => c.studentId === sId);
+      officeOrders = (memDb.officeOrders || []).filter((o) => o.studentId === sId);
+      if (userLevel >= 2) {
+        if (!deps.preloadedAcquisitions) {
+          acquisitions = (memDb.acquisitions || []).filter((a) => a.studentId === sId);
+        }
+        electricityContracts = (memDb.electricityContracts || []).filter((ec) => ec.studentId === sId);
+        if (!deps.preloadedPurchasedVehicles) {
+          purchasedVehicles = (memDb.purchasedVehicles || []).filter((v) => v.studentId === sId);
+        }
+        if (!deps.preloadedEmployees) {
+          employees = (memDb.hiredEmployees || []).filter((e) => e.studentId === sId);
+        }
+      }
+    } catch (memErr) {
+      console.error('[Market Access Guard] Error leyendo requisitos en almacenamiento local (fail closed):', memErr);
+      return {
+        allowed: false,
+        isTeacher: false,
+        statusCode: 503,
+        error: 'No se pudieron verificar los requisitos de acceso al Mercado en este momento. Inténtalo de nuevo más tarde.'
+      };
+    }
+  }
+
+  const marketGate = computeStudentMarketGate({
+    level: userLevel,
+    telecomContracts,
+    officeOrders,
+    acquisitions,
+    electricityContracts,
+    purchasedVehicles,
+    employees
+  });
+
+  if (!marketGate.canAccessMarket) {
+    const missingReqs: string[] = [];
+    if (!marketGate.hasTelecomContract) missingReqs.push('contrato de telecomunicaciones activo');
+    if (!marketGate.hasOfficeDevice) missingReqs.push('ordenador o teléfono de oficina');
+    if (userLevel >= 2) {
+      if (!marketGate.hasWarehouse) missingReqs.push('nave industrial o almacén');
+      if (!marketGate.hasElectricityInWarehouse) missingReqs.push('suministro eléctrico activo en el almacén');
+      if (!marketGate.hasForklift) missingReqs.push('carretilla elevadora');
+      if (!marketGate.hasWarehouseWorker) missingReqs.push('mozo de almacén contratado');
+    }
+    const detail = missingReqs.length > 0 ? ` Requisitos pendientes: ${missingReqs.join(', ')}.` : '';
+    return {
+      allowed: false,
+      isTeacher: false,
+      statusCode: 403,
+      error: `Acceso denegado al Mercado (Nivel ${userLevel}): no cumples los requisitos mínimos establecidos para tu nivel.${detail}`,
+      marketGate
+    };
+  }
+
+  return {
+    allowed: true,
+    isTeacher: false,
+    canonicalUser,
+    marketGate
+  };
+}
+
+async function ensureStudentMarketAccess(
+  req: express.Request,
+  res: express.Response,
+  deps?: VerifyStudentMarketAccessDeps
+): Promise<{ isTeacher: true; canonicalUser?: undefined; marketGate?: undefined } | { isTeacher: false; canonicalUser: MarketAccessCanonicalUser; marketGate: ReturnType<typeof computeStudentMarketGate> } | null> {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  const result = await verifyStudentMarketAccess(authUser, deps);
+  if (!result.allowed || 'statusCode' in result) {
+    const denied = result as Extract<MarketAccessVerificationResult, { allowed: false }>;
+    res.status(denied.statusCode || 403).json({
+      error: denied.error || 'Acceso denegado al Mercado.',
+      ...(denied.marketGate ? { marketGate: denied.marketGate } : {})
+    });
+    return null;
+  }
+  return result;
+}
+
+interface HubBootstrapClientCacheHint {
+  instanceId?: string | null;
+  revision?: number | string | null;
+  level?: number | string | null;
+}
+
+interface EvaluateHubBootstrapDeps {
+  hasDbPool?: boolean;
+  queryFn?: (text: string, params?: any[]) => Promise<{ rows: any[] } | null>;
+  readDbFn?: () => DatabaseSchema;
+  serverInstanceId?: string;
+  getRevisionFn?: (studentId: string) => number | undefined;
+  getOrInitRevisionFn?: (studentId: string) => number;
+}
+
+type EvaluateHubBootstrapResult =
+  | {
+      ok: false;
+      statusCode: 401 | 403 | 404 | 500 | 503;
+      error: string;
+    }
+  | {
+      ok: true;
+      statusCode: 200;
+      body: {
+        success: true;
+        user: any;
+        marketGate: ReturnType<typeof computeStudentMarketGate> | null;
+        marketGateCached: boolean;
+        marketGateCacheMeta: {
+          serverInstanceId: string;
+          revision: number;
+          level: number;
+        } | null;
+        pendingPriceAlerts: RawMaterialAnnouncement[];
+      };
+    };
+
+function mapPriceAlertsFromRows(rows: any[], studentId: string): RawMaterialAnnouncement[] {
+  return rows
+    .map((row: any) => {
+      let parsedPriceAlert: any = undefined;
+      if (row.price_alert) {
+        try {
+          parsedPriceAlert = typeof row.price_alert === 'string' ? JSON.parse(row.price_alert) : row.price_alert;
+        } catch {
+          parsedPriceAlert = undefined;
+        }
+      }
+      return {
+        id: String(row.id),
+        materialType: String(row.material_type || 'hierro') as any,
+        title: String(row.title || ''),
+        presentation: String(row.presentation || 'Unidades'),
+        unitWeightKg: Number(row.unit_weight_kg || 0),
+        isPallet: Boolean(row.is_pallet),
+        pricePerUnit: Number(row.price_per_unit || 0),
+        description: '',
+        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+        durationDays: 'indefinido' as const,
+        stock: 'ilimitado' as const,
+        active: Boolean(row.active),
+        sellerId: row.seller_id ? String(row.seller_id) : undefined,
+        isDesTornillo: Boolean(row.is_des_tornillo),
+        priceAlert: parsedPriceAlert
+      };
+    })
+    .filter((a: RawMaterialAnnouncement) => a.sellerId === studentId && a.priceAlert && a.priceAlert.active === true);
+}
+
+async function evaluateHubBootstrap(
+  authUser: AuthenticatedUser | undefined,
+  requestedIdInput: string = '',
+  clientCacheHint: HubBootstrapClientCacheHint = {},
+  deps: EvaluateHubBootstrapDeps = {}
+): Promise<EvaluateHubBootstrapResult> {
+  if (!authUser || !authUser.id) {
+    return { ok: false, statusCode: 401, error: 'No autorizado: se requiere una sesión válida.' };
+  }
+
+  if (authUser.role !== 'student') {
+    return { ok: false, statusCode: 403, error: 'Acceso denegado: este endpoint es exclusivo para alumnos.' };
+  }
+
+  const requestedId = String(requestedIdInput || '').trim();
+  if (requestedId && requestedId !== authUser.id) {
+    console.warn(`[Security Alert HubBootstrap] Alumno ${authUser.id} intentó consultar el Hub de ${requestedId}`);
+    return { ok: false, statusCode: 403, error: 'Acceso denegado: no tienes permiso para consultar los datos de otro alumno.' };
+  }
+
+  const hasDbPool = deps.hasDbPool !== undefined ? deps.hasDbPool : Boolean(dbPool);
+  const queryFn = deps.queryFn || ((text: string, params?: any[]) => safeDbQuery(text, params));
+  const readDbFn = deps.readDbFn || readDb;
+  const activeInstanceId = deps.serverInstanceId || SERVER_INSTANCE_ID;
+  const getRevisionFn = deps.getRevisionFn || getStudentMarketGateRevision;
+  const getOrInitRevisionFn = deps.getOrInitRevisionFn || getOrInitStudentMarketGateRevision;
+
+  const cleanId = authUser.id;
+  let canonicalUser: User | null = null;
+  let memDb: DatabaseSchema | null = null;
+
+  if (hasDbPool) {
+    try {
+      const userRes = await queryFn(
+        `SELECT id, alumno, saldo, usuario, account_number, role, level
+         FROM cuentas
+         WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
+         LIMIT 1`,
+        [cleanId]
+      );
+      if (!userRes || !Array.isArray(userRes.rows)) {
+        return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
+      }
+      if (userRes.rows.length === 0) {
+        return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
+      }
+      const row = userRes.rows[0];
+      canonicalUser = {
+        id: String(row.id),
+        name: String(row.alumno),
+        username: row.usuario ? String(row.usuario) : cleanId,
+        accountNumber: String(row.account_number || ''),
+        balance: Number(row.saldo || 0),
+        role: 'student',
+        level: (Number(row.level || 1) as 1 | 2 | 3)
+      };
+    } catch (dbErr) {
+      console.error('[Hub Bootstrap] Error consultando alumno en PostgreSQL (fail closed):', dbErr);
+      return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
+    }
+  } else {
+    try {
+      memDb = readDbFn();
+      const memUser = (memDb.users || []).find(
+        (u) => (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
+      );
+      if (!memUser) {
+        return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
+      }
+      canonicalUser = {
+        id: memUser.id,
+        name: memUser.name,
+        username: memUser.username,
+        accountNumber: memUser.accountNumber,
+        balance: Number(memUser.balance || 0),
+        role: 'student',
+        level: (Number(memUser.level || 1) as 1 | 2 | 3)
+      };
+    } catch (memErr) {
+      console.error('[Hub Bootstrap] Error leyendo alumno en almacenamiento local (fail closed):', memErr);
+      return { ok: false, statusCode: 503, error: 'No se pudo cargar la sesión del alumno.' };
+    }
+  }
+
+  const sId = canonicalUser.id;
+  const userLevel = Number(canonicalUser.level || 1);
+
+  const hintInstance = typeof clientCacheHint?.instanceId === 'string' ? clientCacheHint.instanceId.trim() : '';
+  const hintRevision = Number(clientCacheHint?.revision);
+  const hintLevel = Number(clientCacheHint?.level);
+  const existingServerRevision = getRevisionFn(sId);
+
+  const cacheHit = Boolean(
+    hintInstance &&
+    hintInstance === activeInstanceId &&
+    Number.isInteger(hintRevision) &&
+    hintRevision > 0 &&
+    existingServerRevision !== undefined &&
+    existingServerRevision === hintRevision &&
+    Number.isInteger(hintLevel) &&
+    hintLevel === userLevel
+  );
+
   try {
+    let pendingPriceAlerts: RawMaterialAnnouncement[] = [];
+
+    if (cacheHit) {
+      if (hasDbPool) {
+        const alertRes = await queryFn(
+          `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
+           FROM anuncios_materia_prima
+           WHERE seller_id = $1 AND price_alert IS NOT NULL
+           ORDER BY updated_at DESC`,
+          [sId]
+        );
+        if (!alertRes || !Array.isArray(alertRes.rows)) {
+          return { ok: false, statusCode: 503, error: 'Error al consultar alertas del mercado en la base de datos.' };
+        }
+        pendingPriceAlerts = mapPriceAlertsFromRows(alertRes.rows, sId);
+      } else {
+        const localDb = memDb || readDbFn();
+        pendingPriceAlerts = (localDb.rawMaterialAnnouncements || [])
+          .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
+          .map((a) => ({
+            id: a.id,
+            materialType: a.materialType,
+            title: a.title,
+            presentation: a.presentation,
+            unitWeightKg: a.unitWeightKg,
+            isPallet: a.isPallet,
+            pricePerUnit: a.pricePerUnit,
+            description: '',
+            updatedAt: a.updatedAt,
+            durationDays: 'indefinido' as const,
+            stock: 'ilimitado' as const,
+            active: a.active,
+            sellerId: a.sellerId,
+            isDesTornillo: a.isDesTornillo,
+            priceAlert: a.priceAlert
+          }));
+      }
+
+      return {
+        ok: true,
+        statusCode: 200,
+        body: {
+          success: true,
+          user: sanitizeUserRecord(canonicalUser, true),
+          marketGate: null,
+          marketGateCached: true,
+          marketGateCacheMeta: {
+            serverInstanceId: activeInstanceId,
+            revision: existingServerRevision!,
+            level: userLevel
+          },
+          pendingPriceAlerts
+        }
+      };
+    }
+
+    const preComputeRevision = getOrInitRevisionFn(sId);
+
     let telecomContracts: Array<{ status?: string }> = [];
     let officeOrders: Array<{ items?: any[]; cartItems?: any[] }> = [];
     let acquisitions: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }> = [];
     let electricityContracts: Array<{ status?: string; propertyId?: string }> = [];
     let purchasedVehicles: Array<{ vehicleType?: string }> = [];
     let employees: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }> = [];
-    let pendingPriceAlerts: RawMaterialAnnouncement[] = [];
 
-    if (dbPool && usedPg) {
+    if (hasDbPool) {
       const [
         telConRes,
         offOrdRes,
@@ -19035,27 +19581,27 @@ app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
         empRes,
         alertRes
       ] = await Promise.all([
-        safeDbQuery(
+        queryFn(
           `SELECT estado FROM contratos_telecom WHERE alumno_id = $1 AND estado = 'active' LIMIT 1`,
           [sId]
         ),
-        safeDbQuery(
+        queryFn(
           `SELECT items FROM pedidos_oficina WHERE alumno_id = $1`,
           [sId]
         ),
         userLevel >= 2
-          ? safeDbQuery(`SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo FROM adquisiciones WHERE alumno_id = $1`, [sId])
-          : Promise.resolve(null),
+          ? queryFn(`SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo FROM adquisiciones WHERE alumno_id = $1`, [sId])
+          : Promise.resolve({ rows: [] }),
         userLevel >= 2
-          ? safeDbQuery(`SELECT inmueble_id, estado FROM contratos_electricos WHERE alumno_id = $1 AND estado = 'active'`, [sId])
-          : Promise.resolve(null),
+          ? queryFn(`SELECT inmueble_id, estado FROM contratos_electricos WHERE alumno_id = $1 AND estado = 'active'`, [sId])
+          : Promise.resolve({ rows: [] }),
         userLevel >= 2
-          ? safeDbQuery(`SELECT vehiculo_tipo FROM vehiculos_comprados WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' LIMIT 1`, [sId])
-          : Promise.resolve(null),
+          ? queryFn(`SELECT vehiculo_tipo FROM vehiculos_comprados WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' LIMIT 1`, [sId])
+          : Promise.resolve({ rows: [] }),
         userLevel >= 2
-          ? safeDbQuery(`SELECT puesto, estado FROM empleados_contratados WHERE alumno_id = $1`, [sId])
-          : Promise.resolve(null),
-        safeDbQuery(
+          ? queryFn(`SELECT puesto, estado FROM empleados_contratados WHERE alumno_id = $1`, [sId])
+          : Promise.resolve({ rows: [] }),
+        queryFn(
           `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
            FROM anuncios_materia_prima
            WHERE seller_id = $1 AND price_alert IS NOT NULL
@@ -19064,89 +19610,73 @@ app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
         )
       ]);
 
-      if (telConRes?.rows) {
-        telecomContracts = telConRes.rows.map((r: any) => ({ status: String(r.estado || '') }));
+      if (
+        !telConRes || !Array.isArray(telConRes.rows) ||
+        !offOrdRes || !Array.isArray(offOrdRes.rows) ||
+        !alertRes || !Array.isArray(alertRes.rows) ||
+        (userLevel >= 2 && (!acqRes || !Array.isArray(acqRes.rows))) ||
+        (userLevel >= 2 && (!elecConRes || !Array.isArray(elecConRes.rows))) ||
+        (userLevel >= 2 && (!vehRes || !Array.isArray(vehRes.rows))) ||
+        (userLevel >= 2 && (!empRes || !Array.isArray(empRes.rows)))
+      ) {
+        return {
+          ok: false,
+          statusCode: 503,
+          error: 'No se pudieron verificar los requisitos de acceso al Mercado en la base de datos.'
+        };
       }
-      if (offOrdRes?.rows) {
-        officeOrders = offOrdRes.rows.map((r: any) => {
-          let parsedItems: any[] = [];
-          if (r.items) {
-            try {
-              parsedItems = typeof r.items === 'string' ? JSON.parse(r.items) : r.items;
-            } catch {
-              parsedItems = [];
-            }
+
+      telecomContracts = telConRes.rows.map((r: any) => ({ status: String(r.estado || '') }));
+      officeOrders = offOrdRes.rows.map((r: any) => {
+        let parsedItems: any[] = [];
+        if (r.items) {
+          try {
+            parsedItems = typeof r.items === 'string' ? JSON.parse(r.items) : r.items;
+          } catch {
+            parsedItems = [];
           }
-          return { items: Array.isArray(parsedItems) ? parsedItems : [] };
-        });
-      }
-      if (acqRes?.rows) {
-        acquisitions = acqRes.rows.map((r: any) => ({
-          id: String(r.id),
-          propertyId: String(r.inmueble_id || ''),
-          propertyType: String(r.inmueble_tipo || ''),
-          propertyTitle: String(r.inmueble_titulo || '')
-        }));
-      }
-      if (elecConRes?.rows) {
-        electricityContracts = elecConRes.rows.map((r: any) => ({
-          propertyId: r.inmueble_id ? String(r.inmueble_id) : undefined,
-          status: String(r.estado || '')
-        }));
-      }
-      if (vehRes?.rows) {
-        purchasedVehicles = vehRes.rows.map((r: any) => ({
-          vehicleType: String(r.vehiculo_tipo || '')
-        }));
-      }
-      if (empRes?.rows) {
-        employees = empRes.rows.map((r: any) => ({
-          role: String(r.puesto || ''),
-          status: String(r.estado || 'activo')
-        }));
-      }
-      if (alertRes?.rows) {
-        pendingPriceAlerts = alertRes.rows
-          .map((row: any) => {
-            let parsedPriceAlert: any = undefined;
-            if (row.price_alert) {
-              try {
-                parsedPriceAlert = typeof row.price_alert === 'string' ? JSON.parse(row.price_alert) : row.price_alert;
-              } catch {
-                parsedPriceAlert = undefined;
-              }
-            }
-            return {
-              id: String(row.id),
-              materialType: String(row.material_type || 'hierro') as any,
-              title: String(row.title || ''),
-              presentation: String(row.presentation || 'Unidades'),
-              unitWeightKg: Number(row.unit_weight_kg || 0),
-              isPallet: Boolean(row.is_pallet),
-              pricePerUnit: Number(row.price_per_unit || 0),
-              description: '',
-              updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
-              durationDays: 'indefinido' as const,
-              stock: 'ilimitado' as const,
-              active: Boolean(row.active),
-              sellerId: row.seller_id ? String(row.seller_id) : undefined,
-              isDesTornillo: Boolean(row.is_des_tornillo),
-              priceAlert: parsedPriceAlert
-            };
-          })
-          .filter((a: RawMaterialAnnouncement) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true);
-      }
-    } else {
-      const memDb = db || readDb();
-      telecomContracts = (memDb.telecomContracts || []).filter((c) => c.studentId === sId);
-      officeOrders = (memDb.officeOrders || []).filter((o) => o.studentId === sId);
+        }
+        return { items: Array.isArray(parsedItems) ? parsedItems : [] };
+      });
       if (userLevel >= 2) {
-        acquisitions = (memDb.acquisitions || []).filter((a) => a.studentId === sId);
-        electricityContracts = (memDb.electricityContracts || []).filter((ec) => ec.studentId === sId);
-        purchasedVehicles = (memDb.purchasedVehicles || []).filter((v) => v.studentId === sId);
-        employees = (memDb.hiredEmployees || []).filter((e) => e.studentId === sId);
+        if (acqRes?.rows) {
+          acquisitions = acqRes.rows.map((r: any) => ({
+            id: String(r.id),
+            propertyId: String(r.inmueble_id || ''),
+            propertyType: String(r.inmueble_tipo || ''),
+            propertyTitle: String(r.inmueble_titulo || '')
+          }));
+        }
+        if (elecConRes?.rows) {
+          electricityContracts = elecConRes.rows.map((r: any) => ({
+            propertyId: r.inmueble_id ? String(r.inmueble_id) : undefined,
+            status: String(r.estado || '')
+          }));
+        }
+        if (vehRes?.rows) {
+          purchasedVehicles = vehRes.rows.map((r: any) => ({
+            vehicleType: String(r.vehiculo_tipo || '')
+          }));
+        }
+        if (empRes?.rows) {
+          employees = empRes.rows.map((r: any) => ({
+            role: String(r.puesto || ''),
+            status: String(r.estado || 'activo')
+          }));
+        }
       }
-      pendingPriceAlerts = (memDb.rawMaterialAnnouncements || [])
+      pendingPriceAlerts = mapPriceAlertsFromRows(alertRes.rows, sId);
+    } else {
+      const localDb = memDb || readDbFn();
+      telecomContracts = (localDb.telecomContracts || []).filter((c) => c.studentId === sId);
+      officeOrders = (localDb.officeOrders || []).filter((o) => o.studentId === sId);
+      if (userLevel >= 2) {
+        acquisitions = (localDb.acquisitions || []).filter((a) => a.studentId === sId);
+        electricityContracts = (localDb.electricityContracts || []).filter((ec) => ec.studentId === sId);
+        purchasedVehicles = (localDb.purchasedVehicles || []).filter((v) => v.studentId === sId);
+        employees = (localDb.hiredEmployees || []).filter((e) => e.studentId === sId);
+      }
+      pendingPriceAlerts = (localDb.rawMaterialAnnouncements || [])
         .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
         .map((a) => ({
           id: a.id,
@@ -19177,16 +19707,55 @@ app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
       employees
     });
 
-    return res.json({
-      success: true,
-      user: sanitizeUserRecord(canonicalUser, true),
-      marketGate,
-      pendingPriceAlerts
-    });
+    const postComputeRevision = getRevisionFn(sId);
+    const canIssuePositiveMeta =
+      marketGate.canAccessMarket === true &&
+      postComputeRevision !== undefined &&
+      postComputeRevision === preComputeRevision;
+
+    return {
+      ok: true,
+      statusCode: 200,
+      body: {
+        success: true,
+        user: sanitizeUserRecord(canonicalUser, true),
+        marketGate,
+        marketGateCached: false,
+        marketGateCacheMeta: canIssuePositiveMeta
+          ? {
+              serverInstanceId: activeInstanceId,
+              revision: preComputeRevision,
+              level: userLevel
+            }
+          : null,
+        pendingPriceAlerts
+      }
+    };
   } catch (err: any) {
-    console.error('[Hub Bootstrap Error]:', err);
-    return res.status(500).json({ error: 'Error al cargar la inicialización ligera del Hub.' });
+    console.error('[Hub Bootstrap Error (fail closed)]:', err);
+    return {
+      ok: false,
+      statusCode: hasDbPool ? 503 : 500,
+      error: 'Error al cargar la inicialización ligera del Hub.'
+    };
   }
+}
+
+app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  const requestedId = String((req.headers['x-student-id'] as string) || (req.query.studentId as string) || (req.query.userId as string) || '').trim();
+  const clientCacheHint: HubBootstrapClientCacheHint = {
+    instanceId: (req.headers['x-market-gate-instance'] as string) || (req.query.marketGateInstanceId as string) || null,
+    revision: (req.headers['x-market-gate-revision'] as string) || (req.query.marketGateRevision as string) || null,
+    level: (req.headers['x-market-gate-level'] as string) || (req.query.marketGateLevel as string) || null
+  };
+
+  const result = await evaluateHubBootstrap(authUser, requestedId, clientCacheHint);
+  if (!result.ok || 'error' in result) {
+    const failure = result as Extract<EvaluateHubBootstrapResult, { ok: false }>;
+    return res.status(failure.statusCode).json({ error: failure.error });
+  }
+  return res.json(result.body);
 });
 
 // ============================================================================
@@ -21994,6 +22563,7 @@ app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
     }
 
     const { _postCommitData, ...publicResult } = (result || {}) as any;
+    bumpStudentMarketGateRevision(studentId);
     return res.json(publicResult);
   } catch (err: any) {
     console.error('[Hire Error]:', err);
@@ -23119,6 +23689,10 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
     }
 
     const { _postCommitData, ...publicResult } = (result || {}) as any;
+    const dismissedStudentId = (_postCommitData && _postCommitData.studentOwnerId) || publicResult?.employee?.studentId;
+    if (dismissedStudentId) {
+      bumpStudentMarketGateRevision(dismissedStudentId);
+    }
     return res.json(publicResult);
   } catch (err: any) {
     console.error('[Dismiss Error]:', err);
@@ -23224,6 +23798,7 @@ app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   });
 
   writeDb(db);
+  bumpStudentMarketGateRevision(acq.studentId);
   res.json({ success: true, message: 'Inmueble eliminado' });
 });
 
@@ -23253,6 +23828,7 @@ app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   }
 
   writeDb(db);
+  bumpStudentMarketGateRevision(acq.studentId);
   res.json({ success: true, acquisition: acq });
 });
 
@@ -24108,6 +24684,8 @@ app.post('/api/electricity/contract', requireAuth, async (req, res) => {
     const message = txResult.unblockedCount > 0
       ? `¡Suministro eléctrico contratado (${txResult.pKw} kW)! Se ha iniciado automáticamente el periodo de montaje de 8 horas para ${txResult.unblockedCount} línea(s) de maquinaria.`
       : `¡Suministro eléctrico de ${txResult.pKw} kW contratado correctamente!`;
+
+    bumpStudentMarketGateRevision(effectiveStudentId);
 
     res.json({
       success: true,
@@ -24976,6 +25554,8 @@ app.post('/api/telecom/contract', requireAuth, async (req, res) => {
       console.warn('[Telecom Contract] Warning updating in-memory cache:', memErr);
     }
 
+    bumpStudentMarketGateRevision(effectiveStudentId);
+
     return res.json({
       success: true,
       contract: txResult.contract,
@@ -25391,6 +25971,8 @@ app.post('/api/office-store/checkout', requireAuth, async (req, res) => {
         console.error('[Office Store Post-COMMIT db.json Sync Warning]:', localSyncErr);
       }
     }
+
+    bumpStudentMarketGateRevision(effectiveStudentId);
 
     // Respuesta HTTP pública idéntica a la original (sin exponer metadatos internos como _syncTransfer)
     return res.json({
@@ -25855,6 +26437,8 @@ app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
       invalidateStudentSessionCache(cacheTargetId, 'vehicles');
       invalidateStudentSessionCache(cacheTargetId, 'transfers');
     }
+
+    bumpStudentMarketGateRevision(effectiveStudentId);
 
     return res.json({
       success: Boolean(rawResult?.success ?? true),
@@ -26325,6 +26909,8 @@ app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
       invalidateStudentSessionCache(cacheTargetId, 'transfers');
     }
 
+    bumpStudentMarketGateRevision(effectiveStudentId);
+
     return res.json({
       success: Boolean(rawResult?.success ?? true),
       createdCount: rawResult?.createdCount,
@@ -26535,6 +27121,7 @@ app.put('/api/student/vehicles/:id/assign-warehouse', requireAuth, async (req, r
       }
     });
 
+    bumpStudentMarketGateRevision((result as any)?.vehicle?.studentId || reqStudentId || authUser.id);
     return res.json(result);
   } catch (err: any) {
     console.error('[Assign Vehicle Warehouse Error]:', err);
@@ -26880,21 +27467,190 @@ app.put('/api/student/employees/:id/assign-vehicle', requireAuth, async (req, re
 
 // RAW MATERIALS & STUDENT LEVEL API ENDPOINTS
 
-app.put('/api/teacher/students/:studentId/level', requireTeacher, (req, res) => {
-  const { studentId } = req.params;
-  const { level } = req.body;
-  const db = readDb();
-
-  const user = db.users.find(u => u.id === studentId);
-  if (!user) return res.status(404).json({ error: 'Alumno no encontrado' });
-
-  user.level = Number(level) as 1 | 2 | 3;
-  if (user.role === 'student') {
-    syncAccountToSupabase(user.id, user.name, user.balance, user.username, user.password, user.accountNumber, user.role, user.level).catch(e => console.error(e));
+function parseStrictStudentLevel(rawLevel: unknown): (1 | 2 | 3) | null {
+  if (typeof rawLevel === 'number') {
+    if (Number.isInteger(rawLevel) && (rawLevel === 1 || rawLevel === 2 || rawLevel === 3)) {
+      return rawLevel as 1 | 2 | 3;
+    }
+    return null;
   }
-  writeDb(db);
-  globalCatalogCache.users = null;
-  res.json({ success: true, level: user.level, user: sanitizeUserRecord(user, true) });
+  if (typeof rawLevel === 'string') {
+    const trimmed = rawLevel.trim();
+    if (/^[123]$/.test(trimmed)) {
+      return Number(trimmed) as 1 | 2 | 3;
+    }
+    return null;
+  }
+  return null;
+}
+
+interface UpdateStudentLevelDeps {
+  hasDbPool?: boolean;
+  runPgTransaction?: <T>(callback: (client: { query: (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> }) => Promise<T>) => Promise<T>;
+  readDbFn?: () => DatabaseSchema;
+  writeDbFn?: (data: DatabaseSchema) => void;
+  invalidateUsersCatalogFn?: () => void;
+  bumpRevisionFn?: (studentId?: string | null) => number | undefined;
+}
+
+type UpdateStudentLevelResult =
+  | {
+      ok: false;
+      statusCode: 400 | 404 | 500;
+      error: string;
+    }
+  | {
+      ok: true;
+      statusCode: 200;
+      body: {
+        success: true;
+        level: 1 | 2 | 3;
+        user: ReturnType<typeof sanitizeUserRecord>;
+      };
+    };
+
+async function executeUpdateStudentLevel(
+  rawStudentId: unknown,
+  rawLevel: unknown,
+  deps: UpdateStudentLevelDeps = {}
+): Promise<UpdateStudentLevelResult> {
+  const cleanStudentId = typeof rawStudentId === 'string' ? rawStudentId.trim() : '';
+  if (!cleanStudentId) {
+    return { ok: false, statusCode: 400, error: 'Identificador de alumno inválido' };
+  }
+
+  const validatedLevel = parseStrictStudentLevel(rawLevel);
+  if (validatedLevel === null) {
+    return { ok: false, statusCode: 400, error: 'Nivel inválido. Debe ser 1, 2 o 3.' };
+  }
+
+  const hasDbPool = deps.hasDbPool !== undefined ? deps.hasDbPool : Boolean(dbPool);
+  const runPgTransaction = deps.runPgTransaction || ((cb) => withPostgresTransaction(cb as any));
+  const readDbFn = deps.readDbFn || readDb;
+  const writeDbFn = deps.writeDbFn || writeDb;
+  const invalidateUsersCatalogFn = deps.invalidateUsersCatalogFn || (() => {
+    globalCatalogCache.users = null;
+  });
+  const bumpRevisionFn = deps.bumpRevisionFn || bumpStudentMarketGateRevision;
+
+  try {
+    let committedPgRow: any = null;
+
+    if (hasDbPool) {
+      committedPgRow = await runPgTransaction(async (client) => {
+        const selectRes = await client.query(
+          `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+           FROM cuentas
+           WHERE id = $1
+           FOR UPDATE`,
+          [cleanStudentId]
+        );
+
+        if (!selectRes || !Array.isArray(selectRes.rows) || selectRes.rows.length === 0) {
+          const err: any = new Error('Alumno no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const existingRow = selectRes.rows[0];
+        const rowRole = String(existingRow.role || '').trim().toLowerCase();
+        if (rowRole === 'teacher' || String(existingRow.id) === 'profesor-1') {
+          const err: any = new Error('No se puede modificar el nivel de una cuenta de profesor');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const canonicalId = String(existingRow.id);
+        const updateRes = await client.query(
+          `UPDATE cuentas
+           SET level = $1
+           WHERE id = $2
+           RETURNING id, alumno, saldo, usuario, password, account_number, role, level`,
+          [validatedLevel, canonicalId]
+        );
+
+        if (
+          !updateRes ||
+          updateRes.rowCount !== 1 ||
+          !Array.isArray(updateRes.rows) ||
+          updateRes.rows.length !== 1 ||
+          Number(updateRes.rows[0].level) !== validatedLevel
+        ) {
+          const err: any = new Error('No se pudo confirmar la actualización del nivel en PostgreSQL');
+          err.statusCode = 500;
+          throw err;
+        }
+
+        return updateRes.rows[0];
+      });
+    }
+
+    // Post-COMMIT únicamente (o fallback sin PostgreSQL): actualizar memoria/db.json e invalidar caché
+    const db = readDbFn();
+    if (!db.users) db.users = [];
+
+    const canonicalTargetId = committedPgRow ? String(committedPgRow.id) : cleanStudentId;
+    const userIndex = db.users.findIndex(u => u.id === canonicalTargetId);
+    let updatedUser: User;
+
+    if (userIndex !== -1) {
+      const targetUser = db.users[userIndex];
+      if (!committedPgRow) {
+        const memRole = String(targetUser.role || '').trim().toLowerCase();
+        if (memRole === 'teacher' || targetUser.id === 'profesor-1') {
+          return { ok: false, statusCode: 400, error: 'No se puede modificar el nivel de una cuenta de profesor' };
+        }
+      }
+      targetUser.level = validatedLevel;
+      updatedUser = targetUser;
+    } else if (committedPgRow) {
+      const hydratedUser: User = {
+        id: String(committedPgRow.id),
+        username: String(committedPgRow.usuario || '').toLowerCase(),
+        password: String(committedPgRow.password || '123'),
+        role: (committedPgRow.role || 'student') as any,
+        name: String(committedPgRow.alumno || committedPgRow.usuario || ''),
+        accountNumber: String(committedPgRow.account_number || ''),
+        balance: Number(committedPgRow.saldo || 0),
+        level: validatedLevel
+      };
+      db.users.push(hydratedUser);
+      updatedUser = hydratedUser;
+    } else {
+      return { ok: false, statusCode: 404, error: 'Alumno no encontrado' };
+    }
+
+    writeDbFn(db);
+    invalidateUsersCatalogFn();
+    bumpRevisionFn(updatedUser.id);
+
+    return {
+      ok: true,
+      statusCode: 200,
+      body: {
+        success: true,
+        level: updatedUser.level as 1 | 2 | 3,
+        user: sanitizeUserRecord(updatedUser, true)
+      }
+    };
+  } catch (err: any) {
+    console.error('[PUT /api/teacher/students/:studentId/level Error]:', err);
+    const statusCode = err?.statusCode === 400 || err?.statusCode === 404 ? err.statusCode : 500;
+    return {
+      ok: false,
+      statusCode,
+      error: err?.message || 'Error al actualizar el nivel del alumno en la base de datos'
+    };
+  }
+}
+
+app.put('/api/teacher/students/:studentId/level', requireTeacher, async (req, res) => {
+  const result = await executeUpdateStudentLevel(req.params.studentId, req.body?.level);
+  if (!result.ok || 'error' in result) {
+    const failure = result as Extract<UpdateStudentLevelResult, { ok: false }>;
+    return res.status(failure.statusCode).json({ error: failure.error });
+  }
+  return res.status(200).json(result.body);
 });
 
 app.get('/api/notifications', requireAuth, (req, res) => {
@@ -27239,6 +27995,9 @@ async function getTransportFleetForStudents(
 }
 
 app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const db = readDb();
   let announcements = db.rawMaterialAnnouncements || [];
   let vehicles = db.purchasedVehicles || [];
@@ -27346,6 +28105,9 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
     return res.status(403).json({ error: 'Acceso denegado: no puedes publicar anuncios en nombre de otro vendedor o del proveedor oficial.' });
   }
   const sId = authUser.role === 'teacher' ? (requestedSellerId || 'proveedor-materia-prima') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   // 1. If no PostgreSQL pool available, fallback to legacy in-memory handling
   if (!dbPool) {
@@ -27727,6 +28489,9 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     }
   }
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   // 1. Idempotency Key Extraction
   const headerIdem = req.headers['x-idempotency-key'] as string | undefined;
   const bodyIdem = req.body?.idempotencyKey || req.body?.idempotency_key;
@@ -28082,6 +28847,9 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
       return res.status(403).json({ error: 'No tienes permisos para eliminar este anuncio suplantando a otro usuario.' });
     }
   }
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string) || (req.query?.idempotencyKey as string);
   const idemKey = rawIdemKey || `delete_ann_${id}_${Date.now()}`;
@@ -28592,11 +29360,17 @@ app.get('/api/teacher/screwdriver-listings/student', requireAuth, async (req, re
   const lookupId = authUser.role === 'teacher' ? (reqStudentId || headerUsername || authUser.id) : authUser.id;
   const lookupUser = authUser.role === 'teacher' ? (headerUsername || reqStudentId || authUser.username) : authUser.username;
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   try {
     // 1. Verify student level and role strictly from DB (SERVER-SIDE MANDATORY ENFORCEMENT)
     let studentLevel: number | undefined;
     let studentRole: string | undefined;
-    if (dbPool) {
+    if (!marketAccess.isTeacher && marketAccess.canonicalUser) {
+      studentLevel = Number(marketAccess.canonicalUser.level || 1);
+      studentRole = String(marketAccess.canonicalUser.role || 'student').toLowerCase();
+    } else if (dbPool) {
       const qUser = authUser.role !== 'teacher'
         ? await safeDbQuery(`SELECT id, level, role FROM cuentas WHERE id = $1 LIMIT 1`, [authUser.id])
         : await safeDbQuery(
@@ -28705,6 +29479,9 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, r
   const callingStudentId = authUser.role === 'teacher'
     ? (reqStudentId || hdrUserId || hdrUsername || authUser.id)
     : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const qty = Number(quantity);
   if (!qty || !Number.isInteger(qty) || qty <= 0) {
@@ -29843,15 +30620,16 @@ app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
     }
   }
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (dbPool) {
     try {
       let resRawOrders: any = null;
       if (authUser.role !== 'teacher') {
-        const studentLookup = await safeDbQuery(
-          `SELECT id FROM cuentas WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student' LIMIT 1`,
-          [authUser.id]
-        );
-        const canonicalId = studentLookup?.rows?.[0]?.id ? String(studentLookup.rows[0].id).trim() : '';
+        const canonicalId = !marketAccess.isTeacher && marketAccess.canonicalUser?.id
+          ? marketAccess.canonicalUser.id
+          : '';
         const allowedStudentIds = Array.from(new Set([authUser.id, canonicalId].filter(Boolean)));
         resRawOrders = await safeDbQuery(
           `SELECT ${RAW_MATERIAL_ORDER_LIST_SQL_COLUMNS}
@@ -29953,6 +30731,9 @@ app.get('/api/raw-materials/orders/:orderId/negotiation-history', requireAuth, a
   if (!authUser) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const orderId = String(req.params.orderId || '').trim();
   if (!orderId) {
@@ -30120,11 +30901,25 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
   }
   const studentId = authUser.role === 'teacher' ? (requestedBuyerId || authUser.id || 'profesor-1') : authUser.id;
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const db = readDb();
   const pendingSyncPromises: Promise<any>[] = [];
 
   let buyer = db.users.find(u => u.id === studentId);
-  if (dbPool) {
+  if (!marketAccess.isTeacher && marketAccess.canonicalUser) {
+    buyer = {
+      ...(buyer || {}),
+      id: marketAccess.canonicalUser.id,
+      name: marketAccess.canonicalUser.name || buyer?.name || 'Estudiante',
+      username: marketAccess.canonicalUser.username || buyer?.username || '',
+      role: marketAccess.canonicalUser.role,
+      level: marketAccess.canonicalUser.level,
+      balance: marketAccess.canonicalUser.balance,
+      accountNumber: marketAccess.canonicalUser.accountNumber || buyer?.accountNumber || ''
+    } as any;
+  } else if (dbPool) {
     try {
       const buyerPg = await safeDbQuery(
         'SELECT id, alumno, usuario, role, level, saldo, account_number FROM cuentas WHERE id = $1 LIMIT 1',
@@ -32005,6 +32800,9 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_neg_${id}`;
 
@@ -32423,6 +33221,9 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
     return res.status(403).json({ error: 'Acceso denegado: no puedes aprobar pedidos suplantando a otro usuario.' });
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_appr_${id}`;
@@ -33447,6 +34248,9 @@ app.post('/api/raw-materials/orders/:id/reject', requireAuth, async (req, res) =
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_rej_${id}`;
 
@@ -33827,6 +34631,9 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
   if (authUser.role !== 'teacher' && requestedUserId && requestedUserId !== authUser.id) {
     return res.status(403).json({ error: 'Acceso denegado: no puedes expedir pedidos suplantando a otro usuario.' });
   }
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_ship_${id}`;
@@ -34316,6 +35123,9 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
     return res.status(403).json({ error: 'Acceso denegado: no puedes confirmar la recepción de pedidos suplantando a otro usuario.' });
   }
 
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idempotencyKey = rawIdemKey || `deliver_${id}_${Date.now()}`;
 
@@ -34558,6 +35368,9 @@ app.post('/api/raw-materials/orders/:id/send-invoice', requireAuth, async (req, 
     return res.status(403).json({ error: 'Acceso denegado: no puedes emitir facturas suplantando a otro usuario.' });
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
   const idemKey = rawIdemKey || `rm_inv_${id}`;
@@ -34941,6 +35754,10 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no puedes consultar perfiles de empresa suplantando a otro usuario.' });
   }
   const viewerId = authUser.role === 'teacher' ? requestedViewerId : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   const db = readDb();
   if (dbPool) {
     try {
@@ -35210,9 +36027,14 @@ app.post('/api/market/company-profile', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no puedes crear o modificar el perfil de empresa de otro alumno.' });
   }
   const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!studentId) {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
+
   const db = readDb();
   const user = db.users.find(u => u.id === studentId);
   if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
@@ -35261,11 +36083,15 @@ app.delete('/api/market/company-profile/:studentId', requireAuth, async (req, re
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
   const studentId = String(req.params.studentId || '').trim();
-  if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
-  if (authUser.role !== 'teacher' && studentId !== authUser.id) {
+  if (authUser.role !== 'teacher' && studentId && studentId !== authUser.id) {
     console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó eliminar perfil de empresa de ${studentId}`);
     return res.status(403).json({ error: 'Acceso denegado: no puedes eliminar el perfil de empresa de otro alumno.' });
   }
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
+  if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
 
   const db = readDb();
   if (!db.companyProfiles) db.companyProfiles = [];
@@ -35294,6 +36120,10 @@ app.delete('/api/market/company-profile', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no puedes eliminar el perfil de empresa de otro alumno.' });
   }
   const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
 
   const db = readDb();
@@ -35324,6 +36154,10 @@ app.post('/api/market/contact-partner', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no puedes añadir contactos comerciales en nombre de otro usuario.' });
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!userId || !partnerId) return res.status(400).json({ error: 'userId y partnerId son requeridos' });
 
   const db = readDb();
@@ -37177,6 +38011,10 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no puedes consultar socios comerciales de otro usuario.' });
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!userId) return res.status(400).json({ error: 'userId requerido' });
 
   const levelNames: Record<number | string, string> = {
@@ -37609,6 +38447,10 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
   }
   const userId = authUser.role === 'teacher' ? (requestedUserId || authUser.id || 'profesor-1') : authUser.id;
   const partnerId = rawPartnerId ? String(rawPartnerId).trim() : '';
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!userId || !partnerId) {
     return res.json({ messages: [] });
   }
@@ -37783,6 +38625,10 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
   }
   const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
   const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!senderId || !recipientId || !content || !content.trim()) {
     return res.status(400).json({ error: 'Remitente, destinatario y contenido requeridos.' });
   }
@@ -37926,6 +38772,9 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
   }
   const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
   const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
 
   if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Emisor y receptor requeridos.' });
@@ -38317,6 +39166,10 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
   }
 
   const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Emisor (firmante/comprador) y receptor (tomador/vendedor) requeridos.' });
   }
@@ -38778,6 +39631,10 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
   }
 
   const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }
@@ -39354,6 +40211,10 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
   }
 
   const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }
@@ -39905,6 +40766,10 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
   }
 
   const beneficiaryId = authUser.role === 'teacher' ? (requestedBeneficiaryId || authUser.id) : authUser.id;
+
+  const marketAccess = await ensureStudentMarketAccess(req, res);
+  if (!marketAccess) return;
+
   if (!messageId && !noteNumber) {
     return res.status(400).json({ error: 'messageId o noteNumber son requeridos.' });
   }

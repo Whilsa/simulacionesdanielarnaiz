@@ -25,6 +25,13 @@ import { authFetch } from './lib/authHeaders.js';
 import { clearLoanScheduleCache } from './lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory.js';
 import { clearStudentModuleCache } from './lib/studentModuleData.js';
+import {
+  MarketGateCacheEntry,
+  readValidMarketGateCache,
+  writePositiveMarketGateCache,
+  clearMarketGateCacheForUser,
+  buildMarketGateCacheHeaders
+} from './lib/marketGateCache.js';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -90,6 +97,96 @@ export default function App() {
     }
   }, []);
 
+  const resolveBootstrapMarketGate = useCallback(async (
+    mergedUser: User,
+    data: any,
+    sentCachedEntry: MarketGateCacheEntry | null,
+    sessionToken?: string | null
+  ): Promise<{ user: User; marketGate: HubMarketGate | null; pendingPriceAlerts: RawMaterialAnnouncement[] }> => {
+    const userLevel = Number(mergedUser.level || 1);
+    const alerts = Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : [];
+
+    if (data.marketGateCached === true) {
+      const meta = data.marketGateCacheMeta;
+      const freshLocal = sentCachedEntry || readValidMarketGateCache(mergedUser.id, userLevel);
+      if (
+        freshLocal &&
+        meta &&
+        freshLocal.userId === mergedUser.id &&
+        Number(freshLocal.level) === userLevel &&
+        freshLocal.serverInstanceId === meta.serverInstanceId &&
+        Number(freshLocal.revision) === Number(meta.revision) &&
+        Number(meta.level) === userLevel &&
+        freshLocal.marketGate?.canAccessMarket === true
+      ) {
+        return {
+          user: mergedUser,
+          marketGate: freshLocal.marketGate,
+          pendingPriceAlerts: alerts
+        };
+      }
+
+      // Local cache missing/mismatched despite server cache hint: clear and fetch once without cache headers
+      clearMarketGateCacheForUser(mergedUser.id);
+      if (sessionToken) {
+        const retryRes = await fetch('/api/student/hub-bootstrap', {
+          headers: {
+            'Authorization': `Bearer ${sessionToken}`,
+            'x-session-token': sessionToken
+          }
+        });
+        if (retryRes.ok && retryRes.headers.get('content-type')?.includes('application/json')) {
+          const retryData = await retryRes.json();
+          if (retryData && retryData.success && retryData.user) {
+            const retryUser: User = { ...retryData.user, sessionToken };
+            const retryAlerts = Array.isArray(retryData.pendingPriceAlerts) ? retryData.pendingPriceAlerts : [];
+            const retryGate: HubMarketGate | null = retryData.marketGate || null;
+            if (retryGate?.canAccessMarket === true && retryData.marketGateCacheMeta) {
+              writePositiveMarketGateCache({
+                userId: retryUser.id,
+                level: Number(retryUser.level || 1),
+                marketGate: retryGate,
+                serverInstanceId: retryData.marketGateCacheMeta.serverInstanceId,
+                revision: retryData.marketGateCacheMeta.revision
+              });
+            } else if (retryGate && retryGate.canAccessMarket !== true) {
+              clearMarketGateCacheForUser(retryUser.id);
+            }
+            return {
+              user: retryUser,
+              marketGate: retryGate,
+              pendingPriceAlerts: retryAlerts
+            };
+          }
+        }
+      }
+      return {
+        user: mergedUser,
+        marketGate: null,
+        pendingPriceAlerts: alerts
+      };
+    }
+
+    const serverGate: HubMarketGate | null = data.marketGate || null;
+    if (serverGate?.canAccessMarket === true && data.marketGateCacheMeta) {
+      writePositiveMarketGateCache({
+        userId: mergedUser.id,
+        level: userLevel,
+        marketGate: serverGate,
+        serverInstanceId: data.marketGateCacheMeta.serverInstanceId,
+        revision: data.marketGateCacheMeta.revision
+      });
+    } else if (serverGate && serverGate.canAccessMarket !== true) {
+      clearMarketGateCacheForUser(mergedUser.id);
+    }
+
+    return {
+      user: mergedUser,
+      marketGate: serverGate,
+      pendingPriceAlerts: alerts
+    };
+  }, []);
+
   const handleOpenDirectMessaging = () => {
     setRawMaterialsTab('mensajeria');
     setActiveModule('raw_materials');
@@ -117,14 +214,17 @@ export default function App() {
         }
 
         if (isStudentAccount(parsed)) {
+          const cachedGateEntry = readValidMarketGateCache(parsed.id, Number(parsed.level || 1));
           fetch('/api/student/hub-bootstrap', {
             headers: {
               'Authorization': `Bearer ${parsed.sessionToken}`,
-              'x-session-token': parsed.sessionToken
+              'x-session-token': parsed.sessionToken,
+              ...buildMarketGateCacheHeaders(cachedGateEntry)
             }
           })
             .then(async res => {
               if (res.status === 401 || res.status === 403 || res.status === 404) {
+                clearMarketGateCacheForUser(parsed.id);
                 localStorage.removeItem('bes_sim_user');
                 setCurrentUser(null);
                 setHubBootstrap(null);
@@ -136,13 +236,15 @@ export default function App() {
                 ? res.json()
                 : { _fallback: true };
             })
-            .then(data => {
+            .then(async data => {
               if (!data) return;
               if (data._fallback || !data.success || !data.user) {
                 setCurrentUser(parsed);
                 return;
               }
-              const mergedUser: User = { ...data.user, sessionToken: parsed.sessionToken };
+              const initialMergedUser: User = { ...data.user, sessionToken: parsed.sessionToken };
+              const resolved = await resolveBootstrapMarketGate(initialMergedUser, data, cachedGateEntry, parsed.sessionToken);
+              const mergedUser = resolved.user;
               restoredBootstrapUserRef.current = mergedUser.id;
               try {
                 localStorage.setItem('bes_sim_user', JSON.stringify(mergedUser));
@@ -152,10 +254,10 @@ export default function App() {
               setCurrentUser(mergedUser);
               setHubBootstrap({
                 userId: mergedUser.id,
-                marketGate: data.marketGate || null,
-                pendingPriceAlerts: Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : []
+                marketGate: resolved.marketGate,
+                pendingPriceAlerts: resolved.pendingPriceAlerts
               });
-              applyPendingPriceAlerts(mergedUser, data.pendingPriceAlerts);
+              applyPendingPriceAlerts(mergedUser, resolved.pendingPriceAlerts);
             })
             .catch(() => {
               setCurrentUser(parsed);
@@ -206,7 +308,7 @@ export default function App() {
       }
     }
     setIsInitializing(false);
-  }, [applyPendingPriceAlerts]);
+  }, [applyPendingPriceAlerts, resolveBootstrapMarketGate]);
 
   // Listen for unauthorized session expiration / invalidation events
   useEffect(() => {
@@ -252,13 +354,22 @@ export default function App() {
 
     let cancelled = false;
     const targetUserId = currentUser.id;
+    const targetUserLevel = Number(currentUser.level || 1);
     const sessionToken = currentUser.sessionToken;
 
     const loadHubBootstrap = async () => {
       try {
-        const res = await authFetch('/api/student/hub-bootstrap', {}, sessionToken);
+        const cachedGateEntry = readValidMarketGateCache(targetUserId, targetUserLevel);
+        const res = await authFetch(
+          '/api/student/hub-bootstrap',
+          {
+            headers: buildMarketGateCacheHeaders(cachedGateEntry)
+          },
+          sessionToken
+        );
         if (cancelled || currentUserRef.current?.id !== targetUserId) return;
         if (res.status === 401 || res.status === 403 || res.status === 404) {
+          clearMarketGateCacheForUser(targetUserId);
           window.dispatchEvent(new CustomEvent('auth:unauthorized'));
           return;
         }
@@ -266,10 +377,13 @@ export default function App() {
         const data = await res.json();
         if (cancelled || currentUserRef.current?.id !== targetUserId) return;
         if (data && data.success && data.user) {
-          const mergedUser: User = { ...data.user, sessionToken };
+          const initialMergedUser: User = { ...data.user, sessionToken };
+          const resolved = await resolveBootstrapMarketGate(initialMergedUser, data, cachedGateEntry, sessionToken);
+          if (cancelled || currentUserRef.current?.id !== targetUserId) return;
+          const mergedUser = resolved.user;
           setCurrentUser((prev) => {
             if (!prev || prev.id !== mergedUser.id) return prev;
-            const updated = { ...prev, ...data.user, sessionToken: prev.sessionToken };
+            const updated = { ...prev, ...mergedUser, sessionToken: prev.sessionToken };
             try {
               localStorage.setItem('bes_sim_user', JSON.stringify(updated));
             } catch (e) {
@@ -279,10 +393,10 @@ export default function App() {
           });
           setHubBootstrap({
             userId: mergedUser.id,
-            marketGate: data.marketGate || null,
-            pendingPriceAlerts: Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : []
+            marketGate: resolved.marketGate,
+            pendingPriceAlerts: resolved.pendingPriceAlerts
           });
-          applyPendingPriceAlerts(mergedUser, data.pendingPriceAlerts);
+          applyPendingPriceAlerts(mergedUser, resolved.pendingPriceAlerts);
         }
       } catch (err) {
         console.error('Error cargando hub-bootstrap del alumno:', err);
@@ -294,7 +408,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.id, currentUser?.role, currentUser?.username, activeModule, applyPendingPriceAlerts]);
+  }, [currentUser?.id, currentUser?.role, currentUser?.username, activeModule, applyPendingPriceAlerts, resolveBootstrapMarketGate]);
 
   const handleDismissPriceAlert = () => {
     if (pendingPriceAlertAnn && pendingPriceAlertAnn.priceAlert && currentUser) {
