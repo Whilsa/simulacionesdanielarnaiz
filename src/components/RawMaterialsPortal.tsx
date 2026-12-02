@@ -138,115 +138,6 @@ function formatMarketIbanGrouped(raw: string): string {
   return clean.replace(/(.{4})/g, '$1 ').trim();
 }
 
-const MARKET_ISO13616_COUNTRY_LENGTHS: Record<string, number> = {
-  AD: 24, AE: 23, AL: 28, AT: 20, AZ: 28, BA: 20, BE: 16, BG: 22, BH: 22, BI: 27,
-  BR: 29, BY: 28, CH: 21, CR: 22, CY: 28, CZ: 24, DE: 22, DJ: 27, DK: 18, DO: 28,
-  EE: 20, EG: 29, ES: 24, FI: 18, FO: 18, FR: 27, GB: 22, GE: 22, GI: 23, GL: 18,
-  GR: 27, GT: 28, HR: 21, HU: 28, IE: 22, IL: 23, IQ: 23, IS: 26, IT: 27, JO: 30,
-  KW: 30, KZ: 20, LB: 28, LC: 32, LI: 21, LT: 20, LU: 20, LV: 21, LY: 25, MC: 27,
-  MD: 24, ME: 22, MK: 19, MR: 27, MT: 31, MU: 30, NL: 18, NO: 15, PK: 24, PL: 28,
-  PS: 29, PT: 25, QA: 29, RO: 24, RS: 22, RU: 33, SA: 24, SC: 31, SD: 18, SE: 24,
-  SI: 19, SK: 24, SM: 27, SO: 23, ST: 25, SV: 28, TL: 23, TN: 24, TR: 26, UA: 29,
-  VA: 22, VG: 24, XK: 20
-};
-
-function computeMarketIbanMod97(iban: string): number {
-  const rearranged = iban.slice(4) + iban.slice(0, 4);
-  let remainder = 0;
-  for (let i = 0; i < rearranged.length; i++) {
-    const code = rearranged.charCodeAt(i);
-    if (code >= 48 && code <= 57) {
-      remainder = (remainder * 10 + (code - 48)) % 97;
-    } else if (code >= 65 && code <= 90) {
-      const val = code - 55;
-      remainder = (remainder * 10 + Math.floor(val / 10)) % 97;
-      remainder = (remainder * 10 + (val % 10)) % 97;
-    } else {
-      return -1;
-    }
-  }
-  return remainder;
-}
-
-function validateManualInvoiceIbanISO13616(raw: unknown): { valid: boolean; normalized: string; error?: string } {
-  if (typeof raw !== 'string' || !raw.trim()) {
-    return { valid: false, normalized: '', error: 'El IBAN para recibir el pago es obligatorio.' };
-  }
-
-  const normalized = normalizeMarketOwnIban(raw);
-
-  if (normalized === PLACEHOLDER_UNASSIGNED_IBAN) {
-    return {
-      valid: false,
-      normalized,
-      error: `El IBAN marcador ${PLACEHOLDER_UNASSIGNED_IBAN} no es válido. Introduce un IBAN operativo válido.`
-    };
-  }
-
-  if (!/^[A-Z0-9]+$/.test(normalized)) {
-    return {
-      valid: false,
-      normalized,
-      error: 'El IBAN contiene caracteres no permitidos. Solo se admiten letras y dígitos.'
-    };
-  }
-
-  if (normalized.length < 15 || normalized.length > 34 || !/^[A-Z]{2}[0-9]{2}[A-Z0-9]+$/.test(normalized)) {
-    return {
-      valid: false,
-      normalized,
-      error: 'Formato de IBAN inválido según ISO 13616. Debe comenzar por 2 letras de país y 2 dígitos de control.'
-    };
-  }
-
-  const countryCode = normalized.slice(0, 2);
-  const expectedLength = MARKET_ISO13616_COUNTRY_LENGTHS[countryCode];
-  if (!expectedLength) {
-    return {
-      valid: false,
-      normalized,
-      error: `Código de país IBAN no reconocido (${countryCode}) conforme a ISO 13616.`
-    };
-  }
-
-  if (normalized.length !== expectedLength) {
-    return {
-      valid: false,
-      normalized,
-      error: countryCode === 'ES'
-        ? `El IBAN español debe tener exactamente 24 caracteres (actualmente tiene ${normalized.length}).`
-        : `Longitud de IBAN incorrecta para ${countryCode} (se esperan ${expectedLength} caracteres y tiene ${normalized.length}).`
-    };
-  }
-
-  if (countryCode === 'ES') {
-    if (!/^ES[0-9]{22}$/.test(normalized)) {
-      return {
-        valid: false,
-        normalized,
-        error: 'El IBAN español debe estar formado por "ES" seguido de 22 dígitos numéricos.'
-      };
-    }
-    if (/^ES\d{2}0{20}$/.test(normalized)) {
-      return {
-        valid: false,
-        normalized,
-        error: 'El IBAN introducido no corresponde a una cuenta válida.'
-      };
-    }
-  }
-
-  if (computeMarketIbanMod97(normalized) !== 1) {
-    return {
-      valid: false,
-      normalized,
-      error: 'Los dígitos de control del IBAN son incorrectos (verificación módulo 97 ISO 13616 fallida).'
-    };
-  }
-
-  return { valid: true, normalized };
-}
-
 type ManualInvoicePaymentMethod = 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare';
 
 interface ResolvedInvoicePaymentSummary {
@@ -277,7 +168,7 @@ function resolveInvoicePaymentSummary(source: {
   promissoryDaysTerm?: number | null;
 } | null | undefined): ResolvedInvoicePaymentSummary {
   const pm = source?.paymentMethod ? String(source.paymentMethod).trim() : '';
-  const rawIban = source?.sellerIban && isAssignedMarketIban(source.sellerIban)
+  const rawIban = typeof source?.sellerIban === 'string'
     ? normalizeMarketOwnIban(source.sellerIban)
     : '';
   const ibanRaw = rawIban || null;
@@ -1630,14 +1521,26 @@ export default function RawMaterialsPortal({
 
     let normalizedManualIban: string | undefined;
     if (manualInvoicePaymentMethod === 'contado_transferencia' || manualInvoicePaymentMethod === 'plazo_transferencia') {
-      const ibanCheck = validateManualInvoiceIbanISO13616(manualInvoiceSellerIban);
-      if (!ibanCheck.valid) {
-        const errText = ibanCheck.error || 'Introduce un IBAN válido según ISO 13616 para recibir el pago.';
+      if (/[\u0000-\u001F\u007F]/.test(manualInvoiceSellerIban)) {
+        const errText = 'El IBAN introducido contiene caracteres no permitidos.';
         setManualInvoicePaymentError(errText);
         setMsg({ type: 'error', text: errText });
         return;
       }
-      normalizedManualIban = ibanCheck.normalized;
+      const cleanedIban = normalizeMarketOwnIban(manualInvoiceSellerIban);
+      if (!cleanedIban) {
+        const errText = 'Debes indicar un IBAN para recibir el pago por transferencia bancaria.';
+        setManualInvoicePaymentError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      if (cleanedIban.length > 64) {
+        const errText = 'El IBAN introducido no puede superar los 64 caracteres.';
+        setManualInvoicePaymentError(errText);
+        setMsg({ type: 'error', text: errText });
+        return;
+      }
+      normalizedManualIban = cleanedIban;
     }
     setManualInvoicePaymentError('');
 
@@ -8398,7 +8301,7 @@ export default function RawMaterialsPortal({
                       className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
                     />
                     <p className="text-[10px] text-slate-400">
-                      Se validará conforme a ISO 13616 (módulo 97) y se guardará únicamente en esta factura.
+                      Se guardará únicamente en esta factura sin comprobar ni modificar tu cuenta bancaria.
                     </p>
                   </div>
                 )}

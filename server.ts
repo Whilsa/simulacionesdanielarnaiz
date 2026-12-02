@@ -38006,16 +38006,21 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
   if (effectivePaymentMethod === 'contado_transferencia' || effectivePaymentMethod === 'plazo_transferencia') {
     if (typeof candidateIbanRaw !== 'string' || !candidateIbanRaw.trim()) {
       return res.status(400).json({
-        error: 'Debes introducir manualmente un IBAN válido para recibir el pago por transferencia bancaria.'
+        error: 'Debes indicar un IBAN para recibir el pago por transferencia bancaria.'
       });
     }
-    const ibanValidation = validateIbanISO13616(candidateIbanRaw);
-    if (!ibanValidation.valid) {
+    if (/[\u0000-\u001F\u007F]/.test(candidateIbanRaw)) {
       return res.status(400).json({
-        error: ibanValidation.error || 'El IBAN introducido para recibir el pago no es válido según la norma ISO 13616.'
+        error: 'El IBAN introducido contiene caracteres no permitidos.'
       });
     }
-    validatedSellerIban = ibanValidation.normalized;
+    const normalizedManualIban = normalizeIbanString(candidateIbanRaw);
+    if (!normalizedManualIban || normalizedManualIban.length > 64) {
+      return res.status(400).json({
+        error: 'El IBAN introducido no puede estar vacío ni superar los 64 caracteres.'
+      });
+    }
+    validatedSellerIban = normalizedManualIban;
   }
 
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
