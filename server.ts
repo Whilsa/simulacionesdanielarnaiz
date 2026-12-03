@@ -1249,8 +1249,42 @@ function invalidateGlobalCatalogCache(key?: keyof GlobalCatalogCache) {
   }
 }
 
-let marketGateRevisionSequence = 0;
+const SERVER_MARKET_GATE_CACHE_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 days
+
+interface MarketGateComputedStatus {
+  canAccessMarket: boolean;
+  hasTelecomContract: boolean;
+  hasOfficeDevice: boolean;
+  hasWarehouse: boolean;
+  hasElectricityInWarehouse: boolean;
+  hasForklift: boolean;
+  hasWarehouseWorker: boolean;
+}
+
+interface MarketAccessCanonicalUser {
+  id: string;
+  name: string;
+  username: string;
+  accountNumber: string;
+  balance: number;
+  role: 'teacher' | 'student';
+  level: 1 | 2 | 3;
+}
+
+interface ServerMarketGateCacheEntry {
+  studentId: string;
+  level: 1 | 2 | 3;
+  canonicalUser: MarketAccessCanonicalUser;
+  marketGate: MarketGateComputedStatus;
+  computedAt: number;
+  expiresAt: number;
+  revision: number;
+}
+
+let marketGateRevisionSequence = Date.now() * 100;
 const studentMarketGateRevisions = new Map<string, number>();
+const studentMarketGateCache = new Map<string, ServerMarketGateCacheEntry>();
+const studentMarketGateAliasToId = new Map<string, string>();
 
 function nextMarketGateRevisionValue(): number {
   marketGateRevisionSequence += 1;
@@ -1259,30 +1293,74 @@ function nextMarketGateRevisionValue(): number {
 
 function getStudentMarketGateRevision(studentId: string): number | undefined {
   if (!studentId) return undefined;
-  return studentMarketGateRevisions.get(String(studentId).trim());
+  const sId = String(studentId).trim();
+  const canonicalId = studentMarketGateRevisions.has(sId)
+    ? sId
+    : (studentMarketGateAliasToId.get(sId.toLowerCase()) || sId);
+  return studentMarketGateRevisions.get(canonicalId);
 }
 
 function getOrInitStudentMarketGateRevision(studentId: string): number {
   const sId = String(studentId || '').trim();
   if (!sId) return nextMarketGateRevisionValue();
-  const existing = studentMarketGateRevisions.get(sId);
+  const canonicalId = studentMarketGateRevisions.has(sId)
+    ? sId
+    : (studentMarketGateAliasToId.get(sId.toLowerCase()) || sId);
+  const existing = studentMarketGateRevisions.get(canonicalId);
   if (existing && existing > 0) return existing;
   const created = nextMarketGateRevisionValue();
-  studentMarketGateRevisions.set(sId, created);
+  studentMarketGateRevisions.set(canonicalId, created);
   return created;
+}
+
+function clearStudentMarketGateCache(
+  studentId?: string | null,
+  alsoDeleteRevision: boolean = false,
+  cacheMap: Map<string, ServerMarketGateCacheEntry> = studentMarketGateCache,
+  aliasMap: Map<string, string> = studentMarketGateAliasToId,
+  revisionMap: Map<string, number> = studentMarketGateRevisions
+): void {
+  if (!studentId) return;
+  const rawId = String(studentId).trim();
+  if (!rawId) return;
+  const lowerRaw = rawId.toLowerCase();
+  const canonicalId = cacheMap.has(rawId)
+    ? rawId
+    : (aliasMap.get(lowerRaw) || rawId);
+
+  cacheMap.delete(rawId);
+  cacheMap.delete(canonicalId);
+  if (alsoDeleteRevision) {
+    revisionMap.delete(rawId);
+    revisionMap.delete(canonicalId);
+  }
+  for (const [alias, target] of aliasMap.entries()) {
+    if (target === canonicalId || target === rawId || alias === lowerRaw) {
+      aliasMap.delete(alias);
+    }
+  }
 }
 
 function bumpStudentMarketGateRevision(studentId?: string | null): number | undefined {
   if (!studentId) return undefined;
-  const sId = String(studentId).trim();
-  if (!sId) return undefined;
+  const rawId = String(studentId).trim();
+  if (!rawId) return undefined;
+  const canonicalId = studentMarketGateCache.has(rawId)
+    ? rawId
+    : (studentMarketGateAliasToId.get(rawId.toLowerCase()) || rawId);
   const nextVal = nextMarketGateRevisionValue();
-  studentMarketGateRevisions.set(sId, nextVal);
+  studentMarketGateRevisions.set(canonicalId, nextVal);
+  if (canonicalId !== rawId) {
+    studentMarketGateRevisions.set(rawId, nextVal);
+  }
+  clearStudentMarketGateCache(canonicalId, false);
   return nextVal;
 }
 
 function bumpAllStudentMarketGateRevisions(): void {
   studentMarketGateRevisions.clear();
+  studentMarketGateCache.clear();
+  studentMarketGateAliasToId.clear();
   marketGateRevisionSequence += 1;
 }
 
@@ -9596,6 +9674,7 @@ app.put('/api/users/:id', requireTeacher, async (req, res) => {
   }
 
   const user = db.users[userIndex];
+  const prevLevel = Number(user.level || 1);
   let newUsername = user.username;
   
   if (username && username.toLowerCase().trim() !== user.username) {
@@ -9650,7 +9729,9 @@ app.put('/api/users/:id', requireTeacher, async (req, res) => {
 
   writeDb(db);
   globalCatalogCache.users = null;
-  bumpStudentMarketGateRevision(user.id);
+  if (Number(newLevel || 1) !== prevLevel) {
+    bumpStudentMarketGateRevision(user.id);
+  }
   res.json({ user: sanitizeUserRecord(user, true) });
 });
 
@@ -10228,7 +10309,8 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
       });
 
       writeDb(db);
-      bumpStudentMarketGateRevision(userId);
+      clearStudentMarketGateCache(userId, true);
+      invalidateStudentSessionCache(userId);
     }
 
     return res.json({
@@ -18982,28 +19064,27 @@ function computeStudentMarketGate(params: {
   };
 }
 
-interface MarketAccessCanonicalUser {
-  id: string;
-  name: string;
-  username: string;
-  accountNumber: string;
-  balance: number;
-  role: 'teacher' | 'student';
-  level: 1 | 2 | 3;
-}
-
 type MarketAccessVerificationResult =
   | {
       allowed: true;
       isTeacher: true;
       canonicalUser?: undefined;
       marketGate?: undefined;
+      cacheHit?: undefined;
+      cacheMeta?: undefined;
     }
   | {
       allowed: true;
       isTeacher: false;
       canonicalUser: MarketAccessCanonicalUser;
       marketGate: ReturnType<typeof computeStudentMarketGate>;
+      cacheHit: boolean;
+      cacheMeta: {
+        revision: number;
+        level: number;
+        computedAt: number;
+        expiresAt: number;
+      } | null;
     }
   | {
       allowed: false;
@@ -19021,9 +19102,251 @@ interface VerifyStudentMarketAccessDeps {
   preloadedAcquisitions?: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }>;
   preloadedPurchasedVehicles?: Array<{ vehicleType?: string }>;
   preloadedEmployees?: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }>;
+  now?: number;
+  expectedLevel?: number;
+  bypassCache?: boolean;
+  cacheMap?: Map<string, ServerMarketGateCacheEntry>;
+  aliasMap?: Map<string, string>;
+  revisionMap?: Map<string, number>;
+  getRevisionFn?: (studentId: string) => number | undefined;
+  getOrInitRevisionFn?: (studentId: string) => number;
 }
 
-async function verifyStudentMarketAccess(
+const CONSOLIDATED_STUDENT_MARKET_GATE_SQL = `
+  SELECT
+    c.id,
+    c.alumno,
+    c.saldo,
+    c.usuario,
+    c.account_number,
+    c.role,
+    c.level,
+    EXISTS (
+      SELECT 1
+      FROM contratos_telecom tc
+      WHERE tc.alumno_id = c.id AND tc.estado = 'active'
+    ) AS has_telecom_contract,
+    EXISTS (
+      SELECT 1
+      FROM pedidos_oficina po
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE
+          WHEN po.items IS NOT NULL AND jsonb_typeof(po.items::jsonb) = 'array' THEN po.items::jsonb
+          ELSE '[]'::jsonb
+        END
+      ) AS item
+      WHERE po.alumno_id = c.id
+        AND (
+          COALESCE(item->>'category', '') IN ('sobremesa', 'portatiles', 'telefonos_fijos', 'telefonos_moviles')
+          OR POSITION('ordenador' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('portátil' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('portatil' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('teléfono' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('telefono' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('pc' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('laptop' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+          OR POSITION('smartphone' IN LOWER(COALESCE(NULLIF(item->>'itemName', ''), NULLIF(item->>'name', ''), ''))) > 0
+        )
+    ) AS has_office_device,
+    (
+      COALESCE(c.level, 1) >= 2
+      AND EXISTS (
+        SELECT 1
+        FROM adquisiciones a
+        WHERE a.alumno_id = c.id
+          AND (
+            LOWER(COALESCE(a.inmueble_tipo, '')) IN ('almacen', 'almacén', 'nave_industrial')
+            OR POSITION('almacen' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+            OR POSITION('almacén' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+            OR POSITION('nave' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+          )
+      )
+    ) AS has_warehouse,
+    (
+      COALESCE(c.level, 1) >= 2
+      AND EXISTS (
+        SELECT 1
+        FROM contratos_electricos ec
+        INNER JOIN adquisiciones a
+          ON a.alumno_id = c.id
+          AND (a.inmueble_id = ec.inmueble_id OR a.id = ec.inmueble_id)
+        WHERE ec.alumno_id = c.id
+          AND ec.estado = 'active'
+          AND (
+            LOWER(COALESCE(a.inmueble_tipo, '')) IN ('almacen', 'almacén', 'nave_industrial')
+            OR POSITION('almacen' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+            OR POSITION('almacén' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+            OR POSITION('nave' IN LOWER(COALESCE(a.inmueble_titulo, ''))) > 0
+          )
+      )
+    ) AS has_electricity_in_warehouse,
+    (
+      COALESCE(c.level, 1) >= 2
+      AND EXISTS (
+        SELECT 1
+        FROM vehiculos_comprados v
+        WHERE v.alumno_id = c.id AND v.vehiculo_tipo = 'carretilla_elevadora'
+      )
+    ) AS has_forklift,
+    (
+      COALESCE(c.level, 1) >= 2
+      AND EXISTS (
+        SELECT 1
+        FROM empleados_contratados e
+        WHERE e.alumno_id = c.id
+          AND COALESCE(e.estado, 'activo') <> 'despedido'
+          AND (
+            LOWER(COALESCE(e.puesto, '')) IN ('mozo_almacen', 'mozo')
+            OR POSITION('mozo' IN LOWER(COALESCE(e.puesto, ''))) > 0
+          )
+      )
+    ) AS has_warehouse_worker
+  FROM cuentas c
+  WHERE c.id = $1 OR LOWER(c.usuario) = LOWER($1)
+  ORDER BY (c.id = $1) DESC
+  LIMIT 1
+`;
+
+function buildMarketAccessDeniedErrorMessage(
+  userLevel: number,
+  marketGate: MarketGateComputedStatus
+): string {
+  const missingReqs: string[] = [];
+  if (!marketGate.hasTelecomContract) missingReqs.push('contrato de telecomunicaciones activo');
+  if (!marketGate.hasOfficeDevice) missingReqs.push('ordenador o teléfono de oficina');
+  if (userLevel >= 2) {
+    if (!marketGate.hasWarehouse) missingReqs.push('nave industrial o almacén');
+    if (!marketGate.hasElectricityInWarehouse) missingReqs.push('suministro eléctrico activo en el almacén');
+    if (!marketGate.hasForklift) missingReqs.push('carretilla elevadora');
+    if (!marketGate.hasWarehouseWorker) missingReqs.push('mozo de almacén contratado');
+  }
+  const detail = missingReqs.length > 0 ? ` Requisitos pendientes: ${missingReqs.join(', ')}.` : '';
+  return `Acceso denegado al Mercado (Nivel ${userLevel}): no cumples los requisitos mínimos establecidos para tu nivel.${detail}`;
+}
+
+function peekValidServerMarketGateCache(
+  lookupId: string,
+  options: {
+    expectedLevel?: number;
+    now?: number;
+    cacheMap?: Map<string, ServerMarketGateCacheEntry>;
+    aliasMap?: Map<string, string>;
+    revisionMap?: Map<string, number>;
+    getRevisionFn?: (studentId: string) => number | undefined;
+  } = {}
+): ServerMarketGateCacheEntry | null {
+  const cleanLookup = String(lookupId || '').trim();
+  if (!cleanLookup) return null;
+
+  const cacheMap = options.cacheMap || studentMarketGateCache;
+  const aliasMap = options.aliasMap || studentMarketGateAliasToId;
+  const revisionMap = options.revisionMap || studentMarketGateRevisions;
+  const getRevisionFn = options.getRevisionFn || ((sId: string) => revisionMap.get(sId));
+  const now = options.now !== undefined ? options.now : Date.now();
+
+  const canonicalId = cacheMap.has(cleanLookup)
+    ? cleanLookup
+    : aliasMap.get(cleanLookup.toLowerCase());
+  if (!canonicalId) return null;
+
+  const entry = cacheMap.get(canonicalId);
+  if (!entry) return null;
+
+  if (String(entry.studentId || '').trim() !== canonicalId) {
+    clearStudentMarketGateCache(canonicalId, false, cacheMap, aliasMap, revisionMap);
+    return null;
+  }
+
+  if (!entry.marketGate || entry.marketGate.canAccessMarket !== true) {
+    clearStudentMarketGateCache(canonicalId, false, cacheMap, aliasMap, revisionMap);
+    return null;
+  }
+
+  if (
+    !Number.isFinite(entry.computedAt) ||
+    !Number.isFinite(entry.expiresAt) ||
+    entry.expiresAt <= entry.computedAt ||
+    entry.expiresAt - entry.computedAt > SERVER_MARKET_GATE_CACHE_TTL_MS ||
+    now >= entry.expiresAt ||
+    now < entry.computedAt - 60_000
+  ) {
+    clearStudentMarketGateCache(canonicalId, false, cacheMap, aliasMap, revisionMap);
+    return null;
+  }
+
+  const currentRev = getRevisionFn(canonicalId);
+  if (!currentRev || currentRev !== entry.revision) {
+    clearStudentMarketGateCache(canonicalId, false, cacheMap, aliasMap, revisionMap);
+    return null;
+  }
+
+  if (options.expectedLevel !== undefined && Number(entry.level) !== Number(options.expectedLevel)) {
+    clearStudentMarketGateCache(canonicalId, false, cacheMap, aliasMap, revisionMap);
+    return null;
+  }
+
+  return entry;
+}
+
+function storePositiveServerMarketGateCache(
+  params: {
+    lookupId: string;
+    canonicalUser: MarketAccessCanonicalUser;
+    marketGate: MarketGateComputedStatus;
+    revision: number;
+    now: number;
+    cacheMap: Map<string, ServerMarketGateCacheEntry>;
+    aliasMap: Map<string, string>;
+  }
+): ServerMarketGateCacheEntry | null {
+  if (!params.marketGate || params.marketGate.canAccessMarket !== true) {
+    return null;
+  }
+  const sId = params.canonicalUser.id;
+  const entry: ServerMarketGateCacheEntry = {
+    studentId: sId,
+    level: params.canonicalUser.level,
+    canonicalUser: { ...params.canonicalUser },
+    marketGate: { ...params.marketGate },
+    computedAt: params.now,
+    expiresAt: params.now + SERVER_MARKET_GATE_CACHE_TTL_MS,
+    revision: params.revision
+  };
+  params.cacheMap.set(sId, entry);
+  if (params.lookupId && params.lookupId !== sId) {
+    params.aliasMap.set(params.lookupId.toLowerCase(), sId);
+  }
+  if (params.canonicalUser.username && params.canonicalUser.username.toLowerCase() !== sId.toLowerCase()) {
+    params.aliasMap.set(params.canonicalUser.username.toLowerCase(), sId);
+  }
+  return entry;
+}
+
+function mapConsolidatedMarketGateRow(row: any): MarketGateComputedStatus {
+  const userLevel = Number(row.level || 1);
+  const hasTelecomContract = Boolean(row.has_telecom_contract);
+  const hasOfficeDevice = Boolean(row.has_office_device);
+  const hasWarehouse = userLevel >= 2 ? Boolean(row.has_warehouse) : false;
+  const hasElectricityInWarehouse = userLevel >= 2 ? Boolean(row.has_electricity_in_warehouse) : false;
+  const hasForklift = userLevel >= 2 ? Boolean(row.has_forklift) : false;
+  const hasWarehouseWorker = userLevel >= 2 ? Boolean(row.has_warehouse_worker) : false;
+
+  const canAccessMarket = userLevel === 1
+    ? (hasTelecomContract && hasOfficeDevice)
+    : (hasTelecomContract && hasOfficeDevice && hasWarehouse && hasElectricityInWarehouse && hasForklift && hasWarehouseWorker);
+
+  return {
+    canAccessMarket,
+    hasTelecomContract,
+    hasOfficeDevice,
+    hasWarehouse,
+    hasElectricityInWarehouse,
+    hasForklift,
+    hasWarehouseWorker
+  };
+}
+
+async function resolveStudentMarketGate(
   authUser: AuthenticatedUser | undefined,
   deps: VerifyStudentMarketAccessDeps = {}
 ): Promise<MarketAccessVerificationResult> {
@@ -19047,8 +19370,183 @@ async function verifyStudentMarketAccess(
   const hasDbPool = deps.hasDbPool !== undefined ? deps.hasDbPool : Boolean(dbPool);
   const queryFn = deps.queryFn || ((text: string, params?: any[]) => safeDbQuery(text, params));
   const readDbFn = deps.readDbFn || readDb;
+  const cacheMap = deps.cacheMap || studentMarketGateCache;
+  const aliasMap = deps.aliasMap || studentMarketGateAliasToId;
+  const revisionMap = deps.revisionMap || studentMarketGateRevisions;
+  const getRevisionFn = deps.getRevisionFn || ((sId: string) => (deps.revisionMap ? revisionMap.get(sId) : getStudentMarketGateRevision(sId)));
+  const getOrInitRevisionFn = deps.getOrInitRevisionFn || ((sId: string) => {
+    if (deps.revisionMap) {
+      const existing = revisionMap.get(sId);
+      if (existing && existing > 0) return existing;
+      const created = nextMarketGateRevisionValue();
+      revisionMap.set(sId, created);
+      return created;
+    }
+    return getOrInitStudentMarketGateRevision(sId);
+  });
 
   const cleanId = String(authUser.id).trim();
+  const now = deps.now !== undefined ? deps.now : Date.now();
+  const hasPreloadedGateOverrides = Boolean(
+    deps.preloadedUser ||
+    deps.preloadedAcquisitions ||
+    deps.preloadedPurchasedVehicles ||
+    deps.preloadedEmployees
+  );
+
+  // 1. Common Server RAM Cache Lookup (0 SQL queries on hit)
+  if (!deps.bypassCache && !hasPreloadedGateOverrides) {
+    const cachedHit = peekValidServerMarketGateCache(cleanId, {
+      expectedLevel: deps.expectedLevel,
+      now,
+      cacheMap,
+      aliasMap,
+      revisionMap,
+      getRevisionFn
+    });
+    if (cachedHit) {
+      return {
+        allowed: true,
+        isTeacher: false,
+        canonicalUser: { ...cachedHit.canonicalUser },
+        marketGate: { ...cachedHit.marketGate },
+        cacheHit: true,
+        cacheMeta: {
+          revision: cachedHit.revision,
+          level: cachedHit.level,
+          computedAt: cachedHit.computedAt,
+          expiresAt: cachedHit.expiresAt
+        }
+      };
+    }
+  }
+
+  // 2. Cache MISS in PostgreSQL mode without preloaded overrides -> 1 SINGLE CONSOLIDATED SQL QUERY
+  if (hasDbPool && !hasPreloadedGateOverrides) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const preComputeRevision = getOrInitRevisionFn(cleanId);
+      const seqBeforeQuery = marketGateRevisionSequence;
+
+      let res: { rows: any[] } | null = null;
+      try {
+        res = await queryFn(CONSOLIDATED_STUDENT_MARKET_GATE_SQL, [cleanId]);
+      } catch (dbErr) {
+        console.error('[Market Access Guard] Error ejecutando consulta consolidada en PostgreSQL (fail closed):', dbErr);
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 503,
+          error: 'No se pudo verificar el acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+        };
+      }
+
+      if (!res || !Array.isArray(res.rows)) {
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 503,
+          error: 'No se pudo verificar el acceso al Mercado en la base de datos. Inténtalo de nuevo más tarde.'
+        };
+      }
+
+      if (res.rows.length === 0) {
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 404,
+          error: 'Alumno no encontrado en el sistema. Inicia sesión nuevamente.'
+        };
+      }
+
+      const row = res.rows[0];
+      const dbRole = String(row.role || '').trim().toLowerCase();
+      if (dbRole !== 'student' && dbRole !== 'alumno' && dbRole !== 'estudiante') {
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 403,
+          error: 'Acceso denegado: la cuenta no corresponde a un alumno autorizado para operar en el Mercado.'
+        };
+      }
+
+      const canonicalUser: MarketAccessCanonicalUser = {
+        id: String(row.id),
+        name: String(row.alumno || ''),
+        username: row.usuario ? String(row.usuario) : cleanId,
+        accountNumber: String(row.account_number || ''),
+        balance: Number(row.saldo || 0),
+        role: 'student',
+        level: (Number(row.level || 1) as 1 | 2 | 3)
+      };
+
+      const sId = canonicalUser.id;
+      const userLevel = Number(canonicalUser.level || 1);
+      const marketGate = mapConsolidatedMarketGateRow(row);
+
+      // TOCTOU race condition protection: detect if revision changed while SQL was in flight
+      let activeRevision = getRevisionFn(sId);
+      const postLookupRevision = getRevisionFn(cleanId);
+      let invalidatedInFlight = postLookupRevision !== preComputeRevision;
+
+      if (sId !== cleanId) {
+        if (activeRevision === undefined) {
+          activeRevision = preComputeRevision;
+          revisionMap.set(sId, activeRevision);
+        } else if (activeRevision > seqBeforeQuery && activeRevision !== preComputeRevision) {
+          invalidatedInFlight = true;
+        }
+      } else if (activeRevision !== preComputeRevision) {
+        invalidatedInFlight = true;
+      }
+
+      if (invalidatedInFlight && attempt === 0) {
+        // Discard stale in-flight evaluation and recompute cleanly once
+        continue;
+      }
+
+      if (!marketGate.canAccessMarket) {
+        clearStudentMarketGateCache(sId, false, cacheMap, aliasMap, revisionMap);
+        return {
+          allowed: false,
+          isTeacher: false,
+          statusCode: 403,
+          error: buildMarketAccessDeniedErrorMessage(userLevel, marketGate),
+          marketGate
+        };
+      }
+
+      let storedEntry: ServerMarketGateCacheEntry | null = null;
+      if (!invalidatedInFlight && activeRevision) {
+        storedEntry = storePositiveServerMarketGateCache({
+          lookupId: cleanId,
+          canonicalUser,
+          marketGate,
+          revision: activeRevision,
+          now,
+          cacheMap,
+          aliasMap
+        });
+      }
+
+      return {
+        allowed: true,
+        isTeacher: false,
+        canonicalUser,
+        marketGate,
+        cacheHit: false,
+        cacheMeta: storedEntry
+          ? {
+              revision: storedEntry.revision,
+              level: storedEntry.level,
+              computedAt: storedEntry.computedAt,
+              expiresAt: storedEntry.expiresAt
+            }
+          : null
+      };
+    }
+  }
+
+  // 3. Fallback path (db.json when dbPool is absent OR explicit test preloaded overrides)
   let canonicalUser: MarketAccessCanonicalUser | null = deps.preloadedUser || null;
   let memDbSnapshot: DatabaseSchema | null = null;
 
@@ -19135,7 +19633,7 @@ async function verifyStudentMarketAccess(
           allowed: false,
           isTeacher: false,
           statusCode: 503,
-          error: 'No se pudo verificar el acceso al Mercado en este momento. Inténtalo de nuevo más tarde.'
+          error: 'No se pudieron verificar los requisitos de acceso al Mercado en este momento. Inténtalo de nuevo más tarde.'
         };
       }
     }
@@ -19143,6 +19641,7 @@ async function verifyStudentMarketAccess(
 
   const sId = canonicalUser.id;
   const userLevel = Number(canonicalUser.level || 1);
+  const preComputeRevision = getOrInitRevisionFn(sId);
 
   let telecomContracts: Array<{ status?: string }> = [];
   let officeOrders: Array<{ items?: any[]; cartItems?: any[] }> = [];
@@ -19286,32 +19785,55 @@ async function verifyStudentMarketAccess(
     employees
   });
 
+  const postComputeRevision = getRevisionFn(sId);
+  const notInvalidatedInFlight = postComputeRevision !== undefined && postComputeRevision === preComputeRevision;
+
   if (!marketGate.canAccessMarket) {
-    const missingReqs: string[] = [];
-    if (!marketGate.hasTelecomContract) missingReqs.push('contrato de telecomunicaciones activo');
-    if (!marketGate.hasOfficeDevice) missingReqs.push('ordenador o teléfono de oficina');
-    if (userLevel >= 2) {
-      if (!marketGate.hasWarehouse) missingReqs.push('nave industrial o almacén');
-      if (!marketGate.hasElectricityInWarehouse) missingReqs.push('suministro eléctrico activo en el almacén');
-      if (!marketGate.hasForklift) missingReqs.push('carretilla elevadora');
-      if (!marketGate.hasWarehouseWorker) missingReqs.push('mozo de almacén contratado');
-    }
-    const detail = missingReqs.length > 0 ? ` Requisitos pendientes: ${missingReqs.join(', ')}.` : '';
+    clearStudentMarketGateCache(sId, false, cacheMap, aliasMap, revisionMap);
     return {
       allowed: false,
       isTeacher: false,
       statusCode: 403,
-      error: `Acceso denegado al Mercado (Nivel ${userLevel}): no cumples los requisitos mínimos establecidos para tu nivel.${detail}`,
+      error: buildMarketAccessDeniedErrorMessage(userLevel, marketGate),
       marketGate
     };
+  }
+
+  let storedEntry: ServerMarketGateCacheEntry | null = null;
+  if (!hasPreloadedGateOverrides && notInvalidatedInFlight) {
+    storedEntry = storePositiveServerMarketGateCache({
+      lookupId: cleanId,
+      canonicalUser,
+      marketGate,
+      revision: preComputeRevision,
+      now,
+      cacheMap,
+      aliasMap
+    });
   }
 
   return {
     allowed: true,
     isTeacher: false,
     canonicalUser,
-    marketGate
+    marketGate,
+    cacheHit: false,
+    cacheMeta: storedEntry
+      ? {
+          revision: storedEntry.revision,
+          level: storedEntry.level,
+          computedAt: storedEntry.computedAt,
+          expiresAt: storedEntry.expiresAt
+        }
+      : null
   };
+}
+
+async function verifyStudentMarketAccess(
+  authUser: AuthenticatedUser | undefined,
+  deps: VerifyStudentMarketAccessDeps = {}
+): Promise<MarketAccessVerificationResult> {
+  return resolveStudentMarketGate(authUser, deps);
 }
 
 async function ensureStudentMarketAccess(
@@ -19320,7 +19842,7 @@ async function ensureStudentMarketAccess(
   deps?: VerifyStudentMarketAccessDeps
 ): Promise<{ isTeacher: true; canonicalUser?: undefined; marketGate?: undefined } | { isTeacher: false; canonicalUser: MarketAccessCanonicalUser; marketGate: ReturnType<typeof computeStudentMarketGate> } | null> {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
-  const result = await verifyStudentMarketAccess(authUser, deps);
+  const result = await resolveStudentMarketGate(authUser, deps);
   if (!result.allowed || 'statusCode' in result) {
     const denied = result as Extract<MarketAccessVerificationResult, { allowed: false }>;
     res.status(denied.statusCode || 403).json({
@@ -19342,7 +19864,10 @@ interface EvaluateHubBootstrapDeps {
   hasDbPool?: boolean;
   queryFn?: (text: string, params?: any[]) => Promise<{ rows: any[] } | null>;
   readDbFn?: () => DatabaseSchema;
-  serverInstanceId?: string;
+  now?: number;
+  cacheMap?: Map<string, ServerMarketGateCacheEntry>;
+  aliasMap?: Map<string, string>;
+  revisionMap?: Map<string, number>;
   getRevisionFn?: (studentId: string) => number | undefined;
   getOrInitRevisionFn?: (studentId: string) => number;
 }
@@ -19362,9 +19887,10 @@ type EvaluateHubBootstrapResult =
         marketGate: ReturnType<typeof computeStudentMarketGate> | null;
         marketGateCached: boolean;
         marketGateCacheMeta: {
-          serverInstanceId: string;
           revision: number;
           level: number;
+          computedAt?: number;
+          expiresAt?: number;
         } | null;
         pendingPriceAlerts: RawMaterialAnnouncement[];
       };
@@ -19425,124 +19951,214 @@ async function evaluateHubBootstrap(
   const hasDbPool = deps.hasDbPool !== undefined ? deps.hasDbPool : Boolean(dbPool);
   const queryFn = deps.queryFn || ((text: string, params?: any[]) => safeDbQuery(text, params));
   const readDbFn = deps.readDbFn || readDb;
-  const activeInstanceId = deps.serverInstanceId || SERVER_INSTANCE_ID;
-  const getRevisionFn = deps.getRevisionFn || getStudentMarketGateRevision;
-  const getOrInitRevisionFn = deps.getOrInitRevisionFn || getOrInitStudentMarketGateRevision;
-
-  const cleanId = authUser.id;
-  let canonicalUser: User | null = null;
-  let memDb: DatabaseSchema | null = null;
-
-  if (hasDbPool) {
-    try {
-      const userRes = await queryFn(
-        `SELECT id, alumno, saldo, usuario, account_number, role, level
-         FROM cuentas
-         WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
-         LIMIT 1`,
-        [cleanId]
-      );
-      if (!userRes || !Array.isArray(userRes.rows)) {
-        return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
-      }
-      if (userRes.rows.length === 0) {
-        return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
-      }
-      const row = userRes.rows[0];
-      canonicalUser = {
-        id: String(row.id),
-        name: String(row.alumno),
-        username: row.usuario ? String(row.usuario) : cleanId,
-        accountNumber: String(row.account_number || ''),
-        balance: Number(row.saldo || 0),
-        role: 'student',
-        level: (Number(row.level || 1) as 1 | 2 | 3)
-      };
-    } catch (dbErr) {
-      console.error('[Hub Bootstrap] Error consultando alumno en PostgreSQL (fail closed):', dbErr);
-      return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
+  const now = deps.now !== undefined ? deps.now : Date.now();
+  const cacheMap = deps.cacheMap || studentMarketGateCache;
+  const aliasMap = deps.aliasMap || studentMarketGateAliasToId;
+  const revisionMap = deps.revisionMap || studentMarketGateRevisions;
+  const getRevisionFn = deps.getRevisionFn || ((sId: string) => (deps.revisionMap ? revisionMap.get(sId) : getStudentMarketGateRevision(sId)));
+  const getOrInitRevisionFn = deps.getOrInitRevisionFn || ((sId: string) => {
+    if (deps.revisionMap) {
+      const existing = revisionMap.get(sId);
+      if (existing && existing > 0) return existing;
+      const created = nextMarketGateRevisionValue();
+      revisionMap.set(sId, created);
+      return created;
     }
-  } else {
-    try {
-      memDb = readDbFn();
-      const memUser = (memDb.users || []).find(
-        (u) => (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
-      );
-      if (!memUser) {
-        return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
-      }
-      canonicalUser = {
-        id: memUser.id,
-        name: memUser.name,
-        username: memUser.username,
-        accountNumber: memUser.accountNumber,
-        balance: Number(memUser.balance || 0),
-        role: 'student',
-        level: (Number(memUser.level || 1) as 1 | 2 | 3)
-      };
-    } catch (memErr) {
-      console.error('[Hub Bootstrap] Error leyendo alumno en almacenamiento local (fail closed):', memErr);
-      return { ok: false, statusCode: 503, error: 'No se pudo cargar la sesión del alumno.' };
-    }
-  }
+    return getOrInitStudentMarketGateRevision(sId);
+  });
 
-  const sId = canonicalUser.id;
-  const userLevel = Number(canonicalUser.level || 1);
-
-  const hintInstance = typeof clientCacheHint?.instanceId === 'string' ? clientCacheHint.instanceId.trim() : '';
+  const cleanId = String(authUser.id).trim();
   const hintRevision = Number(clientCacheHint?.revision);
   const hintLevel = Number(clientCacheHint?.level);
-  const existingServerRevision = getRevisionFn(sId);
-
-  const cacheHit = Boolean(
-    hintInstance &&
-    hintInstance === activeInstanceId &&
-    Number.isInteger(hintRevision) &&
-    hintRevision > 0 &&
-    existingServerRevision !== undefined &&
-    existingServerRevision === hintRevision &&
-    Number.isInteger(hintLevel) &&
-    hintLevel === userLevel
-  );
 
   try {
-    let pendingPriceAlerts: RawMaterialAnnouncement[] = [];
+    // 1. Check if server RAM already has an active positive MarketGate entry for this student
+    const existingRamEntry = peekValidServerMarketGateCache(cleanId, {
+      now,
+      cacheMap,
+      aliasMap,
+      revisionMap,
+      getRevisionFn
+    });
 
-    if (cacheHit) {
-      if (hasDbPool) {
-        const alertRes = await queryFn(
+    if (hasDbPool) {
+      if (existingRamEntry) {
+        // RAM cache HIT path: fetch fresh balance/level from cuentas + active price alerts in parallel (0 prerequisite queries!)
+        const [userRes, alertRes] = await Promise.all([
+          queryFn(
+            `SELECT id, alumno, saldo, usuario, account_number, role, level
+             FROM cuentas
+             WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
+             LIMIT 1`,
+            [cleanId]
+          ),
+          queryFn(
+            `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
+             FROM anuncios_materia_prima
+             WHERE seller_id = $1 AND price_alert IS NOT NULL
+             ORDER BY updated_at DESC`,
+            [existingRamEntry.studentId]
+          )
+        ]);
+
+        if (!userRes || !Array.isArray(userRes.rows) || !alertRes || !Array.isArray(alertRes.rows)) {
+          return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
+        }
+        if (userRes.rows.length === 0) {
+          clearStudentMarketGateCache(existingRamEntry.studentId, true, cacheMap, aliasMap, revisionMap);
+          return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
+        }
+
+        const row = userRes.rows[0];
+        const canonicalUser: MarketAccessCanonicalUser = {
+          id: String(row.id),
+          name: String(row.alumno),
+          username: row.usuario ? String(row.usuario) : cleanId,
+          accountNumber: String(row.account_number || ''),
+          balance: Number(row.saldo || 0),
+          role: 'student',
+          level: (Number(row.level || 1) as 1 | 2 | 3)
+        };
+        const sId = canonicalUser.id;
+        const userLevel = Number(canonicalUser.level || 1);
+
+        // Call common resolver with preloadedUser = undefined first ONLY if level matches; otherwise recompute cleanly
+        const gateRes = await resolveStudentMarketGate(authUser, {
+          hasDbPool,
+          queryFn,
+          readDbFn,
+          now,
+          expectedLevel: userLevel,
+          cacheMap,
+          aliasMap,
+          revisionMap,
+          getRevisionFn,
+          getOrInitRevisionFn
+        });
+
+        if ('statusCode' in gateRes && gateRes.statusCode !== 403) {
+          return { ok: false, statusCode: gateRes.statusCode, error: gateRes.error };
+        }
+
+        if (gateRes.allowed && !gateRes.isTeacher) {
+          // Keep cached canonicalUser balance synced cleanly on hit
+          const cachedRef = cacheMap.get(sId);
+          if (cachedRef && cachedRef.level === userLevel) {
+            cachedRef.canonicalUser = { ...canonicalUser };
+          }
+        }
+
+        const pendingPriceAlerts = mapPriceAlertsFromRows(alertRes.rows, sId);
+        const resolvedMeta = gateRes.allowed && !gateRes.isTeacher ? gateRes.cacheMeta : null;
+        const resolvedGate = gateRes.marketGate || null;
+
+        const clientMatchesValidServerCache = Boolean(
+          gateRes.allowed &&
+          !gateRes.isTeacher &&
+          gateRes.cacheHit &&
+          resolvedMeta &&
+          Number.isInteger(hintRevision) &&
+          hintRevision > 0 &&
+          hintRevision === resolvedMeta.revision &&
+          Number.isInteger(hintLevel) &&
+          hintLevel === userLevel
+        );
+
+        return {
+          ok: true,
+          statusCode: 200,
+          body: {
+            success: true,
+            user: sanitizeUserRecord(canonicalUser, true),
+            marketGate: clientMatchesValidServerCache ? null : resolvedGate,
+            marketGateCached: clientMatchesValidServerCache,
+            marketGateCacheMeta: resolvedMeta
+              ? {
+                  revision: resolvedMeta.revision,
+                  level: resolvedMeta.level,
+                  computedAt: resolvedMeta.computedAt,
+                  expiresAt: resolvedMeta.expiresAt
+                }
+              : null,
+            pendingPriceAlerts
+          }
+        };
+      }
+
+      // RAM cache MISS path: execute 1 SINGLE consolidated MarketGate+cuentas query in parallel with price alerts!
+      const [gateRes, alertRes] = await Promise.all([
+        resolveStudentMarketGate(authUser, {
+          hasDbPool,
+          queryFn,
+          readDbFn,
+          now,
+          cacheMap,
+          aliasMap,
+          revisionMap,
+          getRevisionFn,
+          getOrInitRevisionFn
+        }),
+        queryFn(
           `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
            FROM anuncios_materia_prima
            WHERE seller_id = $1 AND price_alert IS NOT NULL
            ORDER BY updated_at DESC`,
-          [sId]
-        );
-        if (!alertRes || !Array.isArray(alertRes.rows)) {
-          return { ok: false, statusCode: 503, error: 'Error al consultar alertas del mercado en la base de datos.' };
-        }
-        pendingPriceAlerts = mapPriceAlertsFromRows(alertRes.rows, sId);
-      } else {
-        const localDb = memDb || readDbFn();
-        pendingPriceAlerts = (localDb.rawMaterialAnnouncements || [])
-          .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
-          .map((a) => ({
-            id: a.id,
-            materialType: a.materialType,
-            title: a.title,
-            presentation: a.presentation,
-            unitWeightKg: a.unitWeightKg,
-            isPallet: a.isPallet,
-            pricePerUnit: a.pricePerUnit,
-            description: '',
-            updatedAt: a.updatedAt,
-            durationDays: 'indefinido' as const,
-            stock: 'ilimitado' as const,
-            active: a.active,
-            sellerId: a.sellerId,
-            isDesTornillo: a.isDesTornillo,
-            priceAlert: a.priceAlert
-          }));
+          [cleanId]
+        )
+      ]);
+
+      if ('statusCode' in gateRes && gateRes.statusCode !== 403) {
+        return { ok: false, statusCode: gateRes.statusCode, error: gateRes.error };
       }
+
+      let canonicalUser: MarketAccessCanonicalUser | null =
+        gateRes.allowed && !gateRes.isTeacher ? gateRes.canonicalUser : null;
+
+      if (!canonicalUser) {
+        // When 403 (requirements not met), query minimal user profile row cleanly for Hub display
+        const userRes = await queryFn(
+          `SELECT id, alumno, saldo, usuario, account_number, role, level
+           FROM cuentas
+           WHERE (id = $1 OR LOWER(usuario) = LOWER($1)) AND role = 'student'
+           LIMIT 1`,
+          [cleanId]
+        );
+        if (!userRes || !Array.isArray(userRes.rows)) {
+          return { ok: false, statusCode: 503, error: 'No se pudo verificar la cuenta del alumno en la base de datos.' };
+        }
+        if (userRes.rows.length === 0) {
+          return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
+        }
+        const row = userRes.rows[0];
+        canonicalUser = {
+          id: String(row.id),
+          name: String(row.alumno),
+          username: row.usuario ? String(row.usuario) : cleanId,
+          accountNumber: String(row.account_number || ''),
+          balance: Number(row.saldo || 0),
+          role: 'student',
+          level: (Number(row.level || 1) as 1 | 2 | 3)
+        };
+      }
+
+      if (!alertRes || !Array.isArray(alertRes.rows)) {
+        return { ok: false, statusCode: 503, error: 'Error al consultar alertas del mercado en la base de datos.' };
+      }
+
+      const sId = canonicalUser.id;
+      const effectiveAlertsRows = sId === cleanId
+        ? alertRes.rows
+        : ((await queryFn(
+            `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
+             FROM anuncios_materia_prima
+             WHERE seller_id = $1 AND price_alert IS NOT NULL
+             ORDER BY updated_at DESC`,
+            [sId]
+          ))?.rows || []);
+
+      const pendingPriceAlerts = mapPriceAlertsFromRows(effectiveAlertsRows, sId);
+      const resolvedMeta = gateRes.allowed && !gateRes.isTeacher ? gateRes.cacheMeta : null;
+      const resolvedGate = gateRes.marketGate || null;
 
       return {
         ok: true,
@@ -19550,168 +20166,90 @@ async function evaluateHubBootstrap(
         body: {
           success: true,
           user: sanitizeUserRecord(canonicalUser, true),
-          marketGate: null,
-          marketGateCached: true,
-          marketGateCacheMeta: {
-            serverInstanceId: activeInstanceId,
-            revision: existingServerRevision!,
-            level: userLevel
-          },
+          marketGate: resolvedGate,
+          marketGateCached: false,
+          marketGateCacheMeta: resolvedMeta
+            ? {
+                revision: resolvedMeta.revision,
+                level: resolvedMeta.level,
+                computedAt: resolvedMeta.computedAt,
+                expiresAt: resolvedMeta.expiresAt
+              }
+            : null,
           pendingPriceAlerts
         }
       };
     }
 
-    const preComputeRevision = getOrInitRevisionFn(sId);
-
-    let telecomContracts: Array<{ status?: string }> = [];
-    let officeOrders: Array<{ items?: any[]; cartItems?: any[] }> = [];
-    let acquisitions: Array<{ id?: string; propertyId?: string; propertyType?: string; propertyTitle?: string; type?: string; title?: string; status?: string }> = [];
-    let electricityContracts: Array<{ status?: string; propertyId?: string }> = [];
-    let purchasedVehicles: Array<{ vehicleType?: string }> = [];
-    let employees: Array<{ status?: string; role?: string; title?: string; jobTitle?: string }> = [];
-
-    if (hasDbPool) {
-      const [
-        telConRes,
-        offOrdRes,
-        acqRes,
-        elecConRes,
-        vehRes,
-        empRes,
-        alertRes
-      ] = await Promise.all([
-        queryFn(
-          `SELECT estado FROM contratos_telecom WHERE alumno_id = $1 AND estado = 'active' LIMIT 1`,
-          [sId]
-        ),
-        queryFn(
-          `SELECT items FROM pedidos_oficina WHERE alumno_id = $1`,
-          [sId]
-        ),
-        userLevel >= 2
-          ? queryFn(`SELECT id, inmueble_id, inmueble_tipo, inmueble_titulo FROM adquisiciones WHERE alumno_id = $1`, [sId])
-          : Promise.resolve({ rows: [] }),
-        userLevel >= 2
-          ? queryFn(`SELECT inmueble_id, estado FROM contratos_electricos WHERE alumno_id = $1 AND estado = 'active'`, [sId])
-          : Promise.resolve({ rows: [] }),
-        userLevel >= 2
-          ? queryFn(`SELECT vehiculo_tipo FROM vehiculos_comprados WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' LIMIT 1`, [sId])
-          : Promise.resolve({ rows: [] }),
-        userLevel >= 2
-          ? queryFn(`SELECT puesto, estado FROM empleados_contratados WHERE alumno_id = $1`, [sId])
-          : Promise.resolve({ rows: [] }),
-        queryFn(
-          `SELECT id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit, updated_at, active, seller_id, is_des_tornillo, price_alert
-           FROM anuncios_materia_prima
-           WHERE seller_id = $1 AND price_alert IS NOT NULL
-           ORDER BY updated_at DESC`,
-          [sId]
-        )
-      ]);
-
-      if (
-        !telConRes || !Array.isArray(telConRes.rows) ||
-        !offOrdRes || !Array.isArray(offOrdRes.rows) ||
-        !alertRes || !Array.isArray(alertRes.rows) ||
-        (userLevel >= 2 && (!acqRes || !Array.isArray(acqRes.rows))) ||
-        (userLevel >= 2 && (!elecConRes || !Array.isArray(elecConRes.rows))) ||
-        (userLevel >= 2 && (!vehRes || !Array.isArray(vehRes.rows))) ||
-        (userLevel >= 2 && (!empRes || !Array.isArray(empRes.rows)))
-      ) {
-        return {
-          ok: false,
-          statusCode: 503,
-          error: 'No se pudieron verificar los requisitos de acceso al Mercado en la base de datos.'
-        };
-      }
-
-      telecomContracts = telConRes.rows.map((r: any) => ({ status: String(r.estado || '') }));
-      officeOrders = offOrdRes.rows.map((r: any) => {
-        let parsedItems: any[] = [];
-        if (r.items) {
-          try {
-            parsedItems = typeof r.items === 'string' ? JSON.parse(r.items) : r.items;
-          } catch {
-            parsedItems = [];
-          }
-        }
-        return { items: Array.isArray(parsedItems) ? parsedItems : [] };
-      });
-      if (userLevel >= 2) {
-        if (acqRes?.rows) {
-          acquisitions = acqRes.rows.map((r: any) => ({
-            id: String(r.id),
-            propertyId: String(r.inmueble_id || ''),
-            propertyType: String(r.inmueble_tipo || ''),
-            propertyTitle: String(r.inmueble_titulo || '')
-          }));
-        }
-        if (elecConRes?.rows) {
-          electricityContracts = elecConRes.rows.map((r: any) => ({
-            propertyId: r.inmueble_id ? String(r.inmueble_id) : undefined,
-            status: String(r.estado || '')
-          }));
-        }
-        if (vehRes?.rows) {
-          purchasedVehicles = vehRes.rows.map((r: any) => ({
-            vehicleType: String(r.vehiculo_tipo || '')
-          }));
-        }
-        if (empRes?.rows) {
-          employees = empRes.rows.map((r: any) => ({
-            role: String(r.puesto || ''),
-            status: String(r.estado || 'activo')
-          }));
-        }
-      }
-      pendingPriceAlerts = mapPriceAlertsFromRows(alertRes.rows, sId);
-    } else {
-      const localDb = memDb || readDbFn();
-      telecomContracts = (localDb.telecomContracts || []).filter((c) => c.studentId === sId);
-      officeOrders = (localDb.officeOrders || []).filter((o) => o.studentId === sId);
-      if (userLevel >= 2) {
-        acquisitions = (localDb.acquisitions || []).filter((a) => a.studentId === sId);
-        electricityContracts = (localDb.electricityContracts || []).filter((ec) => ec.studentId === sId);
-        purchasedVehicles = (localDb.purchasedVehicles || []).filter((v) => v.studentId === sId);
-        employees = (localDb.hiredEmployees || []).filter((e) => e.studentId === sId);
-      }
-      pendingPriceAlerts = (localDb.rawMaterialAnnouncements || [])
-        .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
-        .map((a) => ({
-          id: a.id,
-          materialType: a.materialType,
-          title: a.title,
-          presentation: a.presentation,
-          unitWeightKg: a.unitWeightKg,
-          isPallet: a.isPallet,
-          pricePerUnit: a.pricePerUnit,
-          description: '',
-          updatedAt: a.updatedAt,
-          durationDays: 'indefinido' as const,
-          stock: 'ilimitado' as const,
-          active: a.active,
-          sellerId: a.sellerId,
-          isDesTornillo: a.isDesTornillo,
-          priceAlert: a.priceAlert
-        }));
+    // Memory / db.json fallback mode
+    const memDb = readDbFn();
+    const memUser = (memDb.users || []).find(
+      (u) => (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
+    );
+    if (!memUser) {
+      return { ok: false, statusCode: 404, error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' };
     }
 
-    const marketGate = computeStudentMarketGate({
-      level: userLevel,
-      telecomContracts,
-      officeOrders,
-      acquisitions,
-      electricityContracts,
-      purchasedVehicles,
-      employees
+    const canonicalUser: MarketAccessCanonicalUser = {
+      id: memUser.id,
+      name: memUser.name,
+      username: memUser.username,
+      accountNumber: memUser.accountNumber,
+      balance: Number(memUser.balance || 0),
+      role: 'student',
+      level: (Number(memUser.level || 1) as 1 | 2 | 3)
+    };
+    const sId = canonicalUser.id;
+    const userLevel = Number(canonicalUser.level || 1);
+
+    const gateRes = await resolveStudentMarketGate(authUser, {
+      hasDbPool: false,
+      readDbFn: () => memDb,
+      now,
+      expectedLevel: userLevel,
+      cacheMap,
+      aliasMap,
+      revisionMap,
+      getRevisionFn,
+      getOrInitRevisionFn
     });
 
-    const postComputeRevision = getRevisionFn(sId);
-    const canIssuePositiveMeta =
-      marketGate.canAccessMarket === true &&
-      postComputeRevision !== undefined &&
-      postComputeRevision === preComputeRevision;
+    if ('statusCode' in gateRes && gateRes.statusCode !== 403) {
+      return { ok: false, statusCode: gateRes.statusCode, error: gateRes.error };
+    }
+
+    const pendingPriceAlerts = (memDb.rawMaterialAnnouncements || [])
+      .filter((a) => a.sellerId === sId && a.priceAlert && a.priceAlert.active === true)
+      .map((a) => ({
+        id: a.id,
+        materialType: a.materialType,
+        title: a.title,
+        presentation: a.presentation,
+        unitWeightKg: a.unitWeightKg,
+        isPallet: a.isPallet,
+        pricePerUnit: a.pricePerUnit,
+        description: '',
+        updatedAt: a.updatedAt,
+        durationDays: 'indefinido' as const,
+        stock: 'ilimitado' as const,
+        active: a.active,
+        sellerId: a.sellerId,
+        isDesTornillo: a.isDesTornillo,
+        priceAlert: a.priceAlert
+      }));
+
+    const resolvedMeta = gateRes.allowed && !gateRes.isTeacher ? gateRes.cacheMeta : null;
+    const clientMatchesValidServerCache = Boolean(
+      gateRes.allowed &&
+      !gateRes.isTeacher &&
+      gateRes.cacheHit &&
+      resolvedMeta &&
+      Number.isInteger(hintRevision) &&
+      hintRevision > 0 &&
+      hintRevision === resolvedMeta.revision &&
+      Number.isInteger(hintLevel) &&
+      hintLevel === userLevel
+    );
 
     return {
       ok: true,
@@ -19719,13 +20257,14 @@ async function evaluateHubBootstrap(
       body: {
         success: true,
         user: sanitizeUserRecord(canonicalUser, true),
-        marketGate,
-        marketGateCached: false,
-        marketGateCacheMeta: canIssuePositiveMeta
+        marketGate: clientMatchesValidServerCache ? null : (gateRes.marketGate || null),
+        marketGateCached: clientMatchesValidServerCache,
+        marketGateCacheMeta: resolvedMeta
           ? {
-              serverInstanceId: activeInstanceId,
-              revision: preComputeRevision,
-              level: userLevel
+              revision: resolvedMeta.revision,
+              level: resolvedMeta.level,
+              computedAt: resolvedMeta.computedAt,
+              expiresAt: resolvedMeta.expiresAt
             }
           : null,
         pendingPriceAlerts
@@ -22189,7 +22728,11 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
     });
 
     writeDb(db);
-    clearAllSessionCaches();
+    if (affectedUserId) {
+      invalidateStudentSessionCache(affectedUserId);
+    }
+    delete globalCatalogCache.users;
+    delete globalCatalogCache.studentsList;
 
     return res.json({ success: true, message: 'Contraseña actualizada correctamente' });
   } catch (err: any) {
@@ -27121,7 +27664,8 @@ app.put('/api/student/vehicles/:id/assign-warehouse', requireAuth, async (req, r
       }
     });
 
-    bumpStudentMarketGateRevision((result as any)?.vehicle?.studentId || reqStudentId || authUser.id);
+    const targetVehStudentId = (result as any)?.vehicle?.studentId || reqStudentId || authUser.id;
+    invalidateStudentSessionCache(targetVehStudentId, 'vehicles');
     return res.json(result);
   } catch (err: any) {
     console.error('[Assign Vehicle Warehouse Error]:', err);
@@ -45236,4 +45780,26 @@ async function startServer() {
   }
 }
 
-startServer();
+export {
+  SERVER_MARKET_GATE_CACHE_TTL_MS,
+  CONSOLIDATED_STUDENT_MARKET_GATE_SQL,
+  studentMarketGateCache,
+  studentMarketGateRevisions,
+  studentMarketGateAliasToId,
+  computeStudentMarketGate,
+  resolveStudentMarketGate,
+  verifyStudentMarketAccess,
+  ensureStudentMarketAccess,
+  evaluateHubBootstrap,
+  executeUpdateStudentLevel,
+  getStudentMarketGateRevision,
+  getOrInitStudentMarketGateRevision,
+  bumpStudentMarketGateRevision,
+  bumpAllStudentMarketGateRevisions,
+  clearStudentMarketGateCache,
+  clearAllSessionCaches
+};
+
+if (process.env.CONTALAB_TEST_NO_LISTEN !== '1') {
+  startServer();
+}

@@ -27,10 +27,12 @@ import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory
 import { clearStudentModuleCache } from './lib/studentModuleData.js';
 import {
   MarketGateCacheEntry,
+  HubBootstrapSessionSnapshot,
   readValidMarketGateCache,
   writePositiveMarketGateCache,
   clearMarketGateCacheForUser,
-  buildMarketGateCacheHeaders
+  buildMarketGateCacheHeaders,
+  shouldReuseHubBootstrapOnReturn
 } from './lib/marketGateCache.js';
 
 export default function App() {
@@ -51,6 +53,13 @@ export default function App() {
 
   const currentUserRef = useRef<User | null>(currentUser);
   currentUserRef.current = currentUser;
+  const hubBootstrapRef = useRef<{
+    userId: string;
+    marketGate: HubMarketGate | null;
+    pendingPriceAlerts: RawMaterialAnnouncement[];
+  } | null>(hubBootstrap);
+  hubBootstrapRef.current = hubBootstrap;
+  const hubBootstrapSessionRef = useRef<HubBootstrapSessionSnapshot | null>(null);
   const restoredBootstrapUserRef = useRef<string | null>(null);
   const prevActiveModuleRef = useRef<string>('hub');
 
@@ -114,7 +123,6 @@ export default function App() {
         meta &&
         freshLocal.userId === mergedUser.id &&
         Number(freshLocal.level) === userLevel &&
-        freshLocal.serverInstanceId === meta.serverInstanceId &&
         Number(freshLocal.revision) === Number(meta.revision) &&
         Number(meta.level) === userLevel &&
         freshLocal.marketGate?.canAccessMarket === true
@@ -246,6 +254,12 @@ export default function App() {
               const resolved = await resolveBootstrapMarketGate(initialMergedUser, data, cachedGateEntry, parsed.sessionToken);
               const mergedUser = resolved.user;
               restoredBootstrapUserRef.current = mergedUser.id;
+              hubBootstrapSessionRef.current = {
+                userId: mergedUser.id,
+                level: Number(mergedUser.level || 1),
+                fetchedAt: Date.now(),
+                hasValidGate: Boolean(resolved.marketGate)
+              };
               try {
                 localStorage.setItem('bes_sim_user', JSON.stringify(mergedUser));
               } catch (e) {
@@ -319,6 +333,7 @@ export default function App() {
       clearStudentModuleCache();
       localStorage.removeItem('bes_sim_user');
       restoredBootstrapUserRef.current = null;
+      hubBootstrapSessionRef.current = null;
       prevActiveModuleRef.current = 'hub';
       setCurrentUser(null);
       setHubBootstrap(null);
@@ -336,6 +351,7 @@ export default function App() {
 
     if (!currentUser || !isStudentAccount(currentUser)) {
       restoredBootstrapUserRef.current = null;
+      hubBootstrapSessionRef.current = null;
       setPendingPriceAlertAnn(null);
       setShowPriceAlertModal(false);
       setHubBootstrap(null);
@@ -352,9 +368,21 @@ export default function App() {
     }
     restoredBootstrapUserRef.current = null;
 
+    const targetUserLevel = Number(currentUser.level || 1);
+    const canReuseInMemoryHubBootstrap = shouldReuseHubBootstrapOnReturn({
+      prevModule,
+      userId: currentUser.id,
+      userLevel: targetUserLevel,
+      sessionSnapshot: hubBootstrapSessionRef.current,
+      currentBootstrap: hubBootstrapRef.current
+    });
+
+    if (canReuseInMemoryHubBootstrap) {
+      return;
+    }
+
     let cancelled = false;
     const targetUserId = currentUser.id;
-    const targetUserLevel = Number(currentUser.level || 1);
     const sessionToken = currentUser.sessionToken;
 
     const loadHubBootstrap = async () => {
@@ -391,6 +419,12 @@ export default function App() {
             }
             return updated;
           });
+          hubBootstrapSessionRef.current = {
+            userId: mergedUser.id,
+            level: Number(mergedUser.level || 1),
+            fetchedAt: Date.now(),
+            hasValidGate: Boolean(resolved.marketGate)
+          };
           setHubBootstrap({
             userId: mergedUser.id,
             marketGate: resolved.marketGate,
@@ -408,7 +442,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.id, currentUser?.role, currentUser?.username, activeModule, applyPendingPriceAlerts, resolveBootstrapMarketGate]);
+  }, [currentUser?.id, currentUser?.role, currentUser?.username, currentUser?.level, activeModule, applyPendingPriceAlerts, resolveBootstrapMarketGate]);
 
   const handleDismissPriceAlert = () => {
     if (pendingPriceAlertAnn && pendingPriceAlertAnn.priceAlert && currentUser) {
@@ -445,6 +479,7 @@ export default function App() {
     clearOrderNegotiationHistoryCache();
     clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
+    hubBootstrapSessionRef.current = null;
     prevActiveModuleRef.current = 'hub';
     setHubBootstrap(null);
     setPendingPriceAlertAnn(null);
@@ -463,6 +498,7 @@ export default function App() {
     clearOrderNegotiationHistoryCache();
     clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
+    hubBootstrapSessionRef.current = null;
     prevActiveModuleRef.current = 'hub';
     setCurrentUser(null);
     setHubBootstrap(null);
