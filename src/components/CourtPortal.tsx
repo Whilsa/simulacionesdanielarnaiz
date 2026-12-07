@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { User, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, PromissoryNoteData, CourtAttachment } from '../types.js';
+import { User, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment } from '../types.js';
 import { 
   Scale, Gavel, ShieldAlert, FileText, CheckCircle2, Clock, AlertTriangle, 
   ArrowLeft, Search, PlusCircle, Building2, Landmark, RefreshCw, Printer, 
@@ -32,7 +32,6 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
   const [activeTab, setActiveTab] = useState<'demandas' | 'nueva_demanda' | 'guia'>('demandas');
   const [lawsuits, setLawsuits] = useState<CourtLawsuit[]>([]);
   const [usersList, setUsersList] = useState<Array<{ id: string; name: string; username: string }>>([]);
-  const [unpaidNotes, setUnpaidNotes] = useState<PromissoryNoteData[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -100,7 +99,6 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
   const [formLegalBasis, setFormLegalBasis] = useState<string>('');
   const [formPetitum, setFormPetitum] = useState<string>('');
   const [formEvidence, setFormEvidence] = useState<string>('');
-  const [selectedPromissoryNote, setSelectedPromissoryNote] = useState<PromissoryNoteData | null>(null);
 
   // Form Attachments State (Strictly PDF only)
   const [formAttachments, setFormAttachments] = useState<CourtAttachment[]>([]);
@@ -131,10 +129,9 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       }, currentUser.sessionToken).catch(() => {});
 
       if (isJudge) {
-        const [lawsuitsRes, usersRes, notesRes] = await Promise.all([
+        const [lawsuitsRes, usersRes] = await Promise.all([
           authFetch(`/api/court/lawsuits?userId=${currentUser.id}`, {}, currentUser.sessionToken),
-          authFetch('/api/users', {}, currentUser.sessionToken),
-          authFetch(`/api/court/unpaid-notes?userId=${currentUser.id}`, {}, currentUser.sessionToken)
+          authFetch('/api/users', {}, currentUser.sessionToken)
         ]);
 
         if (lawsuitsRes.ok) {
@@ -145,23 +142,8 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
           const uData = await usersRes.json();
           setUsersList((uData.users || []).filter((u: User) => u.id !== currentUser.id && u.role === 'student'));
         }
-        if (notesRes.ok) {
-          const nData = await notesRes.json();
-          setUnpaidNotes(nData.notes || []);
-        }
-      } else {
-        // Alumnos: demandas y compañeros provienen de sessionData; los pagarés impagados se consultan bajo demanda
-        const promises: Promise<any>[] = [
-          authFetch(`/api/court/unpaid-notes?userId=${currentUser.id}`, {}, currentUser.sessionToken)
-        ];
-        if (syncSession) {
-          promises.push(refreshSession());
-        }
-        const [notesRes] = await Promise.all(promises);
-        if (notesRes && notesRes.ok) {
-          const nData = await notesRes.json();
-          setUnpaidNotes(nData.notes || []);
-        }
+      } else if (syncSession) {
+        await refreshSession();
       }
     } catch (err) {
       console.error('Error fetching court data:', err);
@@ -357,22 +339,6 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
     }
   }, [formType, formSubtype, formClaimedAmount]);
 
-  // Handle promissory note selection
-  const handleSelectPromissoryNote = (note: PromissoryNoteData) => {
-    setSelectedPromissoryNote(note);
-    setFormType('cambiaria');
-    setFormSubtype('impago_pagare');
-    setFormDefendantId(note.issuerId);
-    setFormClaimedAmount(String(note.amount));
-    setFormGoodsDescription(`Pagaré cambiario oficial n.º ${note.promissoryNoteNumber} (vto: ${new Date(note.dueDate).toLocaleDateString('es-ES')}) - concepto: ${note.concept || 'Compraventa de suministros'}`);
-    setFormContractDate(note.issueDate.slice(0, 10));
-    setFormFacts(
-      `I. El demandado (${note.issuerName}) emitió a favor de esta parte el pagaré oficial cambiario n.º ${note.promissoryNoteNumber} por importe de ${formatNumber(note.amount)} € con vencimiento el ${new Date(note.dueDate).toLocaleDateString('es-ES')}.\n\n` +
-      `II. Llegada la fecha de vencimiento, esta parte procedió a presentar formalmente el efecto al cobro en la entidad bancaria librada.\n\n` +
-      `III. La entidad bancaria devolvió el efecto por falta de fondos suficientes en la cuenta del librador, resultando la deuda líquida, vencida y plenamente exigible por la vía ejecutiva cambiaria.`
-    );
-  };
-
   // Handle PDF files upload (Strictly PDF only)
   const handlePdfFiles = (files: FileList | File[]) => {
     setPdfUploadError(null);
@@ -561,6 +527,13 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       setFeedbackMsg({ type: 'error', text: 'Por favor, redacta los hechos de la demanda.' });
       return;
     }
+    if (formType === 'cambiaria' && formAttachments.length === 0) {
+      setFeedbackMsg({
+        type: 'error',
+        text: 'En la demanda de juicio cambiario es obligatorio adjuntar manualmente el pagaré impagado en formato PDF.'
+      });
+      return;
+    }
 
     setIsSubmitting(true);
     setFeedbackMsg(null);
@@ -580,9 +553,7 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
           legalBasis: formLegalBasis,
           petitum: formPetitum,
           evidenceSummary: formEvidence,
-          attachments: formAttachments,
-          promissoryNoteNumber: selectedPromissoryNote?.promissoryNoteNumber,
-          promissoryNoteId: selectedPromissoryNote?.id
+          attachments: formAttachments
         })
       });
 
@@ -611,7 +582,6 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       setFormFacts('');
       setFormAttachments([]);
       setPdfUploadError(null);
-      setSelectedPromissoryNote(null);
       setActiveTab('demandas');
       fetchCourtData(true);
     } catch (err: any) {
@@ -1663,39 +1633,6 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                   </div>
                 )}
 
-                {/* Selector rápido de pagaré para juicio cambiario */}
-                {formType === 'cambiaria' && unpaidNotes.length > 0 && (
-                  <div className="space-y-2 bg-blue-950/30 p-4 rounded-2xl border border-blue-500/40">
-                    <label className="text-xs font-bold text-blue-300 flex items-center gap-1.5">
-                      <Clock className="w-4 h-4 text-blue-400" />
-                      <span>Seleccionar pagaré impagado de tu cartera:</span>
-                    </label>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {unpaidNotes.map(note => (
-                        <button
-                          key={note.id}
-                          type="button"
-                          onClick={() => handleSelectPromissoryNote(note)}
-                          className={`p-3 rounded-xl border text-left text-xs transition cursor-pointer ${
-                            selectedPromissoryNote?.promissoryNoteNumber === note.promissoryNoteNumber
-                              ? 'bg-blue-600 text-white border-blue-400 font-bold shadow-md'
-                              : 'bg-slate-900/90 text-slate-300 border-slate-800 hover:border-slate-700'
-                          }`}
-                        >
-                          <div className="font-bold flex justify-between">
-                            <span>{note.promissoryNoteNumber}</span>
-                            <span className="font-mono text-amber-300">{formatNumber(note.amount)} €</span>
-                          </div>
-                          <div className="text-[11px] opacity-80 mt-0.5">Librador: {note.issuerName}</div>
-                          <div className="text-[10px] text-rose-300 mt-0.5">
-                            Vencido el {new Date(note.dueDate).toLocaleDateString('es-ES')} ({note.status === 'unpaid' ? 'impagado' : note.status})
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
                 {/* Paso 2: Partes y Cuantía */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
@@ -1752,10 +1689,18 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                   </div>
 
                   <div className="sm:col-span-2 space-y-1.5">
-                    <label className="text-xs font-bold text-slate-300">Descripción del objeto/bienes de la compraventa:</label>
+                    <label className="text-xs font-bold text-slate-300">
+                      {formType === 'cambiaria'
+                        ? 'Identificación del pagaré y concepto reclamado:'
+                        : 'Descripción del objeto/bienes de la compraventa:'}
+                    </label>
                     <input
                       type="text"
-                      placeholder="Ej. 500 kg de pellets de plástico y fragmentos de hierro acordados según pedido..."
+                      placeholder={
+                        formType === 'cambiaria'
+                          ? 'Ej. Pagaré n.º PAG-2026-XXXX vencido e impagado por suministro de mercancías...'
+                          : 'Ej. 500 kg de pellets de plástico y fragmentos de hierro acordados según pedido...'
+                      }
                       value={formGoodsDescription}
                       onChange={e => setFormGoodsDescription(e.target.value)}
                       required
@@ -1801,17 +1746,30 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
 
                 {/* Paso 4: Documentación Probatoria Adjunta (SOLO FORMATO PDF) */}
                 <div className="space-y-3 pt-2 border-t border-slate-800">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-extrabold uppercase text-amber-400 tracking-wider flex items-center gap-1.5">
                       <Paperclip className="w-4 h-4 text-amber-400" />
-                      <span>IV. Documentación probatoria adjunta (solo formato PDF)</span>
+                      <span>
+                        {formType === 'cambiaria'
+                          ? 'IV. Pagaré impagado y documentación probatoria adjunta (solo PDF)'
+                          : 'IV. Documentación probatoria adjunta (solo formato PDF)'}
+                      </span>
                     </label>
-                    <span className="text-[10px] bg-red-950/80 border border-red-500/40 text-red-300 font-black px-2 py-0.5 rounded-full">
-                      Exclusivo .pdf
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {formType === 'cambiaria' && (
+                        <span className="text-[10px] bg-blue-950/80 border border-blue-500/40 text-blue-300 font-black px-2 py-0.5 rounded-full">
+                          Obligatorio adjuntar pagaré
+                        </span>
+                      )}
+                      <span className="text-[10px] bg-red-950/80 border border-red-500/40 text-red-300 font-black px-2 py-0.5 rounded-full">
+                        Exclusivo .pdf
+                      </span>
+                    </div>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    Aporta facturas mercantiles, extractos bancarios, pagarés escaneados o contratos en formato PDF para fundamentar probatoriamente la pretensión ante el juez.
+                    {formType === 'cambiaria'
+                      ? 'En el juicio cambiario debes adjuntar manualmente el pagaré impagado en formato PDF (junto con el justificante de devolución o extracto bancario si procede).'
+                      : 'Aporta facturas mercantiles, extractos bancarios, pagarés escaneados o contratos en formato PDF para fundamentar probatoriamente la pretensión ante el juez.'}
                   </p>
 
                   {/* PDF Upload Error message */}
@@ -2020,6 +1978,9 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
                     </li>
                     <li>
                       <strong className="text-slate-200">Recargo del 30%:</strong> La ley prevé un 30% adicional calculado sobre el principal para responder de intereses de demora procesal y costas judiciales.
+                    </li>
+                    <li>
+                      <strong className="text-slate-200">Aportación manual del título:</strong> Al interponer la demanda cambiaria debes adjuntar manualmente el pagaré impagado en formato PDF.
                     </li>
                   </ul>
                 </div>

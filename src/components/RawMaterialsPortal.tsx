@@ -5,8 +5,8 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import type { User, RawMaterialAnnouncement, RawMaterialOrder, PurchasedVehicle, HiredEmployee, MarketMessage, CompanyProfile, TradingPartner, PromissoryNoteData, NegotiationHistoryEntry } from '../types.js';
-import { formatNumber, numberToSpanishWords } from '../lib/formatters.js';
+import type { User, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialInventory, Transfer, PurchasedVehicle, HiredEmployee, MarketMessage, CompanyProfile, TradingPartner, PromissoryNoteData, NegotiationHistoryEntry } from '../types.js';
+import { formatNumber, numberToSpanishWords, isPromissoryNoteDueOrPast, formatPromissoryDueDateDisplay } from '../lib/formatters.js';
 import {
   calculateSpanishDistanceKm,
   calculateRequestedPallets,
@@ -22,7 +22,21 @@ import { authFetch } from '../lib/authHeaders.js';
 import {
   fetchModuleData,
   getCachedModuleData,
-  VEHICLES_MODULE_CACHE_TTL_MS
+  getCachedModuleEntry,
+  setCachedModuleData,
+  invalidateModuleData,
+  upsertRawMaterialOrderInList,
+  applyTargetedMarketSessionUpdate,
+  VEHICLES_MODULE_CACHE_TTL_MS,
+  MARKET_STABLE_PERSISTENT_TTL_MS,
+  MARKET_SHARED_PERSISTENT_TTL_MS,
+  MARKET_ANNOUNCEMENTS_REVALIDATE_AFTER_MS,
+  MARKET_COMPANY_PROFILES_REVALIDATE_AFTER_MS,
+  MARKET_TRADING_PARTNERS_DYNAMIC_TTL_MS,
+  MARKET_MESSAGES_MEMORY_TTL_MS,
+  MARKET_MESSAGES_REVALIDATE_AFTER_MS,
+  MARKET_OWN_IBAN_MEMORY_TTL_MS,
+  MARKET_TEACHER_ORDERS_MEMORY_TTL_MS
 } from '../lib/studentModuleData.js';
 import {
   fetchOrderNegotiationHistoryOnDemand,
@@ -136,6 +150,34 @@ function isAssignedMarketIban(raw: unknown): boolean {
 function formatMarketIbanGrouped(raw: string): string {
   const clean = normalizeMarketOwnIban(raw);
   return clean.replace(/(.{4})/g, '$1 ').trim();
+}
+
+function sortTradingPartnersList(partners: TradingPartner[]): TradingPartner[] {
+  return [...partners].sort((a: TradingPartner, b: TradingPartner) => {
+    const timeA = a.lastMessageTimestamp
+      ? new Date(a.lastMessageTimestamp).getTime()
+      : (a.contactTimestamp ? new Date(a.contactTimestamp).getTime() : 0);
+    const timeB = b.lastMessageTimestamp
+      ? new Date(b.lastMessageTimestamp).getTime()
+      : (b.contactTimestamp ? new Date(b.contactTimestamp).getTime() : 0);
+    if (timeB !== timeA) return timeB - timeA;
+    return (a.name || '').localeCompare(b.name || '', 'es', { sensitivity: 'base' });
+  });
+}
+
+function projectStableTradingPartners(partners: TradingPartner[]): TradingPartner[] {
+  return (Array.isArray(partners) ? partners : []).map((partner) => ({
+    id: partner.id,
+    name: partner.name,
+    username: partner.username,
+    role: partner.role,
+    level: partner.level,
+    levelName: partner.levelName,
+    canBuyFromMe: partner.canBuyFromMe,
+    canSellToMe: partner.canSellToMe,
+    canTrade: partner.canTrade,
+    unreadCount: 0
+  }));
 }
 
 type ManualInvoicePaymentMethod = 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare';
@@ -381,23 +423,60 @@ export default function RawMaterialsPortal({
     };
   };
 
-  const { sessionData, isLoaded: isStudentSessionLoaded, refreshSession } = useStudentSession();
+  const { sessionData, isLoaded: isStudentSessionLoaded, refreshSession, updateSessionData } = useStudentSession();
+
+  const cacheUserId = currentUser?.id || '';
+  const marketCacheScope = {
+    role: isTeacher ? 'teacher' : currentUser.role,
+    level: isTeacher ? 0 : studentLevel
+  };
 
   const VEHICLES_CACHE_KEY = 'fleet';
-  const initialCachedVehicles = (!isTeacher && currentUser?.id)
-    ? getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, currentUser.id, {
+  const initialCachedVehicles = (!isTeacher && cacheUserId)
+    ? getCachedModuleData<PurchasedVehicle[]>('vehicles', VEHICLES_CACHE_KEY, cacheUserId, {
         ttlMs: VEHICLES_MODULE_CACHE_TTL_MS
       })
     : undefined;
 
-  const [announcements, setAnnouncements] = useState<RawMaterialAnnouncement[]>([]);
-  const [orders, setOrders] = useState<RawMaterialOrder[]>([]);
+  const initialCachedAnnouncementsEntry = cacheUserId
+    ? getCachedModuleEntry<RawMaterialAnnouncement[]>('raw_materials', 'announcements', cacheUserId, {
+        ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+        staleAfterMs: MARKET_ANNOUNCEMENTS_REVALIDATE_AFTER_MS,
+        persist: true,
+        scope: marketCacheScope
+      })
+    : undefined;
+  const resolvedInitialAnnouncements = Array.isArray(initialAnnouncements)
+    ? initialAnnouncements
+    : initialCachedAnnouncementsEntry?.data;
+  const initialCachedTeacherOrders = (isTeacher && cacheUserId)
+    ? getCachedModuleData<RawMaterialOrder[]>('raw_materials', 'teacher_orders', cacheUserId, {
+        ttlMs: MARKET_TEACHER_ORDERS_MEMORY_TTL_MS,
+        persist: false,
+        scope: marketCacheScope
+      })
+    : undefined;
+  const initialCachedProfilesEntry = cacheUserId
+    ? getCachedModuleEntry<CompanyProfile[]>('raw_materials', 'company_profiles', cacheUserId, {
+        ttlMs: MARKET_STABLE_PERSISTENT_TTL_MS,
+        staleAfterMs: MARKET_COMPANY_PROFILES_REVALIDATE_AFTER_MS,
+        persist: true,
+        scope: marketCacheScope
+      })
+    : undefined;
+
+  const [announcements, setAnnouncements] = useState<RawMaterialAnnouncement[]>(() => resolvedInitialAnnouncements ?? []);
+  const [orders, setOrders] = useState<RawMaterialOrder[]>(() => initialCachedTeacherOrders ?? []);
   const [vehicles, setVehicles] = useState<PurchasedVehicle[]>(() => initialCachedVehicles ?? []);
   const [vehiclesLoaded, setVehiclesLoaded] = useState<boolean>(() => Boolean(initialCachedVehicles));
   const [isVehiclesLoading, setIsVehiclesLoading] = useState<boolean>(false);
   const [vehiclesError, setVehiclesError] = useState<string | null>(null);
   const [employees, setEmployees] = useState<HiredEmployee[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(() => {
+    if (!Array.isArray(resolvedInitialAnnouncements)) return true;
+    if (isTeacher && !Array.isArray(initialCachedTeacherOrders)) return true;
+    return false;
+  });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [msg, setMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -412,16 +491,24 @@ export default function RawMaterialsPortal({
   onUserBalanceUpdatedRef.current = onUserBalanceUpdated;
   const currentBalanceRef = useRef(currentUser.balance);
   currentBalanceRef.current = currentUser.balance;
+  const prevSessionBalanceRef = useRef<number | undefined>(sessionData?.user?.balance);
+  const ordersRef = useRef<RawMaterialOrder[]>(orders);
+  ordersRef.current = orders;
   const activeVehicleUserIdRef = useRef<string>(currentUser?.id || '');
   activeVehicleUserIdRef.current = currentUser?.id || '';
+  const hasLoadedAnnouncementsRef = useRef<boolean>(Array.isArray(resolvedInitialAnnouncements));
+  const hasLoadedTeacherOrdersRef = useRef<boolean>(isTeacher && Array.isArray(initialCachedTeacherOrders));
 
   // Sincronización reactiva con StudentSessionContext (sin depender de sessionData.company.vehicles)
   useEffect(() => {
     if (sessionData) {
-      if (sessionData.user?.balance !== undefined && onUserBalanceUpdatedRef.current) {
+      if (sessionData.user?.balance !== undefined) {
         const nextBalance = Number(sessionData.user.balance);
-        if (Number.isFinite(nextBalance) && nextBalance !== Number(currentBalanceRef.current)) {
-          onUserBalanceUpdatedRef.current(nextBalance);
+        if (Number.isFinite(nextBalance) && nextBalance !== prevSessionBalanceRef.current) {
+          prevSessionBalanceRef.current = nextBalance;
+          if (onUserBalanceUpdatedRef.current && nextBalance !== Number(currentBalanceRef.current)) {
+            onUserBalanceUpdatedRef.current(nextBalance);
+          }
         }
       }
       if (sessionData.rawMaterialOrders) {
@@ -521,6 +608,7 @@ export default function RawMaterialsPortal({
 
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const pendingMessageIdemRef = useRef<{ signature: string; key: string } | null>(null);
   const prevLastMessageIdRef = useRef<string | null>(null);
   const activePartnerIdRef = useRef<string>('');
   const prevFetchedPartnerRef = useRef<string>('');
@@ -534,19 +622,32 @@ export default function RawMaterialsPortal({
   const queuedChatPartnerRef = useRef<{ partnerId: string; isInitial: boolean } | null>(null);
   const tradingPartnersRef = useRef<TradingPartner[]>(tradingPartners);
   tradingPartnersRef.current = tradingPartners;
+  const chatMessagesRef = useRef<MarketMessage[]>(chatMessages);
+  chatMessagesRef.current = chatMessages;
   const onAnnouncementsUpdatedRef = useRef(onAnnouncementsUpdated);
   onAnnouncementsUpdatedRef.current = onAnnouncementsUpdated;
 
   const [ownIban, setOwnIban] = useState<string>(() => {
     const initialCandidate = currentUser?.accountNumber || '';
-    return isAssignedMarketIban(initialCandidate) ? normalizeMarketOwnIban(initialCandidate) : '';
+    if (isAssignedMarketIban(initialCandidate)) {
+      return normalizeMarketOwnIban(initialCandidate);
+    }
+    if (cacheUserId) {
+      const cachedIban = getCachedModuleData<string>('raw_materials', 'own_iban', cacheUserId, {
+        ttlMs: MARKET_OWN_IBAN_MEMORY_TTL_MS,
+        persist: false,
+        scope: marketCacheScope
+      });
+      if (isAssignedMarketIban(cachedIban)) {
+        return normalizeMarketOwnIban(cachedIban);
+      }
+    }
+    return '';
   });
   const [isLoadingOwnIban, setIsLoadingOwnIban] = useState<boolean>(false);
   const [ownIbanCopied, setOwnIbanCopied] = useState<boolean>(false);
   const ownIbanCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chatInvoiceIbanCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fetchedStudentIbanFallbackRef = useRef<string>('');
-  const fetchedTeacherIbanInMensajeriaRef = useRef<boolean>(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -565,43 +666,75 @@ export default function RawMaterialsPortal({
   useEffect(() => {
     const sessionIbanCandidate = sessionData?.user?.accountNumber || currentUser?.accountNumber || '';
     if (isAssignedMarketIban(sessionIbanCandidate)) {
-      setOwnIban(normalizeMarketOwnIban(sessionIbanCandidate));
+      const normalized = normalizeMarketOwnIban(sessionIbanCandidate);
+      setOwnIban(normalized);
+      if (cacheUserId) {
+        setCachedModuleData('raw_materials', 'own_iban', cacheUserId, normalized, {
+          ttlMs: MARKET_OWN_IBAN_MEMORY_TTL_MS,
+          persist: false,
+          scope: marketCacheScope
+        });
+      }
     } else if (!isTeacher && isStudentSessionLoaded) {
-      setOwnIban('');
+      const cachedIban = cacheUserId
+        ? getCachedModuleData<string>('raw_materials', 'own_iban', cacheUserId, {
+            ttlMs: MARKET_OWN_IBAN_MEMORY_TTL_MS,
+            persist: false,
+            scope: marketCacheScope
+          })
+        : undefined;
+      setOwnIban(isAssignedMarketIban(cachedIban) ? normalizeMarketOwnIban(cachedIban) : '');
     }
-  }, [sessionData?.user?.accountNumber, currentUser?.accountNumber, isTeacher, isStudentSessionLoaded]);
+  }, [sessionData?.user?.accountNumber, currentUser?.accountNumber, isTeacher, isStudentSessionLoaded, cacheUserId, marketCacheScope.role, marketCacheScope.level]);
 
-  // Refresco mínimo únicamente para el profesor al abrir mensajería (por si actualizó su IBAN en Banco sin recargar)
-  // o para alumno solo si la sesión cargada no trajo IBAN
+  // Refresco en RAM (máx. 1 h) para profesor al abrir mensajería o fallback de alumno si la sesión no trajo IBAN
   useEffect(() => {
     if (activeMainTab !== 'mensajeria') {
-      fetchedTeacherIbanInMensajeriaRef.current = false;
       return;
     }
-    if (!currentUser?.sessionToken) return;
+    if (!currentUser?.sessionToken || !cacheUserId) return;
 
     const sessionIbanCandidate = sessionData?.user?.accountNumber || currentUser?.accountNumber || '';
-
-    if (isTeacher) {
-      if (fetchedTeacherIbanInMensajeriaRef.current) return;
-      fetchedTeacherIbanInMensajeriaRef.current = true;
-    } else {
+    if (!isTeacher) {
       if (isAssignedMarketIban(sessionIbanCandidate)) return;
       if (!isStudentSessionLoaded) return;
-      if (fetchedStudentIbanFallbackRef.current === currentUser.id) return;
-      fetchedStudentIbanFallbackRef.current = currentUser.id;
+    }
+
+    const cachedIbanEntry = getCachedModuleEntry<string>('raw_materials', 'own_iban', cacheUserId, {
+      ttlMs: MARKET_OWN_IBAN_MEMORY_TTL_MS,
+      persist: false,
+      scope: marketCacheScope
+    });
+    if (cachedIbanEntry !== undefined) {
+      setOwnIban(isAssignedMarketIban(cachedIbanEntry.data) ? normalizeMarketOwnIban(cachedIbanEntry.data) : '');
+      return;
     }
 
     let cancelled = false;
     setIsLoadingOwnIban(true);
-    authFetch('/api/account/my-iban', {}, currentUser.sessionToken)
-      .then(async (res) => {
-        if (!res.ok) return null;
-        return res.headers.get('content-type')?.includes('application/json') ? res.json() : null;
-      })
-      .then((data) => {
-        if (cancelled || !isMountedRef.current || !data || !data.success) return;
-        const nextIban = isAssignedMarketIban(data.iban) ? normalizeMarketOwnIban(data.iban) : '';
+    fetchModuleData<string>({
+      userId: cacheUserId,
+      module: 'raw_materials',
+      key: 'own_iban',
+      ttlMs: MARKET_OWN_IBAN_MEMORY_TTL_MS,
+      persist: false,
+      scope: marketCacheScope,
+      fetcher: async () => {
+        const res = await authFetch('/api/account/my-iban', {}, currentUser.sessionToken);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = res.headers.get('content-type')?.includes('application/json')
+          ? await res.json()
+          : null;
+        if (!data || !data.success) {
+          throw new Error(data?.error || 'No se pudo consultar el IBAN');
+        }
+        return isAssignedMarketIban(data.iban) ? normalizeMarketOwnIban(data.iban) : '';
+      }
+    })
+      .then((nextIban) => {
+        if (cancelled || !isMountedRef.current) return;
         setOwnIban(nextIban);
       })
       .catch(() => {})
@@ -614,7 +747,7 @@ export default function RawMaterialsPortal({
     return () => {
       cancelled = true;
     };
-  }, [activeMainTab, isTeacher, currentUser?.id, currentUser?.sessionToken, currentUser?.accountNumber, sessionData?.user?.accountNumber, isStudentSessionLoaded]);
+  }, [activeMainTab, isTeacher, cacheUserId, currentUser?.sessionToken, currentUser?.accountNumber, sessionData?.user?.accountNumber, isStudentSessionLoaded, marketCacheScope.role, marketCacheScope.level]);
 
   const handleCopyOwnIban = async () => {
     const clean = normalizeMarketOwnIban(ownIban);
@@ -738,7 +871,8 @@ export default function RawMaterialsPortal({
   };
 
   // Company Profile Modal State
-  const [companyProfiles, setCompanyProfiles] = useState<CompanyProfile[]>([]);
+  const [companyProfiles, setCompanyProfiles] = useState<CompanyProfile[]>(() => initialCachedProfilesEntry?.data ?? []);
+  const hasLoadedProfilesRef = useRef<boolean>(Boolean(initialCachedProfilesEntry));
   const [isRefreshingProfiles, setIsRefreshingProfiles] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [profileDescription, setProfileDescription] = useState('');
@@ -789,7 +923,10 @@ export default function RawMaterialsPortal({
       }
       setMsg({ type: 'success', text: `Aviso comercial de demanda enviado correctamente al vendedor (${selectedAnnForPriceAlert.sellerName}).` });
       setIsPriceAlertModalOpen(false);
-      fetchData();
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+      }
+      void fetchData({ forceAnnouncements: true });
     } catch (err: any) {
       setMsg({ type: 'error', text: err.message || 'Error al enviar aviso.' });
     } finally {
@@ -805,7 +942,10 @@ export default function RawMaterialsPortal({
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Aviso de precio retirado del anuncio.' });
-        fetchData();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+        }
+        void fetchData({ forceAnnouncements: true });
       }
     } catch (e) {
       console.error(e);
@@ -814,18 +954,75 @@ export default function RawMaterialsPortal({
 
   useEffect(() => {
     partnersLoadedRef.current = false;
-    const isFreshPrefetch =
-      Array.isArray(initialAnnouncements) &&
-      typeof initialAnnouncementsFetchedAt === 'number' &&
-      Date.now() - initialAnnouncementsFetchedAt < 60 * 1000;
 
-    if (isFreshPrefetch && !isTeacher) {
-      setAnnouncements(initialAnnouncements);
-      setLoading(false);
-    } else {
-      fetchData();
+    const cachedAnnEntry = cacheUserId
+      ? getCachedModuleEntry<RawMaterialAnnouncement[]>('raw_materials', 'announcements', cacheUserId, {
+          ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+          staleAfterMs: MARKET_ANNOUNCEMENTS_REVALIDATE_AFTER_MS,
+          persist: true,
+          scope: marketCacheScope
+        })
+      : undefined;
+
+    const initialAnnList = Array.isArray(initialAnnouncements) ? initialAnnouncements : cachedAnnEntry?.data;
+    const initialAnnAt = typeof initialAnnouncementsFetchedAt === 'number'
+      ? initialAnnouncementsFetchedAt
+      : cachedAnnEntry?.cachedAt;
+    const isAnnStale = !initialAnnList || typeof initialAnnAt !== 'number'
+      ? true
+      : (Date.now() - initialAnnAt >= MARKET_ANNOUNCEMENTS_REVALIDATE_AFTER_MS);
+
+    if (Array.isArray(initialAnnList)) {
+      setAnnouncements(initialAnnList);
+      hasLoadedAnnouncementsRef.current = true;
     }
-    fetchCompanyProfiles();
+
+    const cachedOrdersEntry = (isTeacher && cacheUserId)
+      ? getCachedModuleEntry<RawMaterialOrder[]>('raw_materials', 'teacher_orders', cacheUserId, {
+          ttlMs: MARKET_TEACHER_ORDERS_MEMORY_TTL_MS,
+          persist: false,
+          scope: marketCacheScope
+        })
+      : undefined;
+    if (isTeacher && cachedOrdersEntry) {
+      setOrders(cachedOrdersEntry.data);
+      hasLoadedTeacherOrdersRef.current = true;
+    }
+
+    const needsAnnFetch = !Array.isArray(initialAnnList);
+    const needsOrdersFetch = isTeacher && !cachedOrdersEntry;
+
+    if (!needsAnnFetch && !needsOrdersFetch) {
+      setLoading(false);
+      if (isAnnStale) {
+        void fetchData({ forceAnnouncements: true, background: true });
+      }
+    } else {
+      void fetchData({
+        forceAnnouncements: needsAnnFetch ? false : isAnnStale,
+        forceOrders: needsOrdersFetch ? false : false,
+        background: !needsAnnFetch && !needsOrdersFetch
+      });
+    }
+
+    const cachedProfilesEntry = cacheUserId
+      ? getCachedModuleEntry<CompanyProfile[]>('raw_materials', 'company_profiles', cacheUserId, {
+          ttlMs: MARKET_STABLE_PERSISTENT_TTL_MS,
+          staleAfterMs: MARKET_COMPANY_PROFILES_REVALIDATE_AFTER_MS,
+          persist: true,
+          scope: marketCacheScope
+        })
+      : undefined;
+
+    if (cachedProfilesEntry) {
+      setCompanyProfiles(cachedProfilesEntry.data);
+      hasLoadedProfilesRef.current = true;
+      if (cachedProfilesEntry.isStale) {
+        void fetchCompanyProfiles({ force: true, background: true });
+      }
+    } else {
+      void fetchCompanyProfiles({ force: false, background: false });
+    }
   }, [currentUser.id]);
 
   const MAX_LOGO_DIMENSION_PX = 256;
@@ -929,16 +1126,42 @@ export default function RawMaterialsPortal({
     return dataUrl;
   };
 
-  const fetchCompanyProfiles = async () => {
-    setIsRefreshingProfiles(true);
+  const fetchCompanyProfiles = async (options?: boolean | { force?: boolean; background?: boolean }) => {
+    const force = typeof options === 'boolean' ? options : Boolean(options?.force);
+    const background = typeof options === 'boolean' ? false : Boolean(options?.background);
+    if (!cacheUserId) return;
+
+    if (!background) {
+      setIsRefreshingProfiles(true);
+    }
     try {
-      const res = await authFetch(`/api/market/company-profiles?viewerId=${currentUser.id}`, {}, currentUser.sessionToken);
-      const data = await res.json();
-      if (data.companyProfiles) setCompanyProfiles(data.companyProfiles);
+      const profiles = await fetchModuleData<CompanyProfile[]>({
+        userId: cacheUserId,
+        module: 'raw_materials',
+        key: 'company_profiles',
+        ttlMs: MARKET_STABLE_PERSISTENT_TTL_MS,
+        forceRefresh: force,
+        persist: true,
+        scope: marketCacheScope,
+        fetcher: async () => {
+          const res = await authFetch(`/api/market/company-profiles?viewerId=${currentUser.id}`, {}, currentUser.sessionToken);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !Array.isArray(data.companyProfiles)) {
+            throw new Error(data.error || `Error HTTP ${res.status} al cargar perfiles de empresa.`);
+          }
+          return data.companyProfiles as CompanyProfile[];
+        }
+      });
+      if (isMountedRef.current) {
+        setCompanyProfiles(profiles);
+        hasLoadedProfilesRef.current = true;
+      }
     } catch (e) {
       console.error('Error cargando perfiles de empresa:', e);
     } finally {
-      setIsRefreshingProfiles(false);
+      if (isMountedRef.current && !background) {
+        setIsRefreshingProfiles(false);
+      }
     }
   };
 
@@ -1006,7 +1229,10 @@ export default function RawMaterialsPortal({
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Perfil de empresa guardado y publicado en el mercado correctamente.' });
         setIsProfileModalOpen(false);
-        fetchCompanyProfiles();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'company_profiles', cacheUserId);
+        }
+        void fetchCompanyProfiles({ force: true });
       } else {
         const errorText = data.error || 'Error al guardar el perfil de empresa.';
         setProfileLogoError(errorText);
@@ -1040,7 +1266,10 @@ export default function RawMaterialsPortal({
         setProfileExternalLogoUrl('');
         setProfileLogoAction('keep');
         setProfileLogoNewValue('');
-        fetchCompanyProfiles();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'company_profiles', cacheUserId);
+        }
+        void fetchCompanyProfiles({ force: true });
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al eliminar el perfil de empresa.' });
       }
@@ -1091,6 +1320,10 @@ export default function RawMaterialsPortal({
         return;
       }
 
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+        invalidateModuleData('raw_materials', 'trading_partners_stable', cacheUserId);
+      }
       await fetchTradingPartners({ force: true, skipAutoSelect: true });
       if (activeMainTab === 'mensajeria' && selectedPartnerId === targetStudentId) {
         fetchChatMessages(targetStudentId, true, true).catch(() => {});
@@ -1110,6 +1343,48 @@ export default function RawMaterialsPortal({
   const fetchTradingPartners = async (options?: { force?: boolean; skipAutoSelect?: boolean }): Promise<void> => {
     const force = Boolean(options?.force);
     const skipAutoSelect = Boolean(options?.skipAutoSelect);
+    if (!cacheUserId) return;
+
+    if (!force) {
+      const cachedFull = getCachedModuleEntry<TradingPartner[]>(
+        'raw_materials',
+        'trading_partners_full',
+        cacheUserId,
+        {
+          ttlMs: MARKET_TRADING_PARTNERS_DYNAMIC_TTL_MS,
+          persist: false,
+          scope: marketCacheScope
+        }
+      );
+      if (cachedFull) {
+        if (isMountedRef.current) {
+          partnersLoadedRef.current = true;
+          setPartnersError(null);
+          setTradingPartners(cachedFull.data);
+          if (!skipAutoSelect && cachedFull.data.length > 0) {
+            setSelectedPartnerId(prev => prev || cachedFull.data[0].id);
+          }
+        }
+        return;
+      }
+
+      // Hidratación inmediata del directorio estable desde Nivel 1 mientras llega el estado dinámico en vivo
+      if (tradingPartnersRef.current.length === 0) {
+        const cachedStable = getCachedModuleEntry<TradingPartner[]>(
+          'raw_materials',
+          'trading_partners_stable',
+          cacheUserId,
+          {
+            ttlMs: MARKET_STABLE_PERSISTENT_TTL_MS,
+            persist: true,
+            scope: marketCacheScope
+          }
+        );
+        if (cachedStable && cachedStable.data.length > 0 && isMountedRef.current) {
+          setTradingPartners(projectStableTradingPartners(cachedStable.data));
+        }
+      }
+    }
 
     if (inFlightPartnersPromiseRef.current) {
       if (force) {
@@ -1132,26 +1407,40 @@ export default function RawMaterialsPortal({
       isFetchingPartnersRef.current = true;
       if (isMountedRef.current) setPartnersError(null);
       try {
-        const res = await authFetch(`/api/market/trading-partners?userId=${currentUser.id}`, {}, currentUser.sessionToken);
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !Array.isArray(data.partners)) {
-          throw new Error(data.error || 'No se pudieron cargar las empresas y socios comerciales.');
-        }
+        const sorted = await fetchModuleData<TradingPartner[]>({
+          userId: cacheUserId,
+          module: 'raw_materials',
+          key: 'trading_partners_full',
+          ttlMs: MARKET_TRADING_PARTNERS_DYNAMIC_TTL_MS,
+          forceRefresh: force,
+          persist: false,
+          scope: marketCacheScope,
+          fetcher: async () => {
+            const res = await authFetch(`/api/market/trading-partners?userId=${currentUser.id}`, {}, currentUser.sessionToken);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !Array.isArray(data.partners)) {
+              throw new Error(data.error || 'No se pudieron cargar las empresas y socios comerciales.');
+            }
+            return sortTradingPartnersList(data.partners as TradingPartner[]);
+          }
+        });
+
+        // Guardar únicamente la proyección estable no sensible en Nivel 1 (localStorage)
+        setCachedModuleData<TradingPartner[]>(
+          'raw_materials',
+          'trading_partners_stable',
+          cacheUserId,
+          projectStableTradingPartners(sorted),
+          {
+            ttlMs: MARKET_STABLE_PERSISTENT_TTL_MS,
+            persist: true,
+            scope: marketCacheScope,
+            serializeForPersistence: projectStableTradingPartners
+          }
+        );
 
         if (isMountedRef.current) {
           partnersLoadedRef.current = true;
-          // Guarantee sorted by most recent first
-          const sorted = [...data.partners].sort((a: TradingPartner, b: TradingPartner) => {
-            const timeA = a.lastMessageTimestamp
-              ? new Date(a.lastMessageTimestamp).getTime()
-              : (a.contactTimestamp ? new Date(a.contactTimestamp).getTime() : 0);
-            const timeB = b.lastMessageTimestamp
-              ? new Date(b.lastMessageTimestamp).getTime()
-              : (b.contactTimestamp ? new Date(b.contactTimestamp).getTime() : 0);
-            if (timeB !== timeA) return timeB - timeA;
-            return (a.name || '').localeCompare(b.name || '', 'es', { sensitivity: 'base' });
-          });
-
           setTradingPartners(sorted);
           if (!skipAutoSelect && sorted.length > 0) {
             setSelectedPartnerId(prev => prev || sorted[0].id);
@@ -1159,7 +1448,7 @@ export default function RawMaterialsPortal({
         }
       } catch (e: any) {
         console.error('Error cargando socios comerciales:', e);
-        if (isMountedRef.current) {
+        if (isMountedRef.current && tradingPartnersRef.current.length === 0) {
           setPartnersError(e?.message || 'Error al cargar la lista de empresas y socios comerciales.');
         }
         throw e;
@@ -1174,16 +1463,59 @@ export default function RawMaterialsPortal({
   };
 
   const fetchChatMessages = async (partnerId: string, isInitialOrPartnerChange = false, force = false): Promise<void> => {
-    if (!partnerId) return;
+    if (!partnerId || !cacheUserId) return;
+
+    const messageCacheKey = `messages::${partnerId}`;
+    const cachedChatEntry = getCachedModuleEntry<MarketMessage[]>(
+      'raw_materials',
+      messageCacheKey,
+      cacheUserId,
+      {
+        ttlMs: MARKET_MESSAGES_MEMORY_TTL_MS,
+        staleAfterMs: MARKET_MESSAGES_REVALIDATE_AFTER_MS,
+        persist: false,
+        scope: marketCacheScope
+      }
+    );
+    const partnerHasUnread = tradingPartnersRef.current.some(
+      (p) => p.id === partnerId && Number(p.unreadCount || 0) > 0
+    );
 
     activePartnerIdRef.current = partnerId;
     if (prevFetchedPartnerRef.current !== partnerId) {
       prevFetchedPartnerRef.current = partnerId;
-      prevLastMessageIdRef.current = null;
+      if (cachedChatEntry) {
+        const cachedMsgs = cachedChatEntry.data;
+        const lastCached = cachedMsgs[cachedMsgs.length - 1];
+        prevLastMessageIdRef.current = lastCached ? lastCached.id : null;
+        if (isMountedRef.current) {
+          setChatMessages(cachedMsgs);
+          setChatError(null);
+          setLoadingChat(false);
+        }
+      } else {
+        prevLastMessageIdRef.current = null;
+        if (isMountedRef.current) {
+          setChatMessages([]);
+          setChatError(null);
+        }
+      }
+    } else if (cachedChatEntry && chatMessagesRef.current.length === 0) {
       if (isMountedRef.current) {
-        setChatMessages([]);
+        setChatMessages(cachedChatEntry.data);
         setChatError(null);
       }
+    }
+
+    if (!force && cachedChatEntry && !cachedChatEntry.isStale && !partnerHasUnread) {
+      if (isMountedRef.current) {
+        setLoadingChat(false);
+        setChatError(null);
+      }
+      if (isInitialOrPartnerChange) {
+        setTimeout(() => scrollToBottom(false), 60);
+      }
+      return;
     }
 
     const existingPromise = inFlightChatPromisesRef.current.get(partnerId);
@@ -1204,9 +1536,11 @@ export default function RawMaterialsPortal({
       return existingPromise;
     }
 
+    const hasCachedMessagesToDisplay = Boolean(cachedChatEntry) || (prevFetchedPartnerRef.current === partnerId && chatMessagesRef.current.length > 0);
+
     const runFetch = (async () => {
       isFetchingChatRef.current = partnerId;
-      if (isInitialOrPartnerChange && isMountedRef.current) {
+      if (isInitialOrPartnerChange && !hasCachedMessagesToDisplay && isMountedRef.current) {
         setLoadingChat(true);
       }
       if (isMountedRef.current) {
@@ -1214,14 +1548,25 @@ export default function RawMaterialsPortal({
       }
 
       try {
-        const res = await authFetch(`/api/market/messages?userId=${currentUser.id}&partnerId=${partnerId}`, {}, currentUser.sessionToken);
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !Array.isArray(data.messages)) {
-          throw new Error(data.error || 'No se pudieron cargar los mensajes de la conversación.');
-        }
+        const newMessages = await fetchModuleData<MarketMessage[]>({
+          userId: cacheUserId,
+          module: 'raw_materials',
+          key: messageCacheKey,
+          ttlMs: MARKET_MESSAGES_MEMORY_TTL_MS,
+          forceRefresh: true,
+          persist: false,
+          scope: marketCacheScope,
+          fetcher: async () => {
+            const res = await authFetch(`/api/market/messages?userId=${currentUser.id}&partnerId=${partnerId}`, {}, currentUser.sessionToken);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !Array.isArray(data.messages)) {
+              throw new Error(data.error || 'No se pudieron cargar los mensajes de la conversación.');
+            }
+            return data.messages as MarketMessage[];
+          }
+        });
 
         if (isMountedRef.current && activePartnerIdRef.current === partnerId) {
-          const newMessages: MarketMessage[] = data.messages;
           const lastMsg = newMessages[newMessages.length - 1];
           const newLastId = lastMsg ? lastMsg.id : null;
           const hasNewMessage = Boolean(newLastId && newLastId !== prevLastMessageIdRef.current);
@@ -1229,11 +1574,17 @@ export default function RawMaterialsPortal({
           setChatMessages(newMessages);
           prevLastMessageIdRef.current = newLastId;
 
-          // Immediately update partner unread count in local state if it had unread messages
+          // Immediately update partner unread count in local state & RAM cache if it had unread messages
           setTradingPartners(prev => {
             const hasUnread = prev.some(p => p.id === partnerId && (p.unreadCount || 0) > 0);
             if (hasUnread) {
-              return prev.map(p => p.id === partnerId ? { ...p, unreadCount: 0 } : p);
+              const updated = prev.map(p => p.id === partnerId ? { ...p, unreadCount: 0 } : p);
+              setCachedModuleData('raw_materials', 'trading_partners_full', cacheUserId, updated, {
+                ttlMs: MARKET_TRADING_PARTNERS_DYNAMIC_TTL_MS,
+                persist: false,
+                scope: marketCacheScope
+              });
+              return updated;
             }
             return prev;
           });
@@ -1245,7 +1596,7 @@ export default function RawMaterialsPortal({
         }
       } catch (e: any) {
         console.error('Error cargando mensajes:', e);
-        if (isMountedRef.current && activePartnerIdRef.current === partnerId) {
+        if (isMountedRef.current && activePartnerIdRef.current === partnerId && !hasCachedMessagesToDisplay) {
           setChatError(e?.message || 'No se pudo cargar el historial de mensajes.');
         }
         throw e;
@@ -1270,12 +1621,18 @@ export default function RawMaterialsPortal({
     if (isRefreshingMessages || loadingChat) return;
     setIsRefreshingMessages(true);
     try {
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       const promises: Promise<any>[] = [fetchTradingPartners({ force: true })];
       const currentSelectedObj = tradingPartners.find(p => p.id === selectedPartnerId);
       const canFetchSelectedChat = Boolean(selectedPartnerId) &&
         selectedPartnerId !== currentUser.id &&
         (!currentSelectedObj || getMarketContactPermission(currentSelectedObj).allowed);
       if (canFetchSelectedChat) {
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        }
         promises.push(fetchChatMessages(selectedPartnerId, false, true));
       }
       await Promise.all(promises);
@@ -1329,20 +1686,119 @@ export default function RawMaterialsPortal({
     }
   }, [activeMainTab, selectedPartnerId, currentUser.id, isSelectedPartnerContactAllowed]);
 
-  const syncOrdersAndSessionAfterMessagingAction = async () => {
-    try {
-      if (isTeacher) {
-        const ordRes = await authFetch('/api/raw-materials/orders', {}, currentUser.sessionToken);
-        if (ordRes.ok) {
-          const ordData = await ordRes.json();
-          if (ordData.orders) setOrders(ordData.orders);
-        }
-      } else {
-        await refreshSession();
-      }
-    } catch (e) {
-      console.error('Error sincronizando sesión/pedidos tras acción de mensajería:', e);
+  const applyTargetedOrderUpdate = (nextOrder: RawMaterialOrder | null | undefined) => {
+    if (!nextOrder || !nextOrder.id) return;
+    if (Array.isArray(nextOrder.negotiationHistory)) {
+      setCachedOrderNegotiationHistory(nextOrder, nextOrder.negotiationHistory, currentUser.sessionToken);
     }
+    if (isTeacher) {
+      const nextOrders = upsertRawMaterialOrderInList(ordersRef.current, nextOrder);
+      ordersRef.current = nextOrders;
+      if (isMountedRef.current) {
+        setOrders(nextOrders);
+        hasLoadedTeacherOrdersRef.current = true;
+      }
+      if (cacheUserId) {
+        setCachedModuleData('raw_materials', 'teacher_orders', cacheUserId, nextOrders, {
+          ttlMs: MARKET_TEACHER_ORDERS_MEMORY_TTL_MS,
+          persist: false,
+          scope: marketCacheScope
+        });
+      }
+      return;
+    }
+    updateSessionData((prev) => applyTargetedMarketSessionUpdate(prev, { order: nextOrder }));
+  };
+
+  const applyTargetedDeliveryUpdate = (
+    nextOrder: RawMaterialOrder | null | undefined,
+    nextInventory?: RawMaterialInventory | null
+  ) => {
+    if (nextOrder && Array.isArray(nextOrder.negotiationHistory)) {
+      setCachedOrderNegotiationHistory(nextOrder, nextOrder.negotiationHistory, currentUser.sessionToken);
+    }
+    if (isTeacher) {
+      if (nextOrder) {
+        applyTargetedOrderUpdate(nextOrder);
+      }
+      return;
+    }
+    updateSessionData((prev) =>
+      applyTargetedMarketSessionUpdate(prev, {
+        order: nextOrder || undefined,
+        inventory: nextInventory !== undefined ? nextInventory : undefined
+      })
+    );
+  };
+
+  const applyTargetedBalanceAndTransferUpdate = (
+    newBalance?: number,
+    transfer?: Transfer | null
+  ) => {
+    const hasValidBalance = typeof newBalance === 'number' && Number.isFinite(newBalance);
+    if (hasValidBalance && onUserBalanceUpdatedRef.current) {
+      onUserBalanceUpdatedRef.current(newBalance);
+    }
+    if (!isTeacher && (hasValidBalance || (transfer && transfer.id))) {
+      updateSessionData((prev) =>
+        applyTargetedMarketSessionUpdate(prev, {
+          newBalance: hasValidBalance ? newBalance : undefined,
+          transfer: transfer || undefined
+        })
+      );
+    }
+  };
+
+  const applyTargetedMarketMutationResult = (payload: {
+    order?: RawMaterialOrder | null;
+    orders?: ReadonlyArray<RawMaterialOrder> | null;
+    secondaryOrders?: ReadonlyArray<RawMaterialOrder> | null;
+    inventory?: RawMaterialInventory | null;
+    newBalance?: number;
+    transfer?: Transfer | null;
+    transfers?: ReadonlyArray<Transfer> | null;
+  }) => {
+    const primaryOrders: RawMaterialOrder[] = [];
+    if (payload.order && payload.order.id) {
+      primaryOrders.push(payload.order);
+    }
+    if (Array.isArray(payload.orders)) {
+      for (const item of payload.orders) {
+        if (item && item.id) primaryOrders.push(item);
+      }
+    }
+    if (Array.isArray(payload.secondaryOrders)) {
+      for (const item of payload.secondaryOrders) {
+        if (item && item.id) primaryOrders.push(item);
+      }
+    }
+    for (const item of primaryOrders) {
+      if (Array.isArray(item.negotiationHistory)) {
+        setCachedOrderNegotiationHistory(item, item.negotiationHistory, currentUser.sessionToken);
+      }
+    }
+
+    const hasValidBalance = typeof payload.newBalance === 'number' && Number.isFinite(payload.newBalance);
+    if (hasValidBalance && onUserBalanceUpdatedRef.current) {
+      onUserBalanceUpdatedRef.current(payload.newBalance);
+    }
+
+    if (isTeacher) {
+      for (let i = primaryOrders.length - 1; i >= 0; i--) {
+        applyTargetedOrderUpdate(primaryOrders[i]);
+      }
+      return;
+    }
+
+    updateSessionData((prev) =>
+      applyTargetedMarketSessionUpdate(prev, {
+        orders: primaryOrders.length > 0 ? primaryOrders : undefined,
+        inventory: payload.inventory !== undefined ? payload.inventory : undefined,
+        newBalance: hasValidBalance ? payload.newBalance : undefined,
+        transfer: payload.transfer || undefined,
+        transfers: Array.isArray(payload.transfers) ? payload.transfers : undefined
+      })
+    );
   };
 
   const handleSendMessage = async () => {
@@ -1365,11 +1821,21 @@ export default function RawMaterialsPortal({
     }
 
     const targetPartnerId = selectedPartnerId;
+    const messageSignature = `${targetPartnerId}::${trimmed}`;
+    const idempotencyKey =
+      pendingMessageIdemRef.current && pendingMessageIdemRef.current.signature === messageSignature
+        ? pendingMessageIdemRef.current.key
+        : `msg_idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    pendingMessageIdemRef.current = { signature: messageSignature, key: idempotencyKey };
+
     setIsSendingMessage(true);
     try {
       const res = await authFetch('/api/market/messages', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-idempotency-key': idempotencyKey
+        },
         body: JSON.stringify({
           senderId: currentUser.id,
           recipientId: targetPartnerId,
@@ -1378,12 +1844,25 @@ export default function RawMaterialsPortal({
       }, currentUser.sessionToken);
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
+        pendingMessageIdemRef.current = null;
         setChatInputText('');
         setChatError(null);
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', `messages::${targetPartnerId}`, cacheUserId);
+          invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+        }
         if (data.message && activePartnerIdRef.current === targetPartnerId) {
-          setChatMessages(prev =>
-            prev.some(m => m.id === data.message.id) ? prev : [...prev, data.message]
-          );
+          setChatMessages(prev => {
+            const next = prev.some(m => m.id === data.message.id) ? prev : [...prev, data.message];
+            if (cacheUserId) {
+              setCachedModuleData('raw_materials', `messages::${targetPartnerId}`, cacheUserId, next, {
+                ttlMs: MARKET_MESSAGES_MEMORY_TTL_MS,
+                persist: false,
+                scope: marketCacheScope
+              });
+            }
+            return next;
+          });
           prevLastMessageIdRef.current = data.message.id;
         }
         await Promise.all([
@@ -1392,6 +1871,9 @@ export default function RawMaterialsPortal({
         ]);
         setTimeout(() => scrollToBottom(true), 50);
       } else {
+        if (res.status >= 400 && res.status < 500) {
+          pendingMessageIdemRef.current = null;
+        }
         setMsg({ type: 'error', text: data.error || 'Error enviando mensaje' });
       }
     } catch (e) {
@@ -1576,10 +2058,16 @@ export default function RawMaterialsPortal({
 
       setMsg({ type: 'success', text: `Factura ${data.invoiceNumber} emitida y enviada con éxito por chat.` });
       setIsManualInvoiceModalOpen(false);
+      if (data.order) {
+        applyTargetedOrderUpdate(data.order);
+      }
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
       setTimeout(() => scrollToBottom(true), 50);
-      syncOrdersAndSessionAfterMessagingAction();
     } catch (err: any) {
       setMsg({ type: 'error', text: err.message || 'Error al enviar la factura.' });
     } finally {
@@ -1718,10 +2206,13 @@ export default function RawMaterialsPortal({
         text: `Pagaré oficial ${data.promissoryNoteNumber} firmado y emitido con éxito por ${formatNumber(numAmt)} €.`
       });
       setIsPromissoryNoteModalOpen(false);
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
       setTimeout(() => scrollToBottom(true), 50);
-      syncOrdersAndSessionAfterMessagingAction();
     } catch (err: any) {
       setMsg({ type: 'error', text: err.message || 'Error al firmar el pagaré.' });
     } finally {
@@ -1740,7 +2231,7 @@ export default function RawMaterialsPortal({
           beneficiaryId: currentUser.id,
           noteNumber: note.promissoryNoteNumber
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       
       if (!res.ok) {
@@ -1757,16 +2248,22 @@ export default function RawMaterialsPortal({
           type: 'success',
           text: `✓ ${data.message || `Pagaré ${note.promissoryNoteNumber} cobrado con éxito. Tu saldo ha aumentado en +${formatNumber(note.amount)} €.`}`
         });
-        if (typeof data.newBalance === 'number' && onUserBalanceUpdated) {
-          onUserBalanceUpdated(data.newBalance);
-        }
+        applyTargetedBalanceAndTransferUpdate(
+          typeof data.newBalance === 'number' ? data.newBalance : undefined,
+          data.transfer || null
+        );
       }
 
       if (selectedPartnerId) {
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        }
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -1796,7 +2293,7 @@ export default function RawMaterialsPortal({
           beneficiaryId: currentUser.id,
           noteNumber: note.promissoryNoteNumber
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
 
       if (!res.ok) {
@@ -1808,15 +2305,21 @@ export default function RawMaterialsPortal({
         text: `✓ ${data.message || `Pagaré ${note.promissoryNoteNumber} descontado con éxito. Se han ingresado los fondos líquidos en tu cuenta.`}`
       });
 
-      if (typeof data.newBalance === 'number' && onUserBalanceUpdated) {
-        onUserBalanceUpdated(data.newBalance);
-      }
+      applyTargetedBalanceAndTransferUpdate(
+        typeof data.newBalance === 'number' ? data.newBalance : undefined,
+        data.transfer || null
+      );
 
       if (selectedPartnerId) {
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        }
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -1853,7 +2356,7 @@ export default function RawMaterialsPortal({
           beneficiaryId: currentUser.id,
           noteNumber: note.promissoryNoteNumber
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
 
       if (!res.ok) {
@@ -1865,15 +2368,21 @@ export default function RawMaterialsPortal({
         text: `✓ ${data.message || `Pagaré ${note.promissoryNoteNumber} entregado en gestión de cobro bancaria.`}`
       });
 
-      if (typeof data.newBalance === 'number' && onUserBalanceUpdated) {
-        onUserBalanceUpdated(data.newBalance);
-      }
+      applyTargetedBalanceAndTransferUpdate(
+        typeof data.newBalance === 'number' ? data.newBalance : undefined,
+        data.transfer || null
+      );
 
       if (selectedPartnerId) {
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', `messages::${selectedPartnerId}`, cacheUserId);
+        }
         fetchChatMessages(selectedPartnerId, false, true).catch(() => {});
       }
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'trading_partners_full', cacheUserId);
+      }
       fetchTradingPartners({ force: true, skipAutoSelect: true }).catch(() => {});
-      syncOrdersAndSessionAfterMessagingAction();
 
       if (selectedPromissoryNoteForView && selectedPromissoryNoteForView.promissoryNoteNumber === note.promissoryNoteNumber) {
         setSelectedPromissoryNoteForView({
@@ -2803,31 +3312,113 @@ export default function RawMaterialsPortal({
     }
   };
 
-  const fetchData = async (syncSession = false) => {
-    setLoading(true);
+  const fetchData = async (
+    arg:
+      | boolean
+      | {
+          syncSession?: boolean;
+          force?: boolean;
+          forceAnnouncements?: boolean;
+          forceOrders?: boolean;
+          background?: boolean;
+        } = false
+  ) => {
+    const opts =
+      typeof arg === 'boolean'
+        ? {
+            syncSession: arg,
+            force: arg,
+            forceAnnouncements: arg,
+            forceOrders: arg,
+            background: false
+          }
+        : {
+            syncSession: Boolean(arg.syncSession),
+            force: Boolean(arg.force),
+            forceAnnouncements: arg.forceAnnouncements ?? Boolean(arg.force),
+            forceOrders: arg.forceOrders ?? Boolean(arg.force),
+            background: Boolean(arg.background)
+          };
+
+    if (!opts.background && isMountedRef.current) {
+      setLoading(true);
+    }
+
     try {
-      const annRes = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
-      if (annRes.ok) {
-        const annData = await annRes.json();
-        if (annData.announcements) {
-          setAnnouncements(annData.announcements);
-          onAnnouncementsUpdatedRef.current?.(annData.announcements);
-        }
+      const tasks: Promise<void>[] = [];
+
+      if (cacheUserId) {
+        tasks.push(
+          fetchModuleData<RawMaterialAnnouncement[]>({
+            userId: cacheUserId,
+            module: 'raw_materials',
+            key: 'announcements',
+            ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+            forceRefresh: opts.forceAnnouncements,
+            persist: true,
+            scope: marketCacheScope,
+            fetcher: async () => {
+              const annRes = await authFetch('/api/raw-materials/announcements', {}, currentUser.sessionToken);
+              const annData = await annRes.json().catch(() => ({}));
+              if (!annRes.ok || !Array.isArray(annData.announcements)) {
+                throw new Error(annData?.error || `HTTP ${annRes.status} cargando anuncios del mercado`);
+              }
+              return annData.announcements as RawMaterialAnnouncement[];
+            }
+          })
+            .then((freshAnns) => {
+              if (!isMountedRef.current) return;
+              setAnnouncements(freshAnns);
+              hasLoadedAnnouncementsRef.current = true;
+              onAnnouncementsUpdatedRef.current?.(freshAnns);
+            })
+            .catch((e) => {
+              console.error('Error cargando anuncios de mercado:', e);
+            })
+        );
       }
 
-      if (isTeacher) {
-        const ordRes = await authFetch('/api/raw-materials/orders', {}, currentUser.sessionToken);
-        if (ordRes.ok) {
-          const ordData = await ordRes.json();
-          if (ordData.orders) setOrders(ordData.orders);
-        }
-      } else if (syncSession) {
+      if (isTeacher && cacheUserId) {
+        tasks.push(
+          fetchModuleData<RawMaterialOrder[]>({
+            userId: cacheUserId,
+            module: 'raw_materials',
+            key: 'teacher_orders',
+            ttlMs: MARKET_TEACHER_ORDERS_MEMORY_TTL_MS,
+            forceRefresh: opts.forceOrders,
+            persist: false,
+            scope: marketCacheScope,
+            fetcher: async () => {
+              const ordRes = await authFetch('/api/raw-materials/orders', {}, currentUser.sessionToken);
+              const ordData = await ordRes.json().catch(() => ({}));
+              if (!ordRes.ok || !Array.isArray(ordData.orders)) {
+                throw new Error(ordData?.error || `HTTP ${ordRes.status} cargando pedidos del mercado`);
+              }
+              return ordData.orders as RawMaterialOrder[];
+            }
+          })
+            .then((freshOrders) => {
+              if (!isMountedRef.current) return;
+              setOrders(freshOrders);
+              hasLoadedTeacherOrdersRef.current = true;
+            })
+            .catch((e) => {
+              console.error('Error cargando pedidos del docente:', e);
+            })
+        );
+      }
+
+      await Promise.all(tasks);
+
+      if (!isTeacher && opts.syncSession) {
         await refreshSession();
       }
     } catch (e) {
       console.error('Error cargando datos de materias primas:', e);
     } finally {
-      setLoading(false);
+      if (!opts.background && isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -3090,7 +3681,10 @@ export default function RawMaterialsPortal({
         body: JSON.stringify({ stock: stockInfo.availableMax })
       });
       if (res.ok) {
-        fetchData();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+        }
+        void fetchData({ forceAnnouncements: true });
         setMsg({ type: 'success', text: `Anuncio sincronizado con el stock real (${stockInfo.availableMax} u.)` });
       }
     } catch (e) {
@@ -3181,7 +3775,10 @@ export default function RawMaterialsPortal({
         setMsg({ type: 'success', text: editingAnnId ? 'Anuncio actualizado con éxito' : 'Anuncio publicado correctamente en el Mercado' });
         setIsAnnModalOpen(false);
         setEditingAnnId(null);
-        fetchData();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+        }
+        void fetchData({ forceAnnouncements: true });
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al guardar el anuncio' });
       }
@@ -3223,7 +3820,10 @@ export default function RawMaterialsPortal({
           setIsAnnModalOpen(false);
           setEditingAnnId(null);
         }
-        fetchData();
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+        }
+        void fetchData({ forceAnnouncements: true });
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al eliminar el anuncio.' });
       }
@@ -3667,15 +4267,45 @@ export default function RawMaterialsPortal({
           destinationWarehouseIndex: selectedCartWarehouseKey,
           destinationNaveId: selectedDestinationNaveId || (studentWarehouses[0]?.id)
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: `¡Solicitud de compra conjunta (${cart.length} productos) remitida exitosamente!` });
         setCart([]);
         setIsCartOpen(false);
-        fetchData(true);
+        applyTargetedMarketMutationResult({
+          order: data.order,
+          secondaryOrders: data.secondaryOrders,
+          inventory: data.inventory,
+          newBalance: data.newBalance,
+          transfer: data.transfer,
+          transfers: data.transfers
+        });
+        const isAutoApprovedOrder = Boolean(
+          data.order &&
+          (data.order.status === 'entregado' || data.order.status === 'facturado' || data.order.inventoryCredited)
+        );
+        if (isAutoApprovedOrder) {
+          if (cacheUserId) {
+            invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          }
+          const hasCompleteBuyerSync =
+            typeof data.newBalance === 'number' &&
+            Number.isFinite(data.newBalance) &&
+            data.inventory !== undefined &&
+            Array.isArray(data.transfers);
+          void fetchData({
+            forceAnnouncements: true,
+            syncSession: !isTeacher && !hasCompleteBuyerSync
+          });
+        }
       } else {
-        setMsg({ type: 'error', text: data.error || 'No se pudo procesar la solicitud de compra.' });
+        const errMsg = data.error || 'No se pudo procesar la solicitud de compra.';
+        setMsg({ type: 'error', text: errMsg });
+        if (/existenc|stock|disponibl|agotad|cantidad/i.test(errMsg) && cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          void fetchData({ forceAnnouncements: true, background: true });
+        }
       }
     } catch (err) {
       setMsg({ type: 'error', text: 'Error de conexión al tramitar el pedido.' });
@@ -3725,15 +4355,14 @@ export default function RawMaterialsPortal({
           quantity: negQty,
           note: negNote
         })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
-        if (data.order && Array.isArray(data.order.negotiationHistory)) {
-          setCachedOrderNegotiationHistory(data.order, data.order.negotiationHistory, currentUser.sessionToken);
+        if (data.order) {
+          applyTargetedOrderUpdate(data.order);
         }
         setMsg({ type: 'success', text: data.message });
         setNegotiatingOrder(null);
-        fetchData(true);
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al enviar contraoferta.' });
       }
@@ -3777,15 +4406,45 @@ export default function RawMaterialsPortal({
           paymentMethod: orderPaymentMethod,
           promissoryDaysTerm: orderPaymentMethod === 'pagare' ? orderPromissoryDaysTerm : undefined
         })
-      });
+      }, currentUser.sessionToken);
 
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
         setSelectedAnn(null);
-        fetchData(true);
+        applyTargetedMarketMutationResult({
+          order: data.order,
+          secondaryOrders: data.secondaryOrders,
+          inventory: data.inventory,
+          newBalance: data.newBalance,
+          transfer: data.transfer,
+          transfers: data.transfers
+        });
+        const isAutoApprovedOrder = Boolean(
+          data.order &&
+          (data.order.status === 'entregado' || data.order.status === 'facturado' || data.order.inventoryCredited)
+        );
+        if (isAutoApprovedOrder) {
+          if (cacheUserId) {
+            invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          }
+          const hasCompleteBuyerSync =
+            typeof data.newBalance === 'number' &&
+            Number.isFinite(data.newBalance) &&
+            data.inventory !== undefined &&
+            Array.isArray(data.transfers);
+          void fetchData({
+            forceAnnouncements: true,
+            syncSession: !isTeacher && !hasCompleteBuyerSync
+          });
+        }
       } else {
-        setMsg({ type: 'error', text: data.error || 'Error al procesar la solicitud' });
+        const errMsg = data.error || 'Error al procesar la solicitud';
+        setMsg({ type: 'error', text: errMsg });
+        if (/existenc|stock|disponibl|agotad|cantidad/i.test(errMsg) && cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          void fetchData({ forceAnnouncements: true, background: true });
+        }
       }
     } catch (e) {
       setMsg({ type: 'error', text: 'Error de conexión al enviar la solicitud.' });
@@ -3795,12 +4454,23 @@ export default function RawMaterialsPortal({
   };
 
   const handleConfirmDelivery = async (orderId: string) => {
+    const previousOrder = ordersRef.current.find(o => o.id === orderId);
+    const wasAlreadyShipped = Boolean(previousOrder?.shippedAt);
     try {
       const res = await authFetch(`/api/raw-materials/orders/${orderId}/deliver`, { method: 'POST' }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
-        fetchData(true);
+        applyTargetedDeliveryUpdate(data.order || null, data.inventory);
+        const orderSellerId = data.order?.sellerId || previousOrder?.sellerId;
+        const isStudentSeller = Boolean(orderSellerId && orderSellerId !== 'proveedor-materia-prima' && orderSellerId !== 'profesor-1');
+        const deductedStockOnDelivery = isStudentSeller && !wasAlreadyShipped && !data.order?.shippedAt;
+        if (deductedStockOnDelivery) {
+          if (cacheUserId) {
+            invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          }
+          void fetchData({ forceAnnouncements: true, background: true });
+        }
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al confirmar la recepción' });
       }
@@ -3817,11 +4487,22 @@ export default function RawMaterialsPortal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
-        fetchData(true);
+        applyTargetedMarketMutationResult({
+          order: data.order,
+          inventory: data.inventory
+        });
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+        }
+        const hasCompleteShipSync = data.inventory !== undefined;
+        void fetchData({
+          forceAnnouncements: true,
+          syncSession: !isTeacher && !hasCompleteShipSync
+        });
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al expedir la mercancía.' });
       }
@@ -3840,11 +4521,13 @@ export default function RawMaterialsPortal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: `Factura ${data.invoiceNumber} emitida y notificada al comprador.` });
-        fetchData(true);
+        if (data.order) {
+          applyTargetedOrderUpdate(data.order);
+        }
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al emitir la factura.' });
       }
@@ -3868,7 +4551,39 @@ export default function RawMaterialsPortal({
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: data.message });
-        fetchData(true);
+        applyTargetedMarketMutationResult({
+          order: data.order,
+          secondaryOrders: data.secondaryOrders,
+          inventory: data.inventory,
+          newBalance: data.newBalance,
+          transfer: data.transfer,
+          transfers: data.transfers
+        });
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+          if (isTeacher) {
+            invalidateModuleData('raw_materials', 'teacher_orders', cacheUserId);
+          }
+        }
+        const isOrderBuyer = Boolean(data.order && data.order.buyerId === currentUser.id);
+        const isOrderSeller = Boolean(data.order && data.order.sellerId === currentUser.id);
+        const expectsBuyerInventory = Boolean(
+          isOrderBuyer &&
+          data.order &&
+          (data.order.status === 'entregado' || data.order.inventoryCredited)
+        );
+        const hasCompleteApproveSync =
+          !isTeacher &&
+          typeof data.newBalance === 'number' &&
+          Number.isFinite(data.newBalance) &&
+          Array.isArray(data.transfers) &&
+          ((isOrderSeller && data.inventory !== undefined) ||
+            (isOrderBuyer && (!expectsBuyerInventory || data.inventory !== undefined)));
+        void fetchData({
+          forceAnnouncements: true,
+          forceOrders: isTeacher,
+          syncSession: !isTeacher && !hasCompleteApproveSync
+        });
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al aceptar la solicitud.' });
       }
@@ -3888,13 +4603,15 @@ export default function RawMaterialsPortal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rejectionReason, userId: currentUser.id })
-      });
+      }, currentUser.sessionToken);
       const data = await res.json();
       if (res.ok && data.success) {
         setMsg({ type: 'success', text: 'Solicitud rechazada con éxito.' });
         setRejectingOrderId(null);
         setRejectionReason('');
-        fetchData(true);
+        if (data.order) {
+          applyTargetedOrderUpdate(data.order);
+        }
       } else {
         setMsg({ type: 'error', text: data.error || 'Error al rechazar la solicitud.' });
       }
@@ -4386,7 +5103,15 @@ export default function RawMaterialsPortal({
               </button>
             )}
             <button
-              onClick={() => { fetchData(true); }}
+              onClick={() => {
+                if (cacheUserId) {
+                  invalidateModuleData('raw_materials', 'announcements', cacheUserId);
+                  if (isTeacher) {
+                    invalidateModuleData('raw_materials', 'teacher_orders', cacheUserId);
+                  }
+                }
+                void fetchData({ syncSession: true, force: true });
+              }}
               className="inline-flex items-center gap-2 text-xs font-medium text-slate-400 hover:text-white bg-slate-800 px-3 py-2 rounded-xl border border-slate-700 transition-colors"
               title="Actualizar anuncios, pedidos, inventario y saldo de mercado"
             >
@@ -4409,7 +5134,7 @@ export default function RawMaterialsPortal({
               </span>
               <button
                 type="button"
-                onClick={() => { fetchCompanyProfiles(); }}
+                onClick={() => { void fetchCompanyProfiles({ force: true }); }}
                 disabled={isRefreshingProfiles}
                 className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 px-2.5 py-1.5 rounded-lg border border-slate-700 transition-colors disabled:opacity-60"
                 title="Actualizar solo el directorio de perfiles de empresa"
@@ -5046,7 +5771,28 @@ export default function RawMaterialsPortal({
                     onUserBalanceUpdated={onUserBalanceUpdated}
                     embeddedInDesTornillo={true}
                     searchTerm={searchTerm}
-                    onPurchaseSuccess={() => fetchData(true)}
+                    onPurchaseSuccess={(purchaseData) => {
+                      if (purchaseData && purchaseData.order) {
+                        applyTargetedMarketMutationResult({
+                          order: purchaseData.order,
+                          inventory: purchaseData.inventory,
+                          newBalance: purchaseData.newBalance,
+                          transfer: purchaseData.transfer
+                        });
+                      }
+                      const hasCompleteScrewdriverSync = Boolean(
+                        purchaseData &&
+                        purchaseData.order &&
+                        purchaseData.inventory !== undefined &&
+                        typeof purchaseData.newBalance === 'number' &&
+                        Number.isFinite(purchaseData.newBalance) &&
+                        purchaseData.transfer &&
+                        purchaseData.transfer.id
+                      );
+                      if (!hasCompleteScrewdriverSync) {
+                        void refreshSession();
+                      }
+                    }}
                   />
                 )}
 
@@ -5210,9 +5956,17 @@ export default function RawMaterialsPortal({
                             id={`partner-btn-${p.id}`}
                             onClick={() => {
                               if (p.unreadCount && p.unreadCount > 0) {
-                                setTradingPartners(prev =>
-                                  prev.map(partner => partner.id === p.id ? { ...partner, unreadCount: 0 } : partner)
-                                );
+                                setTradingPartners(prev => {
+                                  const updated = prev.map(partner => partner.id === p.id ? { ...partner, unreadCount: 0 } : partner);
+                                  if (cacheUserId) {
+                                    setCachedModuleData('raw_materials', 'trading_partners_full', cacheUserId, updated, {
+                                      ttlMs: MARKET_TRADING_PARTNERS_DYNAMIC_TTL_MS,
+                                      persist: false,
+                                      scope: marketCacheScope
+                                    });
+                                  }
+                                  return updated;
+                                });
                               }
                               if (selectedPartnerId === p.id) {
                                 if (partnerContactAllowed) {
@@ -5683,13 +6437,7 @@ export default function RawMaterialsPortal({
                                     </div>
                                   ) : (() => {
                                     const now = new Date();
-                                    const localY = now.getFullYear();
-                                    const localM = String(now.getMonth() + 1).padStart(2, '0');
-                                    const localD = String(now.getDate()).padStart(2, '0');
-                                    const todayLocalStr = `${localY}-${localM}-${localD}`;
-                                    const todayUtcStr = now.toISOString().slice(0, 10);
-                                    const dueStr = (msg.promissoryNoteData.dueDate || '').slice(0, 10);
-                                    const isDueOrPast = todayLocalStr >= dueStr || todayUtcStr >= dueStr || now.getTime() >= new Date(msg.promissoryNoteData.dueDate).getTime() || isTeacher;
+                                    const isDueOrPast = isPromissoryNoteDueOrPast(msg.promissoryNoteData.dueDate, now);
                                     const isBeneficiary = currentUser.id === msg.promissoryNoteData.beneficiaryId || 
                                                           currentUser.name?.toLowerCase() === msg.promissoryNoteData.beneficiaryName?.toLowerCase() ||
                                                           currentUser.username === 'pupdaniel' ||
@@ -5704,6 +6452,7 @@ export default function RawMaterialsPortal({
                                     const discountCommission = Number((msg.promissoryNoteData.amount * 0.005).toFixed(2));
                                     const netDiscountAmount = Number((msg.promissoryNoteData.amount - discountInterest - discountCommission).toFixed(2));
                                     const collectionCommission = Math.max(20, Number((msg.promissoryNoteData.amount * 0.005).toFixed(2)));
+                                    const formattedDueDisplay = formatPromissoryDueDateDisplay(msg.promissoryNoteData.dueDate);
 
                                     return (
                                       <div className="space-y-2">
@@ -5711,8 +6460,8 @@ export default function RawMaterialsPortal({
                                           <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                           <span>
                                             {isDueOrPast
-                                              ? `Vencido el ${new Date(msg.promissoryNoteData.dueDate).toLocaleDateString('es-ES')} (Listo para cobro ordinario)`
-                                              : `Vence el ${new Date(msg.promissoryNoteData.dueDate).toLocaleDateString('es-ES')} (${daysRemaining} días restantes)`}
+                                              ? `Vencido el ${formattedDueDisplay} (Listo para cobro ordinario)`
+                                              : `Vence el ${formattedDueDisplay} (${daysRemaining} días restantes · Cobro manual disponible desde el vencimiento)`}
                                           </span>
                                         </div>
 
@@ -8906,14 +9655,7 @@ export default function RawMaterialsPortal({
                  currentUser.username === 'pupdaniel' ||
                  isTeacher) &&
                 (() => {
-                  const now = new Date();
-                  const localY = now.getFullYear();
-                  const localM = String(now.getMonth() + 1).padStart(2, '0');
-                  const localD = String(now.getDate()).padStart(2, '0');
-                  const todayLocalStr = `${localY}-${localM}-${localD}`;
-                  const todayUtcStr = now.toISOString().slice(0, 10);
-                  const dueStr = (selectedPromissoryNoteForView.dueDate || '').slice(0, 10);
-                  const isDueOrPast = todayLocalStr >= dueStr || todayUtcStr >= dueStr || now.getTime() >= new Date(selectedPromissoryNoteForView.dueDate).getTime() || isTeacher;
+                  const isDueOrPast = isPromissoryNoteDueOrPast(selectedPromissoryNoteForView.dueDate);
 
                   const activeMsg = chatMessages.find(
                     m => m.type === 'promissory_note' && m.promissoryNoteData?.promissoryNoteNumber === selectedPromissoryNoteForView.promissoryNoteNumber

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Wrench, ShieldCheck, ShieldAlert, ShoppingCart, CheckCircle2, 
   AlertCircle, RefreshCw, Check, X, Package, DollarSign, Store, ArrowLeft
@@ -11,6 +11,26 @@ import {
 import { User, TeacherScrewdriverListing } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  fetchModuleData,
+  getCachedModuleEntry,
+  invalidateModuleData,
+  setCachedModuleData,
+  updateScrewdriverListingStockInList,
+  MARKET_SHARED_PERSISTENT_TTL_MS,
+  MARKET_SCREWDRIVER_LISTINGS_REVALIDATE_AFTER_MS
+} from '../lib/studentModuleData.js';
+
+function sanitizeScrewdriverListingsForPersistence(
+  items: TeacherScrewdriverListing[]
+): TeacherScrewdriverListing[] {
+  return (Array.isArray(items) ? items : []).map((item) => ({
+    ...item,
+    // El historial contiene buyerAccount (IBAN de otros alumnos) y no se muestra en este componente:
+    // nunca debe persistirse en localStorage.
+    history: []
+  }));
+}
 
 interface StudentFinishedScrewdriversSectionProps {
   currentUser: User;
@@ -19,7 +39,7 @@ interface StudentFinishedScrewdriversSectionProps {
   onBack?: () => void;
   embeddedInDesTornillo?: boolean;
   searchTerm?: string;
-  onPurchaseSuccess?: () => void;
+  onPurchaseSuccess?: (purchaseData?: any) => void;
 }
 
 export default function StudentFinishedScrewdriversSection({
@@ -33,6 +53,7 @@ export default function StudentFinishedScrewdriversSection({
 }: StudentFinishedScrewdriversSectionProps) {
   const [listings, setListings] = useState<TeacherScrewdriverListing[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -42,44 +63,129 @@ export default function StudentFinishedScrewdriversSection({
   const [submitting, setSubmitting] = useState(false);
 
   const isLevel2 = currentUser.role !== 'teacher' && Number(currentUser.level) === 2;
+  const cacheUserId = currentUser.id || currentUser.username || '';
+  const isMountedRef = useRef(true);
+  const listingsRef = useRef<TeacherScrewdriverListing[]>([]);
+  listingsRef.current = listings;
 
   useEffect(() => {
-    if (isLevel2) {
-      fetchStudentListings();
-    } else {
-      setLoading(false);
-    }
-  }, [currentUser.id, currentUser.level, currentUser.role]);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
-  const fetchStudentListings = async () => {
-    setLoading(true);
-    setError('');
+  const fetchStudentListings = useCallback(async (options?: { force?: boolean; background?: boolean }) => {
+    const force = Boolean(options?.force);
+    const background = Boolean(options?.background);
+    if (!cacheUserId || !isLevel2) {
+      if (isMountedRef.current) setLoading(false);
+      return;
+    }
+
+    const cacheScope = { role: currentUser.role, level: currentUser.level };
+    if (!background) {
+      if (listingsRef.current.length === 0) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
+      setError('');
+    }
+
     try {
       const studentIdentifier = currentUser.id || currentUser.username;
-      const res = await authFetch(`/api/teacher/screwdriver-listings/student?studentId=${encodeURIComponent(studentIdentifier)}`, {
-        headers: {
-          'x-user-id': currentUser.id || '',
-          'x-username': currentUser.username || '',
-          'x-user-role': currentUser.role || 'student'
+      const freshListings = await fetchModuleData<TeacherScrewdriverListing[]>({
+        userId: cacheUserId,
+        module: 'raw_materials',
+        key: 'screwdriver_listings',
+        ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+        forceRefresh: force,
+        persist: true,
+        scope: cacheScope,
+        serializeForPersistence: sanitizeScrewdriverListingsForPersistence,
+        fetcher: async () => {
+          const res = await authFetch(`/api/teacher/screwdriver-listings/student?studentId=${encodeURIComponent(studentIdentifier)}`, {
+            headers: {
+              'x-user-id': currentUser.id || '',
+              'x-username': currentUser.username || '',
+              'x-user-role': currentUser.role || 'student'
+            }
+          }, currentUser.sessionToken);
+          if (res.status === 403) {
+            const forbiddenError = new Error('Acceso restringido: Solo las cuentas de nivel 2 pueden consultar estos anuncios.');
+            (forbiddenError as any).status = 403;
+            throw forbiddenError;
+          }
+          const data = await res.json();
+          if (res.ok && data.success) {
+            return data.listings || [];
+          }
+          throw new Error(data.error || 'Error al cargar los anuncios disponibles.');
         }
-      }, currentUser.sessionToken);
-      if (res.status === 403) {
-        setError('Acceso restringido: Solo las cuentas de nivel 2 pueden consultar estos anuncios.');
-        setListings([]);
-        return;
-      }
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setListings(data.listings || []);
-      } else {
-        setError(data.error || 'Error al cargar los anuncios disponibles.');
+      });
+
+      if (isMountedRef.current) {
+        setListings(freshListings);
       }
     } catch (err: any) {
-      setError(err.message || 'Error de conexión con el servidor.');
+      if (!isMountedRef.current) return;
+      if (err?.status === 403) {
+        invalidateModuleData('raw_materials', 'screwdriver_listings', cacheUserId);
+        setListings([]);
+        setError(err.message);
+      } else if (!background && listingsRef.current.length === 0) {
+        setError(err.message || 'Error de conexión con el servidor.');
+      } else if (!background && force) {
+        // Manual refresh failed while keeping cached data intact
+        setError(err.message || 'No se pudieron actualizar los anuncios; se muestran los datos almacenados.');
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        if (!background) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
     }
-  };
+  }, [cacheUserId, currentUser.id, currentUser.level, currentUser.role, currentUser.sessionToken, currentUser.username, isLevel2]);
+
+  useEffect(() => {
+    if (!isLevel2) {
+      if (cacheUserId) {
+        invalidateModuleData('raw_materials', 'screwdriver_listings', cacheUserId);
+      }
+      setListings([]);
+      setLoading(false);
+      return;
+    }
+
+    const cacheScope = { role: currentUser.role, level: currentUser.level };
+    const cached = cacheUserId
+      ? getCachedModuleEntry<TeacherScrewdriverListing[]>(
+          'raw_materials',
+          'screwdriver_listings',
+          cacheUserId,
+          {
+            persist: true,
+            ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+            staleAfterMs: MARKET_SCREWDRIVER_LISTINGS_REVALIDATE_AFTER_MS,
+            scope: cacheScope
+          }
+        )
+      : undefined;
+
+    if (cached) {
+      setListings(cached.data || []);
+      setError('');
+      setLoading(false);
+      if (cached.isStale) {
+        void fetchStudentListings({ force: true, background: true });
+      }
+    } else {
+      void fetchStudentListings({ force: false, background: false });
+    }
+  }, [cacheUserId, currentUser.level, currentUser.role, fetchStudentListings, isLevel2]);
 
   const handleOpenBuyModal = (listing: TeacherScrewdriverListing) => {
     setSelectedListing(listing);
@@ -137,23 +243,50 @@ export default function StudentFinishedScrewdriversSection({
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'No se pudo completar la compra.');
+        const msg = data.error || 'No se pudo completar la compra.';
+        if (/existenc|stock|disponibl|agotad|cantidad/i.test(msg) && cacheUserId) {
+          invalidateModuleData('raw_materials', 'screwdriver_listings', cacheUserId);
+          void fetchStudentListings({ force: true, background: true });
+        }
+        throw new Error(msg);
       }
 
+      const purchasedListingId = selectedListing.id;
       setSuccess(`¡Compra completada con éxito! Se han adquirido ${qty} destornilladores terminados por un total de ${formatNumber(data.totalPaid || data.totalAmount || totalCost)} € (Base: ${formatNumber(data.taxableBase || taxableBase)} € + IVA 21%: ${formatNumber(data.ivaAmount || ivaAmount)} €). Se ha registrado la factura comercial oficial ${data.invoiceNumber || ''}, disponible en Mercado -> Facturas.`);
       setSelectedListing(null);
 
       if (data.newBalance !== undefined && onUserBalanceUpdated) {
         onUserBalanceUpdated(data.newBalance);
-      }
-      if (onRefreshUser) {
+      } else if (onRefreshUser) {
         onRefreshUser();
       }
       if (onPurchaseSuccess) {
-        onPurchaseSuccess();
+        onPurchaseSuccess(data);
       }
 
-      await fetchStudentListings();
+      if (typeof data.remainingStock === 'number' && Number.isFinite(data.remainingStock)) {
+        const updatedListings = updateScrewdriverListingStockInList(
+          listingsRef.current,
+          purchasedListingId,
+          data.remainingStock
+        );
+        if (isMountedRef.current) {
+          setListings(updatedListings);
+        }
+        if (cacheUserId) {
+          setCachedModuleData('raw_materials', 'screwdriver_listings', cacheUserId, updatedListings, {
+            ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+            persist: true,
+            scope: { role: currentUser.role, level: currentUser.level },
+            serializeForPersistence: sanitizeScrewdriverListingsForPersistence
+          });
+        }
+      } else {
+        if (cacheUserId) {
+          invalidateModuleData('raw_materials', 'screwdriver_listings', cacheUserId);
+        }
+        await fetchStudentListings({ force: true, background: true });
+      }
     } catch (err: any) {
       setError(err.message || 'Error al procesar la compra.');
     } finally {
@@ -230,11 +363,12 @@ export default function StudentFinishedScrewdriversSection({
             </div>
           </div>
           <button
-            onClick={fetchStudentListings}
-            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
+            onClick={() => void fetchStudentListings({ force: true })}
+            disabled={refreshing || loading}
+            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold disabled:opacity-60"
             title="Actualizar anuncios"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             <span>Actualizar</span>
           </button>
         </div>
@@ -277,11 +411,12 @@ export default function StudentFinishedScrewdriversSection({
               </button>
             )}
             <button
-              onClick={fetchStudentListings}
-              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold"
+              onClick={() => void fetchStudentListings({ force: true })}
+              disabled={refreshing || loading}
+              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition border border-slate-700 cursor-pointer flex items-center space-x-1.5 text-xs font-semibold disabled:opacity-60"
               title="Actualizar anuncios"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
               <span>Actualizar</span>
             </button>
           </div>

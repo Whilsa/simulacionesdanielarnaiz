@@ -14,11 +14,32 @@ import path from 'path';
 import { PGlite } from '@electric-sql/pglite';
 import {
   CONTALAB_BUSINESS_TABLES_ORDERED,
+  ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED,
   exportFullSupabaseBackup,
   inspectBackupPayload,
   restoreFullSupabaseBackup,
   type PgPoolLike,
 } from '../src/lib/supabaseBackup.js';
+
+const FASE_E1_MIGRATION_PATH = path.resolve(
+  process.cwd(),
+  'migrations/20261206_fase_e1_email_notifications.sql'
+);
+const FASE_E1_MIGRATION_SQL = fs.readFileSync(FASE_E1_MIGRATION_PATH, 'utf-8');
+const SUPABASE_TEST_ROLES_SQL = `
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    CREATE ROLE anon NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    CREATE ROLE authenticated NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    CREATE ROLE service_role NOLOGIN;
+  END IF;
+END $$;
+`;
 
 function createPglitePool(pg: PGlite, options?: {
   onQuery?: (sql: string, params?: any[]) => void;
@@ -823,6 +844,34 @@ async function seedIsolatedDatabase(pg: PGlite) {
      VALUES ('idem-transfer-999', $1)`,
     [JSON.stringify({ success: true, txId: 'tx-1' })]
   );
+
+  await pg.query(
+    `INSERT INTO preferencias_notificacion_email (user_id, email, notificaciones_activas)
+     VALUES
+       ('profesor-1', 'profesor@correo.egobey.com', TRUE),
+       ('stu-1', 'alfa@correo.egobey.com', TRUE)`
+  );
+
+  await pg.query(
+    `INSERT INTO notificaciones_email_cuota_usuario (user_id, ultimo_envio_at, fecha_dia_madrid, envios_hoy)
+     VALUES ('stu-1', '2026-10-15T09:00:00.000Z', '2026-10-15', 1)`
+  );
+
+  await pg.query(
+    `INSERT INTO notificaciones_email_cuota_global (fecha_dia_madrid, envios_count)
+     VALUES ('2026-10-15', 12)`
+  );
+
+  await pg.query(
+    `INSERT INTO notificaciones_email_log (message_id, recipient_id, estado, provider_status)
+     VALUES ('msg-1', 'stu-2', 'sent', 201)`
+  );
+}
+
+async function initIsolatedSchemaWithE1(pg: PGlite) {
+  await pg.exec(SUPABASE_TEST_ROLES_SQL);
+  await pg.exec(SCHEMA_DDL);
+  await pg.exec(FASE_E1_MIGRATION_SQL);
 }
 
 async function runTests() {
@@ -838,7 +887,7 @@ async function runTests() {
   fs.writeFileSync(tmpDbJson, initialDbJsonContent, 'utf-8');
 
   const sourcePg = new PGlite();
-  await sourcePg.exec(SCHEMA_DDL);
+  await initIsolatedSchemaWithE1(sourcePg);
   await seedIsolatedDatabase(sourcePg);
 
   const executedExportSqls: string[] = [];
@@ -872,8 +921,8 @@ async function runTests() {
   }
   assert.strictEqual(fs.readFileSync(tmpDbJson, 'utf-8'), initialDbJsonContent);
 
-  assert.strictEqual(backup.inventory.totalTables, 28);
-  assert.strictEqual(Object.keys(backup.tables).length, 28);
+  assert.strictEqual(backup.inventory.totalTables, 29);
+  assert.strictEqual(Object.keys(backup.tables).length, 29);
   const exportedCountsSummary: Record<string, number> = {};
   for (const tableName of CONTALAB_BUSINESS_TABLES_ORDERED) {
     assert.ok(Array.isArray(backup.tables[tableName]), `Falta tabla ${tableName}`);
@@ -899,23 +948,36 @@ async function runTests() {
     assert.deepStrictEqual(backup.tables[et], []);
   }
 
-  assert.ok(!Object.prototype.hasOwnProperty.call(backup.tables, 'operaciones_idempotencia'));
-  assert.strictEqual(backup.inventory.excludedInternalTables.length, 1);
-  assert.strictEqual(backup.inventory.excludedInternalTables[0].tableName, 'operaciones_idempotencia');
-  assert.strictEqual(backup.inventory.excludedInternalTables[0].classification, 'internal_system');
-  assert.strictEqual(backup.inventory.excludedInternalTables[0].rowCount, 1);
+  const expectedInternalNames = [
+    'operaciones_idempotencia',
+    'notificaciones_email_cuota_usuario',
+    'notificaciones_email_cuota_global',
+    'notificaciones_email_log',
+  ];
+  for (const intName of expectedInternalNames) {
+    assert.ok(!Object.prototype.hasOwnProperty.call(backup.tables, intName), `${intName} no debe estar en backup.tables`);
+    assert.ok(!Object.prototype.hasOwnProperty.call(backup.inventory.tables, intName), `${intName} no debe estar en backup.inventory.tables`);
+  }
+  assert.strictEqual(backup.inventory.excludedInternalTables.length, 4);
+  for (const intName of expectedInternalNames) {
+    const entry = backup.inventory.excludedInternalTables.find((e) => e.tableName === intName);
+    assert.ok(entry, `Falta ${intName} en excludedInternalTables`);
+    assert.strictEqual(entry!.classification, 'internal_system');
+    assert.strictEqual(entry!.presentInDatabase, true);
+    assert.strictEqual(entry!.rowCount, 1);
+  }
 
   assert.strictEqual(backup.tables.facturas_electricidad[0].fecha_inicio, '2026-10-01');
   assert.strictEqual(backup.tables.facturas_electricidad[0].fecha_fin, '2026-10-31');
   assert.strictEqual(backup.tables.materias_primas_inventario[0].line1_pending_hours, '1.125000');
 
-  console.log(`[PASS] Tests 1, 2, 3 & 5: Exportación completa (${backup.inventory.totalTables} tablas, ${backup.inventory.totalRows} registros, 5 tablas vacías verificadas, DATE/NUMERIC/JSONB intactos, transacción REPEATABLE READ READ ONLY).`);
+  console.log(`[PASS] Tests 1, 2, 3 & 5: Exportación completa (${backup.inventory.totalTables} tablas, ${backup.inventory.totalRows} registros, 5 tablas vacías verificadas, 4 tablas internas excluidas, DATE/NUMERIC/JSONB intactos, transacción REPEATABLE READ READ ONLY).`);
 
   // TEST 4: Read errors prevent generating a backup
   await assert.rejects(async () => exportFullSupabaseBackup(null), /No hay conexión activa/);
 
   const incompletePg = new PGlite();
-  await incompletePg.exec(SCHEMA_DDL);
+  await initIsolatedSchemaWithE1(incompletePg);
   await incompletePg.exec('DROP TABLE demandas_judiciales');
   await assert.rejects(
     async () => exportFullSupabaseBackup(createPglitePool(incompletePg)),
@@ -944,11 +1006,11 @@ async function runTests() {
   assert.strictEqual(inspection.valid, true);
   assert.strictEqual(inspection.format, 'v2_supabase_full');
   assert.strictEqual(inspection.integrityVerified, true);
-  assert.strictEqual(inspection.totalTables, 28);
+  assert.strictEqual(inspection.totalTables, 29);
   assert.strictEqual(inspection.totalRows, backup.inventory.totalRows);
 
   const targetPg = new PGlite();
-  await targetPg.exec(SCHEMA_DDL);
+  await initIsolatedSchemaWithE1(targetPg);
   await targetPg.query(
     `INSERT INTO cuentas (id, alumno, saldo, usuario, password, role) VALUES ('old-stu', 'Alumno Viejo', 99999, 'old', 'oldpass', 'student')`
   );
@@ -965,12 +1027,13 @@ async function runTests() {
 
   assert.strictEqual(restoreRes.success, true);
   assert.strictEqual(restoreRes.format, 'v2_supabase_full');
-  assert.strictEqual(restoreRes.restoredTables, 28);
+  assert.strictEqual(restoreRes.restoredTables, 29);
   assert.strictEqual(restoreRes.totalRestoredRows, backup.inventory.totalRows);
 
   assert.strictEqual((await targetPg.query(`SELECT * FROM cuentas WHERE id = 'old-stu'`)).rows.length, 0);
   assert.strictEqual((await targetPg.query(`SELECT * FROM demandas_judiciales`)).rows.length, 0);
   assert.strictEqual((await targetPg.query(`SELECT * FROM operaciones_idempotencia`)).rows.length, 0);
+  assert.strictEqual((await targetPg.query(`SELECT * FROM preferencias_notificacion_email`)).rows.length, 2);
 
   const reExported = await exportFullSupabaseBackup(targetPool, {
     now: new Date(2026, 10, 23, 12, 0, 0),
@@ -1003,7 +1066,7 @@ async function runTests() {
   assert.strictEqual(Number(((await targetPg.query('SELECT COUNT(*)::int AS cnt FROM movimientos')).rows[0] as any).cnt), beforeMovCnt);
 
   const fkPg = new PGlite();
-  await fkPg.exec(SCHEMA_DDL);
+  await initIsolatedSchemaWithE1(fkPg);
   await fkPg.exec(`
     ALTER TABLE movimientos ADD CONSTRAINT fk_mov_cuenta FOREIGN KEY (cuenta_id) REFERENCES cuentas(id);
     ALTER TABLE facturas_alquiler ADD CONSTRAINT fk_falq_obl FOREIGN KEY (obligacion_id) REFERENCES obligaciones_pago(id);
@@ -1054,7 +1117,7 @@ async function runTests() {
   assert.ok(legacyInspection.warnings.some((w) => w.includes('FORMATO ANTIGUO PARCIAL')));
 
   const legacyTargetPg = new PGlite();
-  await legacyTargetPg.exec(SCHEMA_DDL);
+  await initIsolatedSchemaWithE1(legacyTargetPg);
   const legacyRes = await restoreFullSupabaseBackup(createPglitePool(legacyTargetPg), legacyV1Backup);
   assert.strictEqual(legacyRes.format, 'legacy_v1_partial');
   const legacyAccounts = await legacyTargetPg.query('SELECT * FROM cuentas');
@@ -1062,6 +1125,136 @@ async function runTests() {
   assert.strictEqual((legacyAccounts.rows[0] as any).id, 'stu-legacy-1');
   assert.strictEqual((legacyAccounts.rows[0] as any).password, 'mi-password-real');
   console.log('[PASS] Test 8: Copia antigua v1 identificada claramente como parcial sin verificación SHA-256 y restaurada sin inventar registros.');
+
+  // TEST 9: Fase E1 — Idempotency, RLS, Role Permissions, profesor-1 without FK, & Pre-E1 28-table v2.0 backup compatibility
+  // 9.1 Re-run Fase E1 migration SQL a second time (idempotency)
+  await sourcePg.exec(FASE_E1_MIGRATION_SQL);
+
+  const e1Tables = [
+    'preferencias_notificacion_email',
+    'notificaciones_email_cuota_usuario',
+    'notificaciones_email_cuota_global',
+    'notificaciones_email_log',
+  ];
+
+  // 9.2 Verify RLS enabled + zero privileges for anon/authenticated + full privileges for service_role
+  for (const tbl of e1Tables) {
+    const rlsRes = await sourcePg.query(
+      `SELECT relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = $1`,
+      [tbl]
+    );
+    assert.strictEqual((rlsRes.rows[0] as any)?.relrowsecurity, true, `RLS debe estar activo en ${tbl}`);
+
+    for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) {
+      const anonPriv = await sourcePg.query(`SELECT has_table_privilege('anon', $1, $2) AS allowed`, [`public.${tbl}`, priv]);
+      assert.strictEqual((anonPriv.rows[0] as any).allowed, false, `anon no debe tener ${priv} en ${tbl}`);
+
+      const authPriv = await sourcePg.query(`SELECT has_table_privilege('authenticated', $1, $2) AS allowed`, [`public.${tbl}`, priv]);
+      assert.strictEqual((authPriv.rows[0] as any).allowed, false, `authenticated no debe tener ${priv} en ${tbl}`);
+
+      const srPriv = await sourcePg.query(`SELECT has_table_privilege('service_role', $1, $2) AS allowed`, [`public.${tbl}`, priv]);
+      assert.strictEqual((srPriv.rows[0] as any).allowed, true, `service_role debe tener ${priv} en ${tbl}`);
+    }
+  }
+
+  // 9.3 Verify profesor-1 can be inserted into preferencias_notificacion_email WITHOUT any row in cuentas
+  const standaloneE1Pg = new PGlite();
+  await initIsolatedSchemaWithE1(standaloneE1Pg);
+  await standaloneE1Pg.query(
+    `INSERT INTO preferencias_notificacion_email (user_id, email, notificaciones_activas)
+     VALUES ('profesor-1', 'docente@correo.egobey.com', TRUE)`
+  );
+  await standaloneE1Pg.query(
+    `INSERT INTO notificaciones_email_cuota_usuario (user_id, ultimo_envio_at, fecha_dia_madrid, envios_hoy)
+     VALUES ('profesor-1', '2026-10-15T10:00:00.000Z', '2026-10-15', 1)`
+  );
+  await standaloneE1Pg.query(
+    `INSERT INTO notificaciones_email_cuota_global (fecha_dia_madrid, envios_count)
+     VALUES ('2026-10-15', 1)`
+  );
+  await standaloneE1Pg.query(
+    `INSERT INTO notificaciones_email_log (message_id, recipient_id, estado, provider_status)
+     VALUES ('msg-prof-1', 'profesor-1', 'sent', 201)`
+  );
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM cuentas`)).rows.length, 0);
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM preferencias_notificacion_email WHERE user_id = 'profesor-1'`)).rows.length, 1);
+
+  // 9.4 Synthesize a pre-E1 28-table v2.0 backup from the exact original 28 tables and verify inspection + restore preserves existing email preferences & quotas
+  const cryptoMod = await import('crypto');
+  const sha = (s: string) => cryptoMod.createHash('sha256').update(s, 'utf8').digest('hex');
+  const preE1Backup = JSON.parse(serializedBackupJson);
+  delete preE1Backup.tables.preferencias_notificacion_email;
+  delete preE1Backup.inventory.tables.preferencias_notificacion_email;
+  preE1Backup.inventory.expectedBusinessTables = [...ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED];
+  preE1Backup.inventory.excludedInternalTables = preE1Backup.inventory.excludedInternalTables.filter(
+    (e: any) => e.tableName === 'operaciones_idempotencia'
+  );
+  const preE1PerTableSha: Array<[string, string]> = [];
+  const preE1Counts: Record<string, number> = {};
+  let preE1TotalRows = 0;
+  for (const t of ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED) {
+    preE1PerTableSha.push([t, preE1Backup.inventory.tables[t].sha256]);
+    preE1Counts[t] = preE1Backup.tables[t].length;
+    preE1TotalRows += preE1Backup.tables[t].length;
+  }
+  const preE1TablesSha = sha(JSON.stringify(preE1PerTableSha));
+  const preE1ManifestSha = sha(
+    JSON.stringify({
+      formatVersion: preE1Backup.formatVersion,
+      backupFormat: preE1Backup.backupFormat,
+      exportedAt: preE1Backup.exportedAt,
+      applicationName: preE1Backup.application.name,
+      totalTables: ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED.length,
+      totalRows: preE1TotalRows,
+      tablesSha256: preE1TablesSha,
+      tableCounts: ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED.map((t) => [t, preE1Counts[t] ?? 0]),
+    })
+  );
+  preE1Backup.inventory.totalTables = ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED.length;
+  preE1Backup.inventory.totalRows = preE1TotalRows;
+  preE1Backup.integrity.tableCount = ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED.length;
+  preE1Backup.integrity.totalRows = preE1TotalRows;
+  preE1Backup.integrity.tablesSha256 = preE1TablesSha;
+  preE1Backup.integrity.manifestSha256 = preE1ManifestSha;
+
+  const preE1Inspection = inspectBackupPayload(preE1Backup);
+  assert.strictEqual(preE1Inspection.valid, true);
+  assert.strictEqual(preE1Inspection.format, 'v2_supabase_full');
+  assert.strictEqual(preE1Inspection.integrityVerified, true);
+  assert.strictEqual(preE1Inspection.totalTables, 28);
+  assert.ok(preE1Inspection.warnings.some((w) => w.includes('preferencias_notificacion_email')));
+
+  // Strict validation of the 28 original tables MUST still fail if tampered or one is missing
+  const preE1MissingOriginal = JSON.parse(JSON.stringify(preE1Backup));
+  delete preE1MissingOriginal.tables.demandas_judiciales;
+  assert.strictEqual(inspectBackupPayload(preE1MissingOriginal).valid, false);
+
+  const preE1TamperedCount = JSON.parse(JSON.stringify(preE1Backup));
+  preE1TamperedCount.inventory.tables.cuentas.rowCount = 999;
+  assert.strictEqual(inspectBackupPayload(preE1TamperedCount).valid, false);
+
+  const preE1WithOperationalTable = JSON.parse(JSON.stringify(preE1Backup));
+  preE1WithOperationalTable.tables.notificaciones_email_log = [{ message_id: 'x', recipient_id: 'y', estado: 'sent' }];
+  assert.strictEqual(inspectBackupPayload(preE1WithOperationalTable).valid, false);
+
+  // Restore pre-E1 28-table backup onto standaloneE1Pg which already has profesor-1 & student email preferences + quotas
+  await standaloneE1Pg.query(
+    `INSERT INTO preferencias_notificacion_email (user_id, email, notificaciones_activas)
+     VALUES ('stu-custom', 'custom@correo.egobey.com', TRUE)`
+  );
+  const preE1RestoreRes = await restoreFullSupabaseBackup(createPglitePool(standaloneE1Pg), preE1Backup);
+  assert.strictEqual(preE1RestoreRes.success, true);
+  assert.strictEqual(preE1RestoreRes.restoredTables, 28);
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM cuentas`)).rows.length, 3);
+  assert.strictEqual(
+    (await standaloneE1Pg.query(`SELECT * FROM preferencias_notificacion_email ORDER BY user_id`)).rows.length,
+    2,
+    'Restaurar copia pre-E1 de 28 tablas no debe borrar preferencias_notificacion_email'
+  );
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM notificaciones_email_cuota_usuario`)).rows.length, 1);
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM notificaciones_email_cuota_global`)).rows.length, 1);
+  assert.strictEqual((await standaloneE1Pg.query(`SELECT * FROM notificaciones_email_log`)).rows.length, 1);
+  console.log('[PASS] Test 9: Migración E1 idempotente, RLS y permisos estrictos, profesor-1 sin cuentas, y compatibilidad total de copias pre-E1 (28 tablas) conservando preferencias y cuotas.');
 
   console.log('\nRecuento por tabla en la prueba aislada:');
   for (const t of CONTALAB_BUSINESS_TABLES_ORDERED) {
@@ -1074,6 +1267,7 @@ async function runTests() {
   await targetPg.close();
   await fkPg.close();
   await legacyTargetPg.close();
+  await standaloneE1Pg.close();
 
   console.log('\n=== TODAS LAS PRUEBAS AISLADAS COMPLETADAS CON ÉXITO ===');
 }

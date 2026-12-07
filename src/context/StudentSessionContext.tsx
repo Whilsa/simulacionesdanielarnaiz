@@ -39,6 +39,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
   const currentPromiseRef = useRef<Promise<void> | null>(null);
   const pendingPromiseRef = useRef<Promise<void> | null>(null);
   const queuedStudentIdRef = useRef<string | null>(null);
+  const prevSyncedUserBalanceRef = useRef<number | undefined>(currentUser?.balance);
 
   const doNetworkFetch = useCallback(async (studentId: string, isSilent: boolean): Promise<void> => {
     if (!isSilent) {
@@ -91,6 +92,10 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
         throw new Error('Estructura de datos de sesión inválida devuelta por el servidor.');
       }
 
+      const serverBalance = data.sessionData?.user?.balance;
+      if (typeof serverBalance === 'number' && Number.isFinite(serverBalance)) {
+        prevSyncedUserBalanceRef.current = serverBalance;
+      }
       setSessionData(data.sessionData);
       setIsLoaded(true);
       setLastSyncTimestamp(Date.now());
@@ -152,6 +157,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       // If user switched or not loaded yet
       if (currentStudentIdRef.current !== targetId) {
         currentStudentIdRef.current = targetId;
+        prevSyncedUserBalanceRef.current = currentUser.balance;
         clearLoanScheduleCache();
         clearOrderNegotiationHistoryCache();
         setActiveModuleCacheUser(targetId);
@@ -166,6 +172,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       queuedStudentIdRef.current = null;
       currentPromiseRef.current = null;
       pendingPromiseRef.current = null;
+      prevSyncedUserBalanceRef.current = undefined;
       clearLoanScheduleCache();
       clearOrderNegotiationHistoryCache();
       clearStudentModuleCache();
@@ -176,6 +183,27 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       setLastSyncTimestamp(null);
     }
   }, [currentUser?.id, currentUser?.role, fetchSessionData]);
+
+  // Mantener sincronizado sessionData.user.balance cuando currentUser.balance cambia mediante actualización dirigida (sin refreshSession)
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') return;
+    const nextBalance = currentUser.balance;
+    if (typeof nextBalance !== 'number' || !Number.isFinite(nextBalance)) return;
+    if (prevSyncedUserBalanceRef.current === nextBalance) return;
+    prevSyncedUserBalanceRef.current = nextBalance;
+    setSessionData((prev) => {
+      if (!prev || prev.user?.id !== currentUser.id) return prev;
+      if (prev.user.balance === nextBalance) return prev;
+      return {
+        ...prev,
+        user: {
+          ...prev.user,
+          balance: nextBalance
+        }
+      };
+    });
+    setLastSyncTimestamp(Date.now());
+  }, [currentUser?.id, currentUser?.role, currentUser?.balance]);
 
   const initSession = useCallback(async () => {
     if (currentUser?.id && currentUser.role === 'student') {
@@ -192,8 +220,19 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
   const updateSessionData = useCallback((updater: (prev: StudentSessionData) => StudentSessionData) => {
     setSessionData((prev) => {
       if (!prev) return null;
-      const updated = updater(prev);
-      return updated;
+      try {
+        const updated = updater(prev);
+        if (!updated || typeof updated !== 'object') {
+          return prev;
+        }
+        if (updated.user && typeof updated.user.balance === 'number' && Number.isFinite(updated.user.balance)) {
+          prevSyncedUserBalanceRef.current = updated.user.balance;
+        }
+        return updated;
+      } catch (err) {
+        console.error('[StudentSessionContext] Error aplicando actualización dirigida de sesión:', err);
+        return prev;
+      }
     });
     setLastSyncTimestamp(Date.now());
   }, []);

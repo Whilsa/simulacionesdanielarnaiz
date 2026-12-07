@@ -24,7 +24,12 @@ import { StudentSessionProvider } from './context/StudentSessionContext.js';
 import { authFetch } from './lib/authHeaders.js';
 import { clearLoanScheduleCache } from './lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory.js';
-import { clearStudentModuleCache } from './lib/studentModuleData.js';
+import {
+  clearStudentModuleCache,
+  getCachedModuleEntry,
+  setCachedModuleData,
+  MARKET_SHARED_PERSISTENT_TTL_MS
+} from './lib/studentModuleData.js';
 import {
   MarketGateCacheEntry,
   HubBootstrapSessionSnapshot,
@@ -559,6 +564,16 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  const handleAnnouncementsUpdated = useCallback((items: RawMaterialAnnouncement[]) => {
+    const activeUser = currentUserRef.current;
+    if (!activeUser?.id || !Array.isArray(items)) return;
+    setCachedModuleData('raw_materials', 'announcements', activeUser.id, items, {
+      ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+      persist: true,
+      scope: { role: activeUser.role, level: activeUser.level }
+    });
+  }, []);
+
   if (isInitializing) {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center font-sans">
@@ -677,6 +692,19 @@ export default function App() {
     }
 
     if (activeModule === 'raw_materials') {
+      const cachedAnnouncementsEntry = currentUser?.id
+        ? getCachedModuleEntry<RawMaterialAnnouncement[]>(
+            'raw_materials',
+            'announcements',
+            currentUser.id,
+            {
+              ttlMs: MARKET_SHARED_PERSISTENT_TTL_MS,
+              persist: true,
+              scope: { role: currentUser.role, level: currentUser.level }
+            }
+          )
+        : undefined;
+
       return (
         <div className="min-h-screen bg-slate-950 font-sans text-slate-100 flex flex-col">
           {/* Navigation Topbar */}
@@ -714,6 +742,9 @@ export default function App() {
               initialTab={rawMaterialsTab}
               onUserBalanceUpdated={handleUserBalanceUpdated}
               onRefreshUser={handleRefreshUser}
+              initialAnnouncements={cachedAnnouncementsEntry?.data}
+              initialAnnouncementsFetchedAt={cachedAnnouncementsEntry?.cachedAt}
+              onAnnouncementsUpdated={handleAnnouncementsUpdated}
             />
           </main>
         </div>

@@ -117,10 +117,10 @@ export interface RestoreBackupResult {
 }
 
 /**
- * Canonical list of all 28 ContaLab business tables in PostgreSQL/Supabase,
+ * Original 28 pre-Fase E1 ContaLab business tables in PostgreSQL/Supabase,
  * ordered parent-first so inserts respect logical and foreign-key dependencies.
  */
-export const CONTALAB_BUSINESS_TABLES_ORDERED: readonly string[] = [
+export const ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED: readonly string[] = [
   'cuentas',
   'inmuebles',
   'adquisiciones',
@@ -151,9 +151,38 @@ export const CONTALAB_BUSINESS_TABLES_ORDERED: readonly string[] = [
   'demandas_judiciales',
 ] as const;
 
+export const EMAIL_PREFERENCES_BUSINESS_TABLE = 'preferencias_notificacion_email' as const;
+
+/**
+ * Canonical list of all 29 ContaLab business tables in PostgreSQL/Supabase,
+ * ordered parent-first so inserts respect logical and foreign-key dependencies.
+ */
+export const CONTALAB_BUSINESS_TABLES_ORDERED: readonly string[] = [
+  ...ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED,
+  EMAIL_PREFERENCES_BUSINESS_TABLE,
+] as const;
+
 export const INTERNAL_SYSTEM_TABLES: readonly string[] = [
   'operaciones_idempotencia',
+  'notificaciones_email_cuota_usuario',
+  'notificaciones_email_cuota_global',
+  'notificaciones_email_log',
 ] as const;
+
+const INTERNAL_SYSTEM_TABLE_REASONS: Record<string, string> = {
+  operaciones_idempotencia:
+    'Tabla interna de infraestructura para idempotencia transaccional de peticiones HTTP. No contiene datos de negocio y se excluye de la restauración para evitar colisiones de claves antiguas.',
+  notificaciones_email_cuota_usuario:
+    'Tabla operativa interna de control de cooldown (5 h) y límite diario por usuario para notificaciones por email. No forma parte de las copias ordinarias de datos de negocio.',
+  notificaciones_email_cuota_global:
+    'Tabla operativa interna de control de límite diario global para envíos de email. No forma parte de las copias ordinarias de datos de negocio.',
+  notificaciones_email_log:
+    'Registro técnico interno de auditoría e idempotencia por mensaje para envíos de email. No forma parte de las copias ordinarias de datos de negocio.',
+};
+
+const INTERNAL_SYSTEM_TABLES_CLEARED_ON_RESTORE = new Set<string>([
+  'operaciones_idempotencia',
+]);
 
 const KNOWN_BUSINESS_TABLE_SET = new Set<string>(CONTALAB_BUSINESS_TABLES_ORDERED);
 const INTERNAL_SYSTEM_TABLE_SET = new Set<string>(INTERNAL_SYSTEM_TABLES);
@@ -230,8 +259,10 @@ function buildManifestPayloadForHash(params: {
   totalRows: number;
   tablesSha256: string;
   tableCounts: Record<string, number>;
+  expectedTableOrder?: readonly string[];
 }): string {
-  const orderedCounts = CONTALAB_BUSINESS_TABLES_ORDERED.map((t) => [t, params.tableCounts[t] ?? 0]);
+  const orderedTableNames = params.expectedTableOrder || CONTALAB_BUSINESS_TABLES_ORDERED;
+  const orderedCounts = orderedTableNames.map((t) => [t, params.tableCounts[t] ?? 0]);
   return JSON.stringify({
     formatVersion: params.formatVersion,
     backupFormat: params.backupFormat,
@@ -425,7 +456,8 @@ export async function exportFullSupabaseBackup(
         tableName: internalTable,
         classification: 'internal_system',
         reason:
-          'Tabla interna de infraestructura para idempotencia transaccional de peticiones HTTP. No contiene datos de negocio y se excluye de la restauración para evitar colisiones de claves antiguas.',
+          INTERNAL_SYSTEM_TABLE_REASONS[internalTable] ||
+          'Tabla interna del sistema excluida de las copias ordinarias de negocio.',
         presentInDatabase: present,
         rowCount,
       });
@@ -609,7 +641,34 @@ export function inspectBackupPayload(payload: unknown): BackupInspectionResult {
       }
     }
 
-    // Verify all mandatory business tables
+    // Determine whether this v2.0 backup includes Fase E1 email preferences (29 tables)
+    // or is a pre-E1 v2.0 backup covering the original 28 business tables.
+    const hasEmailPrefsInTables = Object.prototype.hasOwnProperty.call(
+      tablesObj,
+      EMAIL_PREFERENCES_BUSINESS_TABLE
+    );
+    const hasEmailPrefsInInventory = Object.prototype.hasOwnProperty.call(
+      invTablesObj,
+      EMAIL_PREFERENCES_BUSINESS_TABLE
+    );
+    const declaresCurrentTableCount =
+      (isPlainObject(payload.inventory) &&
+        payload.inventory.totalTables === CONTALAB_BUSINESS_TABLES_ORDERED.length) ||
+      (isPlainObject(payload.integrity) &&
+        payload.integrity.tableCount === CONTALAB_BUSINESS_TABLES_ORDERED.length);
+    const includesEmailPrefsTable =
+      hasEmailPrefsInTables || hasEmailPrefsInInventory || declaresCurrentTableCount;
+    const expectedTablesForThisBackup = includesEmailPrefsTable
+      ? CONTALAB_BUSINESS_TABLES_ORDERED
+      : ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED;
+
+    if (!includesEmailPrefsTable) {
+      warnings.push(
+        `Copia v2.0 anterior a la Fase E1: no incluye la tabla "${EMAIL_PREFERENCES_BUSINESS_TABLE}". Se verifican las ${ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED.length} tablas originales y, al restaurar, se conservarán las preferencias de email existentes en PostgreSQL.`
+      );
+    }
+
+    // Verify all mandatory business tables for this v2.0 schema generation
     const missingInTables: string[] = [];
     const missingInInventory: string[] = [];
     const tableSummaries: BackupInspectionTableSummary[] = [];
@@ -617,7 +676,7 @@ export function inspectBackupPayload(payload: unknown): BackupInspectionResult {
     const tableCounts: Record<string, number> = {};
     let totalRows = 0;
 
-    for (const tableName of CONTALAB_BUSINESS_TABLES_ORDERED) {
+    for (const tableName of expectedTablesForThisBackup) {
       const rows = tablesObj[tableName];
       const invEntry = invTablesObj[tableName];
 
@@ -676,8 +735,8 @@ export function inspectBackupPayload(payload: unknown): BackupInspectionResult {
 
     let integrityVerified = false;
     if (errors.length === 0 && isPlainObject(payload.inventory) && isPlainObject(payload.integrity)) {
-      if (payload.inventory.totalTables !== CONTALAB_BUSINESS_TABLES_ORDERED.length) {
-        errors.push(`totalTables en inventario (${String(payload.inventory.totalTables)}) no coincide con ${CONTALAB_BUSINESS_TABLES_ORDERED.length}.`);
+      if (payload.inventory.totalTables !== expectedTablesForThisBackup.length) {
+        errors.push(`totalTables en inventario (${String(payload.inventory.totalTables)}) no coincide con ${expectedTablesForThisBackup.length}.`);
       }
       if (payload.inventory.totalRows !== totalRows) {
         errors.push(`totalRows en inventario (${String(payload.inventory.totalRows)}) no coincide con la suma real (${totalRows}).`);
@@ -685,8 +744,8 @@ export function inspectBackupPayload(payload: unknown): BackupInspectionResult {
       if (payload.integrity.algorithm !== 'sha256') {
         errors.push(`Algoritmo de integridad no soportado: "${String(payload.integrity.algorithm)}".`);
       }
-      if (payload.integrity.tableCount !== CONTALAB_BUSINESS_TABLES_ORDERED.length) {
-        errors.push(`integrity.tableCount (${String(payload.integrity.tableCount)}) no coincide con ${CONTALAB_BUSINESS_TABLES_ORDERED.length}.`);
+      if (payload.integrity.tableCount !== expectedTablesForThisBackup.length) {
+        errors.push(`integrity.tableCount (${String(payload.integrity.tableCount)}) no coincide con ${expectedTablesForThisBackup.length}.`);
       }
       if (payload.integrity.totalRows !== totalRows) {
         errors.push(`integrity.totalRows (${String(payload.integrity.totalRows)}) no coincide con ${totalRows}.`);
@@ -703,10 +762,11 @@ export function inspectBackupPayload(payload: unknown): BackupInspectionResult {
           backupFormat: String(payload.backupFormat),
           exportedAt: String(payload.exportedAt),
           applicationName: String(payload.application?.name || ''),
-          totalTables: CONTALAB_BUSINESS_TABLES_ORDERED.length,
+          totalTables: expectedTablesForThisBackup.length,
           totalRows,
           tablesSha256: expectedTablesSha,
           tableCounts,
+          expectedTableOrder: expectedTablesForThisBackup,
         })
       );
       if (payload.integrity.manifestSha256 !== expectedManifestSha) {
@@ -946,7 +1006,15 @@ export async function restoreFullSupabaseBackup(
       (tablesRes.rows || []).map((r: any) => String(r.table_name))
     );
 
-    const missingDbTables = CONTALAB_BUSINESS_TABLES_ORDERED.filter(
+    const backupIncludesEmailPrefs =
+      inspection.format === 'v2_supabase_full' &&
+      inspection.tableSummaries.some((t) => t.tableName === EMAIL_PREFERENCES_BUSINESS_TABLE);
+
+    const targetBusinessTables = backupIncludesEmailPrefs
+      ? CONTALAB_BUSINESS_TABLES_ORDERED
+      : ORIGINAL_CONTALAB_BUSINESS_TABLES_ORDERED;
+
+    const missingDbTables = targetBusinessTables.filter(
       (t) => !existingPublicTables.has(t)
     );
     if (missingDbTables.length > 0) {
@@ -992,7 +1060,7 @@ export async function restoreFullSupabaseBackup(
       parent: String(r.parent_table),
     }));
 
-    const insertOrder = topologicalSortTables(CONTALAB_BUSINESS_TABLES_ORDERED, fkEdges);
+    const insertOrder = topologicalSortTables(targetBusinessTables, fkEdges);
     const deleteOrder = [...insertOrder].reverse();
 
     if (inspection.format === 'v2_supabase_full') {
@@ -1021,12 +1089,17 @@ export async function restoreFullSupabaseBackup(
         }
       }
 
-      // Atomic purge in reverse dependency order (child-first)
+      // Atomic purge in reverse dependency order (child-first).
+      // When restoring a pre-E1 28-table backup, targetBusinessTables/deleteOrder omits
+      // preferencias_notificacion_email so existing email preferences are preserved intact.
       for (const tableName of deleteOrder) {
         await client.query(`DELETE FROM ${quoteIdent(tableName)}`);
       }
       for (const internalTable of INTERNAL_SYSTEM_TABLES) {
-        if (existingPublicTables.has(internalTable)) {
+        if (
+          INTERNAL_SYSTEM_TABLES_CLEARED_ON_RESTORE.has(internalTable) &&
+          existingPublicTables.has(internalTable)
+        ) {
           await client.query(`DELETE FROM ${quoteIdent(internalTable)}`);
         }
       }
@@ -1071,14 +1144,18 @@ export async function restoreFullSupabaseBackup(
       };
     }
 
-    // Legacy v1 partial backup restoration (explicitly warns about limitations, never invents records)
+    // Legacy v1 partial backup restoration (explicitly warns about limitations, never invents records).
+    // Preserves preferencias_notificacion_email as it did not exist in v1 backups.
     const legacy = payload as Record<string, any>;
 
     for (const tableName of deleteOrder) {
       await client.query(`DELETE FROM ${quoteIdent(tableName)}`);
     }
     for (const internalTable of INTERNAL_SYSTEM_TABLES) {
-      if (existingPublicTables.has(internalTable)) {
+      if (
+        INTERNAL_SYSTEM_TABLES_CLEARED_ON_RESTORE.has(internalTable) &&
+        existingPublicTables.has(internalTable)
+      ) {
         await client.query(`DELETE FROM ${quoteIdent(internalTable)}`);
       }
     }

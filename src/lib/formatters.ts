@@ -170,3 +170,40 @@ export function cleanSpanishTitle(str: string | null | undefined): string {
     .replace(/3 Turnos/gi, '3 turnos');
 }
 
+export function extractPromissoryDueDateStr(dueDate?: string | null): string | null {
+  if (!dueDate || typeof dueDate !== 'string') return null;
+  const trimmed = dueDate.trim();
+  const isoMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoMatch) return isoMatch[1];
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString().slice(0, 10);
+}
+
+export function getMadridCalendarDateStr(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Madrid',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+export function isPromissoryNoteDueOrPast(dueDate?: string | null, referenceDate: Date = new Date()): boolean {
+  const dueStr = extractPromissoryDueDateStr(dueDate);
+  if (!dueStr) return false;
+  const todayMadridStr = getMadridCalendarDateStr(referenceDate);
+  return todayMadridStr >= dueStr;
+}
+
+export function formatPromissoryDueDateDisplay(dueDate?: string | null): string {
+  const dueStr = extractPromissoryDueDateStr(dueDate);
+  if (!dueStr) return 'fecha no especificada';
+  return new Date(`${dueStr}T12:00:00Z`).toLocaleDateString('es-ES', { timeZone: 'Europe/Madrid' });
+}
+
+

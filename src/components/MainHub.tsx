@@ -7,10 +7,11 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, PropertyAcquisition, HiredEmployee, ElectricityContract, PurchasedVehicle } from '../types.js';
 import { 
   Landmark, Building2, Briefcase, ArrowRight, LogOut, ShieldCheck, Sparkles, 
-  Wrench, Users, KeyRound, GripVertical, RotateCcw, Zap, PhoneCall, ShoppingBag, Truck, Package, Lock, MessageSquare, Scale, Store, RefreshCw, Database
+  Wrench, Users, KeyRound, GripVertical, RotateCcw, Zap, PhoneCall, ShoppingBag, Truck, Package, Lock, MessageSquare, Scale, Store, RefreshCw, Database, Mail
 } from 'lucide-react';
 import Footer from './Footer.js';
 import { ChangePasswordModal } from './ChangePasswordModal.js';
+import { EmailNotificationsModal } from './EmailNotificationsModal.js';
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
@@ -46,6 +47,7 @@ type ModuleType = 'bank' | 'company' | 'real_estate' | 'machinery' | 'jobs' | 'e
 export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, marketGate = null }: MainHubProps) {
   const isTeacher = currentUser.role === 'teacher';
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
+  const [isEmailNotifModalOpen, setIsEmailNotifModalOpen] = useState(false);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState<number>(0);
   const [unreadCourtCount, setUnreadCourtCount] = useState<number>(0);
   const [isRefreshingNotifications, setIsRefreshingNotifications] = useState<boolean>(false);
@@ -761,6 +763,12 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
         currentUser={currentUser}
       />
 
+      <EmailNotificationsModal
+        isOpen={isEmailNotifModalOpen}
+        onClose={() => setIsEmailNotifModalOpen(false)}
+        currentUser={currentUser}
+      />
+
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 flex flex-col justify-center">
         
@@ -801,6 +809,16 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
             >
               <RefreshCw className={`w-3.5 h-3.5 text-amber-600 ${isRefreshingNotifications ? 'animate-spin' : ''}`} />
               <span>{isRefreshingNotifications ? 'Actualizando...' : 'Actualizar notificaciones'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsEmailNotifModalOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-slate-700 hover:text-slate-900 hover:bg-slate-50 text-xs font-semibold shadow-xs transition cursor-pointer"
+              title="Configurar notificaciones por correo electrónico para mensajes directos"
+            >
+              <Mail className="w-3.5 h-3.5 text-amber-600" />
+              <span>Notificaciones por correo electrónico</span>
             </button>
 
             <button
