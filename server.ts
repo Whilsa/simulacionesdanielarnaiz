@@ -1517,19 +1517,21 @@ async function syncAccountToSupabase(id: string, alumno: string, saldo: number, 
   }
 }
 
-async function syncCompanyProfileToSupabase(profile: CompanyProfile) {
-  if (!dbPool) return;
+async function syncCompanyProfileToSupabase(profile: CompanyProfile, client?: pg.PoolClient) {
+  if (!dbPool && !client) return;
   try {
-    await safeDbQuery(
+    const updatedAtDate = parseSafeDate(profile.updatedAt);
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    const res = await runner(
       `INSERT INTO perfiles_empresa (id, student_id, company_name, description, logo_url, level, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
-       ON CONFLICT (id) DO UPDATE SET
-         student_id = EXCLUDED.student_id,
+       ON CONFLICT (student_id) DO UPDATE SET
          company_name = EXCLUDED.company_name,
          description = EXCLUDED.description,
          logo_url = EXCLUDED.logo_url,
          level = EXCLUDED.level,
-         updated_at = EXCLUDED.updated_at`,
+         updated_at = EXCLUDED.updated_at
+       RETURNING id`,
       [
         profile.id,
         profile.studentId,
@@ -1537,23 +1539,41 @@ async function syncCompanyProfileToSupabase(profile: CompanyProfile) {
         profile.description || '',
         profile.logoUrl || '',
         profile.level || 1,
-        profile.updatedAt || new Date().toISOString()
+        updatedAtDate
       ]
     );
+    if (res?.rows?.[0]?.id) {
+      profile.id = String(res.rows[0].id);
+    }
   } catch (e) {
-    console.error('[Supabase DB] Error syncing company profile to Supabase:', e);
+    console.error('[Supabase DB] Error syncing company profile to Supabase:', {
+      id: profile && typeof profile === 'object' ? profile.id : undefined,
+      studentId: profile && typeof profile === 'object' ? profile.studentId : undefined,
+      error: sanitizeDbErrorMessage(e)
+    });
+    throw e;
   }
 }
 
-async function deleteCompanyProfileFromSupabase(studentId: string) {
-  if (!dbPool) return;
+async function deleteCompanyProfileFromSupabase(studentId: string, client?: pg.PoolClient): Promise<boolean> {
+  if (!dbPool && !client) return false;
   try {
-    await safeDbQuery(
+    if (typeof studentId !== 'string' || !studentId.trim()) {
+      throw new Error('studentId es requerido para eliminar el perfil de empresa');
+    }
+    const normalizedId = studentId.trim();
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    const res = await runner(
       `DELETE FROM perfiles_empresa WHERE student_id = $1 OR id = $1 OR id = $2`,
-      [studentId, `profile-${studentId}`]
+      [normalizedId, `profile-${normalizedId}`]
     );
+    return (res?.rowCount || 0) > 0;
   } catch (e) {
-    console.error('[Supabase DB] Error deleting company profile from Supabase:', e);
+    console.error('[Supabase DB] Error deleting company profile from Supabase:', {
+      studentId: typeof studentId === 'string' ? studentId : undefined,
+      error: sanitizeDbErrorMessage(e)
+    });
+    throw e;
   }
 }
 
@@ -1637,10 +1657,11 @@ async function syncMovimientoToSupabase(
   }
 }
 
-async function syncPropertyToSupabase(prop: PropertyListing) {
-  if (!dbPool) return;
+async function syncPropertyToSupabase(prop: PropertyListing, client?: pg.PoolClient) {
+  if (!dbPool && !client) return;
   try {
-    await safeDbQuery(
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    await runner(
       `INSERT INTO inmuebles (id, titulo, tipo, operacion, superficie_m2, precio, precio_m2, porcentaje_suelo, comunidad, municipio, direccion, imagen_url, estado, propietario_id, propietario_nombre, config_pago_aplazado)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        ON CONFLICT (id) DO UPDATE SET 
@@ -1673,10 +1694,11 @@ async function syncPropertyToSupabase(prop: PropertyListing) {
   }
 }
 
-async function deletePropertyFromSupabase(id: string) {
-  if (!dbPool) return;
+async function deletePropertyFromSupabase(id: string, client?: pg.PoolClient) {
+  if (!dbPool && !client) return;
   try {
-    await safeDbQuery('DELETE FROM inmuebles WHERE id = $1 OR id = $2', [String(id), isNaN(Number(id)) ? -1 : Number(id)]);
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    await runner('DELETE FROM inmuebles WHERE id = $1', [String(id)]);
   } catch (e) {
     console.error('[Supabase DB] Error deleting property from Supabase:', e);
     throw e;
@@ -2089,25 +2111,26 @@ async function syncMachineryToSupabase(mac: MachineryAcquisition, client?: pg.Po
   }
 }
 
-async function syncJobListingToSupabase(job: JobListing) {
-  if (!dbPool) return;
+async function syncJobListingToSupabase(job: JobListing, client?: pg.PoolClient) {
+  if (!dbPool && !client) return;
   try {
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
     if (job.status !== 'disponible') {
-      await safeDbQuery('DELETE FROM ofertas_empleo WHERE id = $1 OR nombre_empleado = $2', [job.id, job.employeeName]);
+      await runner('DELETE FROM ofertas_empleo WHERE id = $1 OR nombre_empleado = $2', [job.id, job.employeeName]);
       return;
     }
     // Check if already hired in empleados_contratados
-    const checkHired = await safeDbQuery(
+    const checkHired = await runner(
       'SELECT id FROM empleados_contratados WHERE oferta_id = $1 OR nombre_empleado = $2 LIMIT 1',
       [job.id, job.employeeName]
     );
     if (checkHired && checkHired.rows && checkHired.rows.length > 0) {
-      await safeDbQuery('DELETE FROM ofertas_empleo WHERE id = $1 OR nombre_empleado = $2', [job.id, job.employeeName]);
+      await runner('DELETE FROM ofertas_empleo WHERE id = $1 OR nombre_empleado = $2', [job.id, job.employeeName]);
       return;
     }
 
     const roleVal = job.role || (job.title && (job.title.toLowerCase().includes('mozo') || job.title.toLowerCase().includes('almacen') || job.title.toLowerCase().includes('almacén')) ? 'mozo_almacen' : job.title && job.title.toLowerCase().includes('camionero') ? 'camionero' : job.title && job.title.toLowerCase().includes('carretillero') ? 'carretillero' : 'operario');
-    await safeDbQuery(
+    await runner(
       `INSERT INTO ofertas_empleo (id, titulo, puesto, nombre_empleado, genero, sueldo_bruto_mensual, edad, estado, alumno_id, alumno_nombre, fecha_contratacion, avatar_url)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        ON CONFLICT (id) DO UPDATE SET
@@ -2231,48 +2254,17 @@ function mapHiredEmployeeRow(row: any): HiredEmployee {
 }
 
 async function syncEmployeesFromSupabase(db?: DatabaseSchema): Promise<HiredEmployee[]> {
-  const currentDb = db || readDb();
-  if (!dbPool) return currentDb.hiredEmployees || [];
-  try {
-    const resEmp = await safeDbQuery('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC');
-    if (resEmp && resEmp.rows) {
-      if (resEmp.rows.length === 0) {
-        currentDb.hiredEmployees = [];
-      } else {
-        const localMap = new Map((currentDb.hiredEmployees || []).map(e => [e.id, e]));
-        currentDb.hiredEmployees = resEmp.rows.map(row => {
-          const mapped = mapHiredEmployeeRow(row);
-          const local = localMap.get(mapped.id);
-          if (local && mapped.status !== 'despedido') {
-            // If local has assigned machinery/vehicle/warehouse and Supabase hasn't caught up, keep local and persist to PG
-            if (local.assignedMachineryId && !mapped.assignedMachineryId) {
-              mapped.assignedMachineryId = local.assignedMachineryId;
-              mapped.assignedMachineryTitle = local.assignedMachineryTitle;
-              mapped.shift = local.shift || 1;
-              safeDbQuery(
-                `UPDATE empleados_contratados 
-                 SET maquinaria_asignada_id = $1, maquinaria_asignada_titulo = $2, turno = $3 
-                 WHERE id = $4`,
-                [local.assignedMachineryId, local.assignedMachineryTitle || null, local.shift || 1, local.id]
-              ).catch(e => console.warn('[syncEmployeesFromSupabase] Error backfilling assignment to PG:', e));
-            }
-            if (local.assignedVehicleId && !mapped.assignedVehicleId) {
-              mapped.assignedVehicleId = local.assignedVehicleId;
-              mapped.assignedVehicleTitle = local.assignedVehicleTitle;
-            }
-            if (local.assignedWarehouseIndex !== undefined && mapped.assignedWarehouseIndex === undefined) {
-              mapped.assignedWarehouseIndex = local.assignedWarehouseIndex;
-            }
-          }
-          return mapped;
-        });
-      }
-      currentDb.isSeed = false;
-    }
-  } catch (e) {
-    console.warn('[Supabase Real-Time Sync Warning for Hired Employees]:', e);
+  if (!dbPool) {
+    const localDb = db || readDb();
+    return localDb.hiredEmployees || [];
   }
-  return currentDb.hiredEmployees || [];
+  const resEmp = await safeDbQuery('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC');
+  const mappedRows = (resEmp?.rows || []).map(mapHiredEmployeeRow);
+  if (db) {
+    db.hiredEmployees = mappedRows;
+    db.isSeed = false;
+  }
+  return mappedRows;
 }
 
 function mapJobListingRow(row: any): JobListing {
@@ -2575,6 +2567,9 @@ async function syncTaxObligationToSupabase(to: TaxObligation) {
       `INSERT INTO obligaciones_fiscales (id, alumno_id, alumno_nombre, tipo, concepto, importe, fecha_vencimiento, estado, fecha_pago, nomina_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (id) DO UPDATE SET
+         concepto = EXCLUDED.concepto,
+         importe = EXCLUDED.importe,
+         fecha_vencimiento = EXCLUDED.fecha_vencimiento,
          estado = EXCLUDED.estado,
          fecha_pago = EXCLUDED.fecha_pago`,
       [to.id, to.studentId, to.studentName, to.type, to.concept, to.amount, to.dueDate, to.status, to.paidDate || null, to.payrollRecordId || null]
@@ -2650,8 +2645,8 @@ async function syncElectricityBillToSupabase(bill: ElectricityBill, client?: pg.
         bill.cupsCode || '',
         bill.periodMonth,
         bill.periodYear,
-        bill.startDate,
-        bill.endDate,
+        parseNullableSafeDate(bill.startDate),
+        parseNullableSafeDate(bill.endDate),
         bill.daysCount,
         bill.contractedPowerKw,
         bill.pricePerKwDay,
@@ -2674,6 +2669,7 @@ async function syncElectricityBillToSupabase(bill: ElectricityBill, client?: pg.
     );
   } catch (e) {
     console.error('[Supabase DB] Error syncing electricity bill to Supabase:', e);
+    throw e;
   }
 }
 
@@ -2798,7 +2794,11 @@ async function syncTelecomInvoiceToSupabase(invoice: TelecomInvoice, client?: pg
       ]
     );
   } catch (e) {
-    console.error('[Supabase DB] Error syncing telecom invoice to Supabase:', e);
+    console.error(
+      `[Supabase DB] Error syncing telecom invoice ${invoice?.invoiceNumber || ''} (${invoice?.id || 'sin-id'}, contrato ${invoice?.contractId || ''}, alumno ${invoice?.studentId || ''}, periodo ${invoice?.periodMonth || ''}/${invoice?.periodYear || ''}) to Supabase:`,
+      e
+    );
+    throw e;
   }
 }
 
@@ -2890,9 +2890,9 @@ async function syncRawMaterialAnnouncementToSupabase(ann: RawMaterialAnnouncemen
         ann.materialType,
         ann.title,
         ann.presentation || 'Pallet',
-        ann.unitWeightKg || 1000,
+        (ann.unitWeightKg !== undefined && ann.unitWeightKg !== null) ? ann.unitWeightKg : 1000,
         ann.isPallet !== undefined ? ann.isPallet : true,
-        ann.pricePerUnit || 0,
+        (ann.pricePerUnit !== undefined && ann.pricePerUnit !== null) ? ann.pricePerUnit : 0,
         ann.description || '',
         parseSafeDate(ann.updatedAt),
         durDays,
@@ -2910,7 +2910,13 @@ async function syncRawMaterialAnnouncementToSupabase(ann: RawMaterialAnnouncemen
       ]
     );
   } catch (e) {
-    console.error('[Supabase DB] Error syncing raw material announcement to Supabase:', e);
+    console.error('[Supabase DB] Error syncing raw material announcement to Supabase:', {
+      id: ann?.id,
+      title: ann?.title,
+      sellerId: ann?.sellerId,
+      error: sanitizeDbErrorMessage(e)
+    });
+    throw e;
   }
 }
 
@@ -2949,7 +2955,7 @@ function parseRawMaterialAnnouncementRow(row: any): RawMaterialAnnouncement {
     materialType: String(row.material_type) as any,
     title: String(row.title),
     presentation: String(row.presentation || 'Pallet'),
-    unitWeightKg: Number(row.unit_weight_kg || 1000),
+    unitWeightKg: (row.unit_weight_kg !== undefined && row.unit_weight_kg !== null) ? Number(row.unit_weight_kg) : 1000,
     isPallet: Boolean(row.is_pallet),
     pricePerUnit: Number(row.price_per_unit || 0),
     description: String(row.description || ''),
@@ -2969,13 +2975,14 @@ function parseRawMaterialAnnouncementRow(row: any): RawMaterialAnnouncement {
   };
 }
 
-async function syncMarketMessageToSupabase(msg: MarketMessage) {
-  if (!dbPool) return;
+async function syncMarketMessageToSupabase(msg: MarketMessage, client?: pg.PoolClient) {
+  if (!dbPool && !client) return;
   try {
     const dataJson = msg.promissoryNoteData
       ? JSON.stringify(msg.promissoryNoteData)
       : (msg.invoiceData ? JSON.stringify(msg.invoiceData) : null);
-    await safeDbQuery(
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    await runner(
       `INSERT INTO market_messages (id, chat_id, sender_id, sender_name, recipient_id, recipient_name, content, timestamp, read, type, invoice_data)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT (id) DO UPDATE SET
@@ -3165,169 +3172,6 @@ async function runInBatches<T>(items: T[], batchSize: number, fn: (item: T) => P
   }
 }
 
-async function syncAccountsBulkToSupabase(users: User[]) {
-  const students = (users || []).filter(u => u.role === 'student');
-  await runInBatches(students, 4, u => 
-    syncAccountToSupabase(u.id, u.name, u.balance, u.username, u.password, u.accountNumber, u.role, u.level || 1)
-  );
-}
-
-async function syncMovimientosBulkToSupabase(transfers: Transfer[]) {
-  await runInBatches(transfers || [], 4, async tx => {
-    await syncMovimientoToSupabase(tx.id + '-out', tx.senderId, 'TRANSFER_OUT', tx.amount, tx.timestamp, tx.concept, tx);
-    await syncMovimientoToSupabase(tx.id + '-in', tx.receiverId, 'TRANSFER_IN', tx.amount, tx.timestamp, tx.concept, tx);
-  });
-}
-
-async function syncMachineryBulkToSupabase(machineries: MachineryAcquisition[]) {
-  await runInBatches(machineries || [], 4, mac => syncMachineryToSupabase(mac));
-}
-
-async function syncVehiclesBulkToSupabase(vehicles: PurchasedVehicle[]) {
-  await runInBatches(vehicles || [], 4, veh => syncVehicleToSupabase(veh));
-}
-
-async function syncHiredEmployeesBulkToSupabase(employees: HiredEmployee[]) {
-  await runInBatches(employees || [], 4, emp => syncHiredEmployeeToSupabase(emp));
-}
-
-async function syncRawMaterialOrdersBulkToSupabase(orders: RawMaterialOrder[]) {
-  await runInBatches(orders || [], 4, ord => syncRawMaterialOrderToSupabase(ord));
-}
-
-async function syncRawMaterialAnnouncementsBulkToSupabase(announcements: RawMaterialAnnouncement[]) {
-  await runInBatches(announcements || [], 4, ann => syncRawMaterialAnnouncementToSupabase(ann));
-}
-
-async function syncNotificationsBulkToSupabase(notifications: AppNotification[]) {
-  await runInBatches(notifications || [], 4, notif => syncNotificationToSupabase(notif));
-}
-
-let syncAllTimer: NodeJS.Timeout | null = null;
-let isSyncingAll = false;
-let syncAllPending = false;
-
-function scheduleDebouncedSyncAll(db?: DatabaseSchema) {
-  if (syncAllTimer) {
-    clearTimeout(syncAllTimer);
-  }
-  syncAllTimer = setTimeout(async () => {
-    syncAllTimer = null;
-    if (isSyncingAll) {
-      syncAllPending = true;
-      return;
-    }
-    isSyncingAll = true;
-    try {
-      const currentDb = db || readDb();
-      await syncAllToSupabase(currentDb);
-    } catch (err) {
-      console.error('[Debounced Supabase Sync Error]:', err);
-    } finally {
-      isSyncingAll = false;
-      if (syncAllPending) {
-        syncAllPending = false;
-        scheduleDebouncedSyncAll();
-      }
-    }
-  }, 3000);
-}
-
-async function syncAllToSupabase(db: DatabaseSchema) {
-  if (!dbPool) return;
-  try {
-    const studentUsers = (db.users || []).filter(u => u.role === 'student');
-    await runInBatches(studentUsers, 4, u => 
-      syncAccountToSupabase(u.id, u.name, u.balance, u.username, u.password, u.accountNumber, u.role, u.level || 1)
-    );
-
-    await runInBatches(db.transfers || [], 4, async tx => {
-      await syncMovimientoToSupabase(tx.id + '-out', tx.senderId, 'TRANSFER_OUT', tx.amount, tx.timestamp, tx.concept, tx);
-      await syncMovimientoToSupabase(tx.id + '-in', tx.receiverId, 'TRANSFER_IN', tx.amount, tx.timestamp, tx.concept, tx);
-    });
-
-    if (db.properties) {
-      await runInBatches(db.properties, 4, prop => syncPropertyToSupabase(prop));
-    }
-    if (db.acquisitions) {
-      await runInBatches(db.acquisitions, 4, acq => syncAcquisitionToSupabase(acq));
-    }
-    if (db.paymentObligations) {
-      await runInBatches(db.paymentObligations, 4, ob => syncObligationToSupabase(ob));
-    }
-    if (db.loans) {
-      await runInBatches(db.loans, 4, loan => syncLoanToSupabase(loan));
-    }
-    if (db.machineryAcquisitions) {
-      await runInBatches(db.machineryAcquisitions, 4, mac => syncMachineryToSupabase(mac));
-    }
-    if (db.jobListings) {
-      await runInBatches(db.jobListings, 4, job => syncJobListingToSupabase(job));
-    }
-    if (db.hiredEmployees) {
-      await runInBatches(db.hiredEmployees, 4, emp => syncHiredEmployeeToSupabase(emp));
-    }
-    if (db.payrollRecords) {
-      await runInBatches(db.payrollRecords, 4, pr => syncPayrollRecordToSupabase(pr));
-    }
-    if (db.taxObligations) {
-      await runInBatches(db.taxObligations, 4, tax => syncTaxObligationToSupabase(tax));
-    }
-    if (db.electricityContracts) {
-      await runInBatches(db.electricityContracts, 4, c => syncElectricityContractToSupabase(c));
-    }
-    if (db.electricityBills) {
-      await runInBatches(db.electricityBills, 4, b => syncElectricityBillToSupabase(b));
-    }
-    if (db.naveFloorPlans) {
-      await runInBatches(db.naveFloorPlans, 4, fp => syncFloorPlanToSupabase(fp));
-    }
-    if (db.telecomContracts) {
-      await runInBatches(db.telecomContracts, 4, tc => syncTelecomContractToSupabase(tc));
-    }
-    if (db.telecomInvoices) {
-      await runInBatches(db.telecomInvoices, 4, ti => syncTelecomInvoiceToSupabase(ti));
-    }
-    if (db.officeOrders) {
-      await runInBatches(db.officeOrders, 4, oo => syncOfficeOrderToSupabase(oo));
-    }
-    if (db.purchasedVehicles) {
-      await runInBatches(db.purchasedVehicles, 4, veh => syncVehicleToSupabase(veh));
-    }
-    if (db.rawMaterialInventories) {
-      await runInBatches(db.rawMaterialInventories, 4, inv => {
-        const student = (db.users || []).find(u => u.id === inv.studentId);
-        return syncInventoryToSupabase(inv, student?.name);
-      });
-    }
-    if (db.rawMaterialOrders) {
-      await runInBatches(db.rawMaterialOrders, 4, ord => syncRawMaterialOrderToSupabase(ord));
-    }
-    if (db.rawMaterialAnnouncements) {
-      await runInBatches(db.rawMaterialAnnouncements, 4, ann => syncRawMaterialAnnouncementToSupabase(ann));
-    }
-    if (db.companyProfiles) {
-      await runInBatches(db.companyProfiles, 4, cp => syncCompanyProfileToSupabase(cp));
-    }
-    if (db.marketContacts) {
-      await runInBatches(db.marketContacts, 4, mc => syncMarketContactToSupabase(mc));
-    }
-    if (db.marketMessages) {
-      await runInBatches(db.marketMessages, 4, msg => syncMarketMessageToSupabase(msg));
-    }
-    if (db.courtLawsuits) {
-      await runInBatches(db.courtLawsuits, 4, lawsuit => syncCourtLawsuitToSupabase(lawsuit));
-    }
-    // G1-E1: No reintroducir ni sobrescribir "notificaciones" en PostgreSQL desde db.notifications de db.json
-    // (las notificaciones operan directamente contra PostgreSQL y db.notifications puede estar vacío u obsoleto).
-    if (db.notifications && db.notifications.length > 0) {
-      console.warn(`[Supabase Sync Guard G1-E1] Omitiendo ${db.notifications.length} notificaciones de db.json en syncAllToSupabase(); PostgreSQL es la fuente de verdad.`);
-    }
-  } catch (e) {
-    console.error('[Supabase DB] Error in full Supabase sync:', e);
-  }
-}
-
 // Restore data from Supabase into application state (Supabase as source of truth)
 async function restoreFromSupabase(): Promise<{ restoredUsers: number; restoredMovements: number }> {
   if (!dbPool) {
@@ -3360,33 +3204,27 @@ async function restoreFromSupabase(): Promise<{ restoredUsers: number; restoredM
     }
 
     console.log(`[Supabase Restore] Found ${resCuentas.rows.length} accounts in Supabase. Reading consistent REPEATABLE READ snapshot...`);
-    const resMov = await queryInSnapshot('SELECT * FROM movimientos ORDER BY fecha DESC');
-    const resInm = await queryInSnapshot('SELECT * FROM inmuebles ORDER BY fecha_creacion DESC');
-    const resAcq = await queryInSnapshot('SELECT * FROM adquisiciones ORDER BY fecha_compra DESC');
-    const resObl = await queryInSnapshot('SELECT * FROM obligaciones_pago ORDER BY fecha_vencimiento ASC');
-    const resRentalInvoices = await queryInSnapshot('SELECT * FROM facturas_alquiler ORDER BY fecha_emision DESC');
-    const resLoans = await queryInSnapshot('SELECT * FROM prestamos ORDER BY fecha_creacion DESC');
-    const resMachinery = await queryInSnapshot('SELECT * FROM maquinaria_adquisiciones ORDER BY fecha_compra DESC');
-    const resJobs = await queryInSnapshot('SELECT * FROM ofertas_empleo ORDER BY fecha_creacion DESC');
-    const resEmployees = await queryInSnapshot('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC');
-    const resPayrolls = await queryInSnapshot('SELECT * FROM registros_nomina ORDER BY fecha_nomina DESC');
-    const resTaxes = await queryInSnapshot('SELECT * FROM obligaciones_fiscales ORDER BY fecha_vencimiento ASC');
-    const resContracts = await queryInSnapshot('SELECT * FROM contratos_electricos ORDER BY fecha_contrato DESC');
-    const resElecBills = await queryInSnapshot('SELECT * FROM facturas_electricidad ORDER BY fecha_vencimiento ASC');
-    const resFloorPlans = await queryInSnapshot('SELECT * FROM planos_distribucion_naves ORDER BY fecha_actualizacion DESC');
-    const resTelContracts = await queryInSnapshot('SELECT * FROM contratos_telecom ORDER BY fecha_contrato DESC');
-    const resTelInvoices = await queryInSnapshot('SELECT * FROM facturas_telecom ORDER BY fecha_emision DESC');
-    const resOfficeOrders = await queryInSnapshot('SELECT * FROM pedidos_oficina ORDER BY fecha_compra DESC');
-    const resVehicles = await queryInSnapshot('SELECT * FROM vehiculos_comprados ORDER BY fecha_compra DESC');
-    const resRawInventories = await queryInSnapshot('SELECT * FROM materias_primas_inventario');
-    const resRawOrders = await queryInSnapshot('SELECT * FROM materias_primas_pedidos ORDER BY fecha_pedido DESC');
-    const resRawAnnouncements = await queryInSnapshot('SELECT * FROM anuncios_materia_prima ORDER BY updated_at DESC');
-    const resProfiles = await queryInSnapshot('SELECT * FROM perfiles_empresa ORDER BY updated_at DESC');
-    const resContacts = await queryInSnapshot('SELECT * FROM contactos_mercado ORDER BY created_at DESC');
-    const resMessages = await queryInSnapshot('SELECT * FROM market_messages ORDER BY timestamp ASC');
-    const resLawsuits = await queryInSnapshot('SELECT * FROM demandas_judiciales ORDER BY fecha_creacion DESC');
-    // G1-E1: "notificaciones" y "profesor_anuncios_destornilladores" ya operan directamente contra PostgreSQL
-    // y se excluyen de la descarga ordinaria en restoreFromSupabase() para reducir Egress.
+    // G1-E1: "notificaciones" y "profesor_anuncios_destornilladores" excluidas de descarga ordinaria.
+    // G1-F2-C-E3.1 (Grupo A): "demandas_judiciales", "perfiles_empresa", "market_messages", "ofertas_empleo"
+    // y "anuncios_materia_prima" operan directamente contra PostgreSQL y se excluyen de restoreFromSupabase().
+    // G1-F2-C-E3.2 (Grupo B): "materias_primas_pedidos" y "contactos_mercado" operan directamente contra
+    // PostgreSQL y se excluyen de restoreFromSupabase().
+    // G1-F2-C-E3.3.1 (Grupo C1-A): "registros_nomina", "facturas_telecom", "facturas_electricidad",
+    // "obligaciones_fiscales" y "prestamos" operan directamente contra PostgreSQL y se excluyen de restoreFromSupabase().
+    // G1-F2-C-E3.3.2 (Grupo C1-B): "facturas_alquiler" y "obligaciones_pago" operan directamente contra
+    // PostgreSQL y se excluyen conjuntamente de restoreFromSupabase().
+    // G1-F2-C-E3.3.3 (Grupo C1-C): "movimientos" opera directamente contra PostgreSQL y se excluye de restoreFromSupabase();
+    // db.transfers se inicializa vacío en caché local ordinaria y las 26 guardas post-COMMIT permanecen intactas.
+    // G1-F2-C-E3.4.1 (Grupo C2-A): "inmuebles", "planos_distribucion_naves", "contratos_telecom" y
+    // "pedidos_oficina" operan directamente contra PostgreSQL y se excluyen de restoreFromSupabase();
+    // sus colecciones locales se inicializan explícitamente vacías en caché local ordinaria.
+    // G1-F2-C-E3.4.2 (Grupo C2-B): "contratos_electricos" y "empleados_contratados" operan directamente contra
+    // PostgreSQL y se excluyen de restoreFromSupabase(); sus colecciones locales se inicializan explícitamente vacías.
+    // G1-F2-C-E3.4.3 (Grupo C2-C): "vehiculos_comprados" y "maquinaria_adquisiciones" operan directamente contra
+    // PostgreSQL y se excluyen de restoreFromSupabase(); sus colecciones locales se inicializan explícitamente vacías.
+    // G1-F2-C-E3.4.4 (Grupo C2-D): "adquisiciones" y "materias_primas_inventario" operan directamente contra
+    // PostgreSQL y se excluyen conjuntamente de restoreFromSupabase() (la migración de default_nave permanece intacta
+    // en restoreFullLocalCacheFromSupabase()); solo la proyección de 8 columnas de "cuentas" se descarga ordinariamente.
 
     await client.query('COMMIT');
     transactionOpen = false;
@@ -3447,828 +3285,41 @@ async function restoreFromSupabase(): Promise<{ restoredUsers: number; restoredM
         return true;
       });
 
-      // Reconstruct db.transfers from "movimientos"
-      const outMovs = resMov.rows.filter(r => r.tipo === 'TRANSFER_OUT');
-      const inMovs = resMov.rows.filter(r => r.tipo === 'TRANSFER_IN');
-
-      const restoredTransfers: Transfer[] = [];
-      const processedInIds = new Set<string>();
-
-      for (const outRow of outMovs) {
-        const txId = String(outRow.id).replace(/-out$/, '');
-        const sender = db.users.find(u => u.id === outRow.cuenta_id);
-        const matchingIn = inMovs.find(inRow => 
-          String(inRow.id) === txId + '-in' || 
-          (inRow.concepto === outRow.concepto && Number(inRow.importe) === Number(outRow.importe) && Math.abs(new Date(inRow.fecha).getTime() - new Date(outRow.fecha).getTime()) < 5000)
-        );
-        if (matchingIn) processedInIds.add(matchingIn.id);
-        const receiver = matchingIn ? db.users.find(u => u.id === matchingIn.cuenta_id) : undefined;
-
-        const senderId = outRow.sender_id || (sender ? sender.id : outRow.cuenta_id);
-        const senderName = outRow.sender_name || (sender ? sender.name : (outRow.cuenta_id || 'Alumno'));
-        const senderAccount = outRow.sender_account || (sender ? sender.accountNumber : 'ES000000000000000000');
-
-        const receiverId = outRow.receiver_id || (matchingIn ? (matchingIn.receiver_id || matchingIn.cuenta_id) : (receiver ? receiver.id : 'corp-1'));
-        const receiverName = outRow.receiver_name || (matchingIn ? matchingIn.receiver_name : (receiver ? receiver.name : 'Inmobiliaria / Entidad Mercantil'));
-        const receiverAccount = outRow.receiver_account || (matchingIn ? matchingIn.receiver_account : (receiver ? receiver.accountNumber : 'ES210001000299887711'));
-
-        restoredTransfers.push({
-          id: txId,
-          senderId,
-          senderName,
-          senderAccount,
-          receiverId,
-          receiverName,
-          receiverAccount,
-          amount: Number(outRow.importe),
-          concept: outRow.concepto || 'Transferencia',
-          timestamp: new Date(outRow.fecha).toISOString()
-        });
-      }
-
-      for (const inRow of inMovs) {
-        if (processedInIds.has(inRow.id)) continue;
-        const txId = String(inRow.id).replace(/-in$/, '');
-        const receiver = db.users.find(u => u.id === inRow.cuenta_id);
-        const sender = db.users.find(u => u.id === inRow.sender_id);
-
-        restoredTransfers.push({
-          id: txId,
-          senderId: inRow.sender_id || (sender ? sender.id : 'corp-banco-central'),
-          senderName: inRow.sender_name || (sender ? sender.name : 'Banco Central Hipotecario S.A.'),
-          senderAccount: inRow.sender_account || (sender ? sender.accountNumber : 'ES210001000299887700'),
-          receiverId: inRow.receiver_id || inRow.cuenta_id,
-          receiverName: inRow.receiver_name || (receiver ? receiver.name : (inRow.cuenta_id || 'Alumno')),
-          receiverAccount: inRow.receiver_account || (receiver ? receiver.accountNumber : 'ES000000000000000000'),
-          amount: Number(inRow.importe),
-          concept: inRow.concepto || 'Transferencia',
-          timestamp: new Date(inRow.fecha).toISOString()
-        });
-      }
-
-      const seenTxIds = new Set<string>();
-      const uniqueTransfers: Transfer[] = [];
-      for (const tr of restoredTransfers) {
-        if (!seenTxIds.has(tr.id)) {
-          seenTxIds.add(tr.id);
-          uniqueTransfers.push(tr);
-        }
-      }
-      uniqueTransfers.sort((a, b) => {
-        const timeA = new Date(a.timestamp || (a as any).fecha || (a as any).date || 0).getTime();
-        const timeB = new Date(b.timestamp || (b as any).fecha || (b as any).date || 0).getTime();
-        if (timeA !== timeB) {
-          return timeB - timeA;
-        }
-        return String(b.id || '').localeCompare(String(a.id || ''));
-      });
-      db.transfers = uniqueTransfers;
-
-      // Reconstruct db.properties from Supabase "inmuebles"
-      db.properties = (resInm && resInm.rows) ? resInm.rows.map(row => ({
-        id: String(row.id),
-        title: String(row.titulo),
-        type: String(row.tipo) as PropertyType,
-        operation: String(row.operacion) as OperationType,
-        surfaceM2: Number(row.superficie_m2),
-        price: Number(row.precio),
-        pricePerM2: Number(row.precio_m2),
-        ivaRate: 0.21,
-        landPercentage: Number(row.porcentaje_suelo),
-        locationScope: 'municipio',
-        community: row.comunidad || 'Comunidad de Madrid',
-        municipality: row.municipio || 'Madrid',
-        address: row.direccion || 'Calle Principal, Nº 1',
-        imageUrl: row.imagen_url || PROPERTY_IMAGES.local_comercial[0],
-        status: row.estado as ('available' | 'sold' | 'rented'),
-        ownerId: row.propietario_id || 'corp-1',
-        ownerName: row.propietario_nombre || 'Inmobiliaria Polígonos de España S.A.',
-        deferredPaymentConfig: row.config_pago_aplazado ? (typeof row.config_pago_aplazado === 'string' ? JSON.parse(row.config_pago_aplazado) : row.config_pago_aplazado) : undefined,
-        createdTimestamp: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString()
-      })) : [];
-
-      // Reconstruct db.acquisitions from Supabase "adquisiciones"
-      db.acquisitions = (resAcq && resAcq.rows) ? resAcq.rows.map(row => ({
-        id: String(row.id),
-        propertyId: String(row.inmueble_id),
-        propertyTitle: String(row.inmueble_titulo),
-        propertyType: String(row.inmueble_tipo) as PropertyType,
-        operation: String(row.operacion) as OperationType,
-        studentId: String(row.alumno_id),
-        studentName: String(row.alumno_nombre),
-        surfaceM2: Number(row.superficie_m2),
-        location: String(row.ubicacion),
-        imageUrl: String(row.imagen_url),
-        landPercentage: Number(row.porcentaje_suelo),
-        basePrice: Number(row.precio_base),
-        ivaAmount: Number(row.importe_iva),
-        totalPrice: Number(row.precio_total),
-        purchaseDate: new Date(row.fecha_compra).toISOString(),
-        paymentMethod: String(row.metodo_pago) as any,
-        monthlyRent: row.alquiler_mensual ? Number(row.alquiler_mensual) : undefined,
-        nextRentDueDate: row.proximo_pago_alquiler ? new Date(row.proximo_pago_alquiler).toISOString() : undefined,
-        downPaymentPaid: row.entrada_pagada ? Number(row.entrada_pagada) : undefined,
-        pendingBalance: row.saldo_pendiente ? Number(row.saldo_pendiente) : undefined
-      })) : [];
-
-      // Reconstruct db.rentalInvoices from Supabase "facturas_alquiler"
-      db.rentalInvoices = (resRentalInvoices && resRentalInvoices.rows)
-        ? resRentalInvoices.rows.map(mapRentalInvoiceRow)
-        : [];
-      const restoredRentalInvoiceMap = new Map<string, RentalInstallmentInvoice>();
-      for (const rInv of db.rentalInvoices) {
-        restoredRentalInvoiceMap.set(rInv.obligationId, rInv);
-      }
-
-      // Reconstruct db.paymentObligations from Supabase "obligaciones_pago" (excluding peer-to-peer promissory notes which are manual student transfers)
-      db.paymentObligations = (resObl && resObl.rows) ? resObl.rows
-        .filter(row => !String(row.adquisicion_id || '').startsWith('promissory_'))
-        .map(row => ({
-        id: String(row.id),
-        acquisitionId: String(row.adquisicion_id),
-        studentId: String(row.alumno_id),
-        studentName: String(row.alumno_nombre),
-        propertyTitle: String(row.inmueble_titulo),
-        type: String(row.tipo) as any,
-        amount: Number(row.importe),
-        dueDate: new Date(row.fecha_vencimiento).toISOString(),
-        status: String(row.estado) as ('pendiente' | 'pagado' | 'vencido'),
-        paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
-        installmentNumber: Number(row.numero_cuota || 1),
-        totalInstallments: Number(row.total_cuotas || 1),
-        penaltyInterest: row.intereses_demora !== null && row.intereses_demora !== undefined ? Number(row.intereses_demora) : undefined,
-        penaltyPaid: Boolean(row.intereses_demora_pagados),
-        rentalInvoice: restoredRentalInvoiceMap.get(String(row.id))
-      })) : [];
-
-      // Reconstruct db.loans from Supabase "prestamos"
-      db.loans = (resLoans && resLoans.rows) ? resLoans.rows.map(row => ({
-        id: String(row.id),
-        studentId: String(row.alumno_id),
-        studentName: String(row.alumno_nombre),
-        studentAccount: String(row.alumno_cuenta || ''),
-        requestedAmount: Number(row.importe_solicitado),
-        offeredAmount: Number(row.importe_ofrecido),
-        approvedAmount: row.importe_concedido ? Number(row.importe_concedido) : undefined,
-        termMonths: Number(row.plazo_meses),
-        annualInterestRate: Number(row.tipo_interes),
-        euriborRate: Number(row.euribor || 3.50),
-        spread: Number(row.diferencial || 1.00),
-        openingFee: Number(row.comision_apertura),
-        monthlyPayment: Number(row.cuota_mensual),
-        amortizationFrequency: (row.modalidad as 'monthly' | 'annual') || 'monthly',
-        installmentPayment: row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual),
-        collateral: {
-          type: String(row.garantia_tipo) as ('property' | 'private_residence'),
-          propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
-          propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
-          surfaceM2: Number(row.garantia_superficie_m2 || 0),
-          appraisalValue: Number(row.garantia_valor_tasacion)
-        },
-        status: String(row.estado) as any,
-        requiresTeacherApproval: Boolean(row.requiere_profesor),
-        teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
-        createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-        acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
-        schedule: row.tabla_amortizacion ? (typeof row.tabla_amortizacion === 'string' ? JSON.parse(row.tabla_amortizacion) : row.tabla_amortizacion) : []
-      })) : [];
-
-      // Reconstruct db.machineryAcquisitions from Supabase "maquinaria_adquisiciones"
-      db.machineryAcquisitions = (resMachinery && resMachinery.rows) ? resMachinery.rows.map(row => {
-        const equip = row.equipamiento ? (typeof row.equipamiento === 'string' ? JSON.parse(row.equipamiento) : row.equipamiento) : [];
-        return {
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          machineryId: String(row.maquinaria_id),
-          category: String(row.categoria) as any,
-          lineTitle: String(row.linea_titulo),
-          title: String(row.linea_titulo),
-          optionTitle: String(row.linea_titulo),
-          lathesCount: 1,
-          productionCapacityUnitsPerHour: Number(row.capacidad_produccion_unidades_hora || 60),
-          imageUrl: '/images/machinery/maquinaria_cnc.jpg',
-          basePrice: Number(row.precio_base),
-          financedPrice: Number(row.precio_financiado || row.precio_base),
-          deferredPrice: Number(row.precio_financiado || row.precio_base),
-          ivaAmount: Number(row.importe_iva),
-          totalPrice: Number(row.precio_total),
-          downPaymentPaid: Number(row.entrada_pagada),
-          pendingBalance: Number(row.saldo_pendiente),
-          paymentMethod: String(row.metodo_pago) as any,
-          installmentsCount: row.numero_cuotas ? Number(row.numero_cuotas) : undefined,
-          installmentCount: row.numero_cuotas ? Number(row.numero_cuotas) : undefined,
-          purchaseDate: new Date(row.fecha_compra).toISOString(),
-          assemblyDays: Number(row.dias_montaje || 5),
-          assemblyEndDate: row.fecha_fin_montaje ? new Date(row.fecha_fin_montaje).toISOString() : new Date().toISOString(),
-          assemblyFinishDate: row.fecha_fin_montaje ? new Date(row.fecha_fin_montaje).toISOString() : new Date().toISOString(),
-          status: (row.estado === 'en_montaje' || row.estado === 'montaje') ? 'en_montaje' : (row.estado === 'en_traslado' ? 'en_traslado' : (row.estado === 'pendiente_energia' ? 'pendiente_energia' : 'operativa')),
-          installedAtNaveId: String(row.nave_instalada_id),
-          installedNaveId: String(row.nave_instalada_id),
-          installationNaveId: String(row.nave_instalada_id),
-          installedAtNaveTitle: String(row.nave_instalada_titulo),
-          installedNaveTitle: String(row.nave_instalada_titulo),
-          installationNaveTitle: String(row.nave_instalada_titulo),
-          installationSurfaceM2: 300,
-          requiredStaff: Number(row.personal_requerido || 2),
-          requiredPowerKW: Number(row.potencia_kw || 35),
-          powerKw: Number(row.potencia_kw || 35),
-          equipmentList: equip,
-          equipment: equip,
-          relocationStatus: row.relocation_status ? String(row.relocation_status) as any : undefined,
-          relocationTargetNaveId: row.relocation_target_nave_id ? String(row.relocation_target_nave_id) : undefined,
-          relocationTargetNaveTitle: row.relocation_target_nave_title ? String(row.relocation_target_nave_title) : undefined,
-          relocationStartDate: row.relocation_start_date ? new Date(row.relocation_start_date).toISOString() : undefined,
-          relocationDisassemblyEndDate: row.relocation_disassembly_end_date ? new Date(row.relocation_disassembly_end_date).toISOString() : undefined,
-          relocationReassemblyEndDate: row.relocation_reassembly_end_date ? new Date(row.relocation_reassembly_end_date).toISOString() : undefined
-        };
-      }) : [];
-
-      // Reconstruct db.hiredEmployees from Supabase "empleados_contratados"
-      if (resEmployees && resEmployees.rows) {
-        db.hiredEmployees = resEmployees.rows.map(mapHiredEmployeeRow);
-      }
-
-      // Reconstruct db.jobListings from Supabase "ofertas_empleo", ensuring any hired profiles disappear
-      if (resJobs && resJobs.rows) {
-        const hiredIds = new Set((db.hiredEmployees || []).map(e => e.jobListingId));
-        const hiredNames = new Set((db.hiredEmployees || []).map(e => (e.employeeName || '').toLowerCase().trim()));
-        db.jobListings = resJobs.rows
-          .map(mapJobListingRow)
-          .filter(j => j.status === 'disponible' && !hiredIds.has(j.id) && !hiredNames.has((j.employeeName || '').toLowerCase().trim()));
-      }
-
-      // Reconstruct db.payrollRecords from Supabase "registros_nomina"
-      if (resPayrolls.rows.length > 0) {
-        db.payrollRecords = resPayrolls.rows.map((row: any) => {
-          let paidEmployeeIds: string[] | undefined = undefined;
-          if (row.paid_employee_ids) {
-            try {
-              paidEmployeeIds = Array.isArray(row.paid_employee_ids) ? row.paid_employee_ids : JSON.parse(row.paid_employee_ids);
-            } catch (e) {}
-          }
-          let employeeBreakdown: EmployeePayrollBreakdown[] | undefined = undefined;
-          if (row.detalles_empleados) {
-            try {
-              employeeBreakdown = Array.isArray(row.detalles_empleados) ? row.detalles_empleados : JSON.parse(row.detalles_empleados);
-            } catch (e) {}
-          }
-          return {
-            id: String(row.id),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre),
-            payrollDate: new Date(row.fecha_nomina).toISOString(),
-            periodMonth: Number(row.mes),
-            periodYear: Number(row.anio),
-            employeeCount: Number(row.num_empleados),
-            totalGrossSalary: Number(row.total_bruto),
-            totalEmployeeSS: Number(row.total_ss_empleado),
-            totalEmployeeIRPF: Number(row.total_irpf),
-            totalNetSalaryPaid: Number(row.total_liquido),
-            totalCompanySS: Number(row.total_ss_empresa),
-            isProportional: Boolean(row.es_proporcional),
-            status: 'paid' as const,
-            createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-            paidEmployeeIds,
-            employeeBreakdown
-          };
-        });
-      }
-
-      // Reconstruct db.taxObligations from Supabase "obligaciones_fiscales"
-      if (resTaxes.rows.length > 0) {
-        db.taxObligations = resTaxes.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          type: row.tipo as 'irpf' | 'ss_employee' | 'ss_company',
-          concept: String(row.concepto),
-          amount: Number(row.importe),
-          dueDate: new Date(row.fecha_vencimiento).toISOString(),
-          status: row.estado as 'pendiente' | 'pagado',
-          paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
-          payrollRecordId: row.nomina_id ? String(row.nomina_id) : undefined
-        }));
-      }
-
-      // Reconstruct db.electricityContracts from Supabase "contratos_electricos"
-      if (resContracts.rows.length > 0) {
-        db.electricityContracts = resContracts.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          propertyId: row.inmueble_id ? String(row.inmueble_id) : undefined,
-          propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : undefined,
-          contractedPowerKw: Number(row.potencia_contratada_kw),
-          tariffName: String(row.nombre_tarifa || 'IberLuz 3.0TD Industrial'),
-          pricePerKwDay: Number(row.precio_kw_dia || 0.11),
-          pricePerKwh: Number(row.precio_kwh || 0.14),
-          status: String(row.estado) as 'active' | 'cancelled',
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : new Date().toISOString(),
-          cupsCode: String(row.cups_code || '')
-        }));
-      }
-
-      // Reconstruct db.electricityBills from Supabase "facturas_electricidad"
-      if (resElecBills && resElecBills.rows.length > 0) {
-        db.electricityBills = resElecBills.rows.map((row: any) => {
-          const breakdown = row.desglose_inmuebles ? (typeof row.desglose_inmuebles === 'string' ? JSON.parse(row.desglose_inmuebles) : row.desglose_inmuebles) : [];
-          return {
-            id: String(row.id),
-            billNumber: String(row.numero_factura),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre || ''),
-            companyName: String(row.empresa_nombre || ''),
-            cifNif: String(row.cif_nif || ''),
-            contractId: String(row.contrato_id),
-            cupsCode: String(row.cups_code || ''),
-            periodMonth: Number(row.mes),
-            periodYear: Number(row.anio),
-            startDate: String(row.fecha_inicio || ''),
-            endDate: String(row.fecha_fin || ''),
-            daysCount: Number(row.dias_facturados || 30),
-            contractedPowerKw: Number(row.potencia_contratada_kw),
-            pricePerKwDay: Number(row.precio_kw_dia),
-            powerAmount: Number(row.importe_potencia),
-            totalKwh: Number(row.total_kwh),
-            pricePerKwh: Number(row.precio_kwh),
-            energyAmount: Number(row.importe_energia),
-            equipmentRental: Number(row.alquiler_equipos || 0.85),
-            taxableBase: Number(row.base_imponible),
-            electricityTax: Number(row.impuesto_electricidad),
-            subtotalWithTax: Number((Number(row.base_imponible) + Number(row.impuesto_electricidad)).toFixed(2)),
-            ivaRate: Number(row.tipo_iva || 21),
-            ivaAmount: Number(row.importe_iva),
-            totalAmount: Number(row.importe_total),
-            dueDate: new Date(row.fecha_vencimiento).toISOString(),
-            status: String(row.estado) as any,
-            paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
-            createdAt: row.creado_en ? new Date(row.creado_en).toISOString() : new Date(row.fecha_vencimiento || row.fecha_inicio || '2026-09-01T00:00:00.000Z').toISOString(),
-            propertyBreakdown: breakdown
-          };
-        });
-      }
-
-      // Reconstruct db.naveFloorPlans from Supabase "planos_distribucion_naves"
-      if (resFloorPlans.rows.length > 0) {
-        db.naveFloorPlans = resFloorPlans.rows.map((row: any) => ({
-          id: String(row.id),
-          propertyId: String(row.inmueble_id),
-          acquisitionId: row.adquisicion_id ? String(row.adquisicion_id) : String(row.inmueble_id),
-          propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : '',
-          studentId: String(row.alumno_id),
-          machineryZoneM2: Number(row.zona_maquinaria_m2 || 0),
-          storageZoneM2: Number(row.zona_almacen_m2 || 0),
-          rawMaterialsStorageM2: row.almacen_materias_primas_m2 !== null && row.almacen_materias_primas_m2 !== undefined ? Number(row.almacen_materias_primas_m2) : 30,
-          semiFinishedStorageM2: row.almacen_semiterminados_m2 !== null && row.almacen_semiterminados_m2 !== undefined ? Number(row.almacen_semiterminados_m2) : 5,
-          finishedGoodsStorageM2: row.almacen_terminados_m2 !== null && row.almacen_terminados_m2 !== undefined ? Number(row.almacen_terminados_m2) : 30,
-          adminZoneM2: Number(row.zona_admin_m2 || 0),
-          freeZoneM2: Number(row.zona_libre_m2 || 0),
-          warehousesCount: Number(row.num_almacenes || 2),
-          updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString()
-        }));
-      }
-
-      // Reconstruct db.telecomContracts from Supabase "contratos_telecom"
-      if (resTelContracts.rows.length > 0) {
-        db.telecomContracts = resTelContracts.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          planId: String(row.plan_id),
-          planName: String(row.plan_nombre),
-          provider: String(row.proveedor),
-          monthlyPrice: Number(row.precio_mensual),
-          speedMbps: Number(row.velocidad_mbps || 0),
-          mobileLinesCount: Number(row.lineas_moviles || 0),
-          propertyId: row.inmueble_id ? String(row.inmueble_id) : '',
-          propertyTitle: row.inmueble_titulo ? String(row.inmueble_titulo) : '',
-          phoneNumber: row.numero_telefono ? String(row.numero_telefono) : undefined,
-          status: String(row.estado) as 'active' | 'cancelled',
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : new Date().toISOString()
-        }));
-      }
-
-      // Reconstruct db.telecomInvoices from Supabase "facturas_telecom"
-      if (resTelInvoices.rows.length > 0) {
-        db.telecomInvoices = resTelInvoices.rows.map((row: any) => ({
-          id: String(row.id),
-          invoiceNumber: String(row.numero_factura),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          companyName: String(row.empresa_nombre || row.alumno_nombre),
-          nifCif: String(row.nif_cif || ''),
-          contractId: String(row.contrato_id),
-          planName: String(row.plan_nombre),
-          provider: String(row.proveedor),
-          periodMonth: Number(row.mes),
-          periodYear: Number(row.anio),
-          issueDate: new Date(row.fecha_emision).toISOString(),
-          dueDate: new Date(row.fecha_vencimiento).toISOString(),
-          subtotal: Number(row.subtotal),
-          ivaRate: Number(row.tipo_iva || 21),
-          ivaAmount: Number(row.importe_iva),
-          totalAmount: Number(row.importe_total),
-          status: String(row.estado) as 'pagado' | 'pendiente',
-          paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
-          items: row.conceptos ? (typeof row.conceptos === 'string' ? JSON.parse(row.conceptos) : row.conceptos) : [],
-          paymentMethod: row.metodo_pago ? String(row.metodo_pago) : 'Transferencia bancaria directa'
-        }));
-      }
-
-      // Reconstruct db.officeOrders from Supabase "pedidos_oficina"
-      if (resOfficeOrders.rows.length > 0) {
-        db.officeOrders = resOfficeOrders.rows.map((row: any) => ({
-          id: String(row.id),
-          orderNumber: String(row.numero_pedido),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          companyName: String(row.empresa_nombre || row.alumno_nombre),
-          nifCif: String(row.nif_cif || ''),
-          purchaseDate: new Date(row.fecha_compra).toISOString(),
-          items: row.items ? (typeof row.items === 'string' ? JSON.parse(row.items) : row.items) : [],
-          subtotal: Number(row.subtotal),
-          ivaRate: Number(row.tipo_iva || 21),
-          ivaAmount: Number(row.importe_iva),
-          totalAmount: Number(row.importe_total),
-          status: String(row.estado) as 'completado_pagado',
-          paymentMethod: row.metodo_pago ? String(row.metodo_pago) : 'banco'
-        }));
-      }
-
-      // Reconstruct db.purchasedVehicles from Supabase "vehiculos_comprados"
-      if (resVehicles.rows.length > 0) {
-        db.purchasedVehicles = resVehicles.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre),
-          vehicleType: String(row.vehiculo_tipo) as any,
-          title: String(row.titulo),
-          basePrice: Number(row.precio_base),
-          ivaAmount: Number(row.importe_iva),
-          totalPrice: Number(row.precio_total),
-          paymentMethod: String(row.metodo_pago) as any,
-          purchaseDate: new Date(row.fecha_compra).toISOString(),
-          assignedDriverId: row.conductor_asignado_id ? String(row.conductor_asignado_id) : undefined,
-          assignedDriverName: row.conductor_asignado_nombre ? String(row.conductor_asignado_nombre) : undefined,
-          assignedShift: row.turno_asignado ? Number(row.turno_asignado) : undefined,
-          assignedWarehouseIndex: row.almacen_asignado_index !== null && row.almacen_asignado_index !== undefined ? Number(row.almacen_asignado_index) : undefined,
-          assignedPropertyId: row.propiedad_asignada_id ? String(row.propiedad_asignada_id) : undefined,
-          assignedPropertyTitle: row.propiedad_asignada_titulo ? String(row.propiedad_asignada_titulo) : undefined,
-          assignedWarehouseName: row.almacen_asignado_nombre ? String(row.almacen_asignado_nombre) : undefined,
-          status: String(row.estado) as 'activo' | 'mantenimiento',
-          imageUrl: row.imagen_url ? String(row.imagen_url) : (row.vehiculo_tipo === 'camion_trailer' ? '/images/vehicles/camion_trailer.jpg' : row.vehiculo_tipo === 'coche_empresa' ? '/images/vehicles/coche_empresa.jpg' : row.vehiculo_tipo === 'furgoneta_transporte' || row.vehiculo_tipo === 'furgoneta' ? '/images/vehicles/furgoneta_transporte.jpg' : '/images/vehicles/carretilla_elevadora.jpg')
-        }));
-      }
-
-      // Reconstruct db.rawMaterialInventories from Supabase "materias_primas_inventario"
-      if (resRawInventories.rows.length > 0) {
-        db.rawMaterialInventories = resRawInventories.rows.map((row: any) => {
-          let starRods = row.varillas_punta_estrella !== undefined && row.varillas_punta_estrella !== null ? Number(row.varillas_punta_estrella) : Number(row.varillas_hierro_punta || 0);
-          let flatRods = row.varillas_punta_plana !== undefined && row.varillas_punta_plana !== null ? Number(row.varillas_punta_plana) : Number(row.varillas_metal_punta || 0);
-          const totalRods = Number(row.varillas_punta || (starRods + flatRods));
-          if (starRods === 0 && flatRods === 0 && totalRods > 0) {
-            starRods = totalRods;
-          }
-
-          let starScrewdrivers = row.destornilladores_punta_estrella !== undefined && row.destornilladores_punta_estrella !== null ? Number(row.destornilladores_punta_estrella) : Number(row.destornilladores_hierro || 0);
-          let flatScrewdrivers = row.destornilladores_punta_plana !== undefined && row.destornilladores_punta_plana !== null ? Number(row.destornilladores_punta_plana) : Number(row.destornilladores_metal || 0);
-          const totalScrewdrivers = Number(row.productos_ensamblados || (starScrewdrivers + flatScrewdrivers));
-          if (starScrewdrivers === 0 && flatScrewdrivers === 0 && totalScrewdrivers > 0) {
-            starScrewdrivers = totalScrewdrivers;
-          }
-
-          let naveInventories: any = undefined;
-          if (row.desglose_almacenes) {
-            try {
-              naveInventories = typeof row.desglose_almacenes === 'string' ? JSON.parse(row.desglose_almacenes) : { ...row.desglose_almacenes };
-            } catch (e) {
-              console.error('[Supabase DB] Error parsing desglose_almacenes:', e);
-            }
-          }
-
-          if (naveInventories) {
-            const sid = String(row.alumno_id);
-            const studentNaves = (db.acquisitions || []).filter(a =>
-              String(a.studentId) === sid &&
-              (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-               (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-               (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-               (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
-            );
-            const primaryNId = studentNaves.length > 0 ? String(studentNaves[0].id) : 'default_nave';
-
-            if (primaryNId !== 'default_nave' && naveInventories['default_nave']) {
-              const defN = naveInventories['default_nave'];
-              if (!naveInventories[primaryNId]) {
-                naveInventories[primaryNId] = {
-                  ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
-                  producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
-                  producedScrewdriversUnits: 0, starScrewdriversUnits: 0, flatScrewdriversUnits: 0,
-                  ironScrewdriversUnits: 0, metalScrewdriversUnits: 0
-                };
-              }
-              const pN = naveInventories[primaryNId];
-              pN.ironKg = (pN.ironKg || 0) + (defN.ironKg || 0);
-              pN.metalKg = (pN.metalKg || 0) + (defN.metalKg || 0);
-              pN.plasticKg = (pN.plasticKg || 0) + (defN.plasticKg || 0);
-              pN.epoxiKg = (pN.epoxiKg || 0) + (defN.epoxiKg || 0);
-              pN.producedRodsUnits = (pN.producedRodsUnits || 0) + (defN.producedRodsUnits || 0);
-              pN.producedStarRodsUnits = (pN.producedStarRodsUnits || 0) + (defN.producedStarRodsUnits || defN.producedIronRodsUnits || 0);
-              pN.producedFlatRodsUnits = (pN.producedFlatRodsUnits || 0) + (defN.producedFlatRodsUnits || defN.producedMetalRodsUnits || 0);
-              pN.producedIronRodsUnits = pN.producedStarRodsUnits;
-              pN.producedMetalRodsUnits = pN.producedFlatRodsUnits;
-              pN.producedScrewdriversUnits = (pN.producedScrewdriversUnits || 0) + (defN.producedScrewdriversUnits || 0);
-              pN.starScrewdriversUnits = (pN.starScrewdriversUnits || 0) + (defN.starScrewdriversUnits || defN.ironScrewdriversUnits || 0);
-              pN.flatScrewdriversUnits = (pN.flatScrewdriversUnits || 0) + (defN.flatScrewdriversUnits || defN.metalScrewdriversUnits || 0);
-              pN.ironScrewdriversUnits = pN.starScrewdriversUnits;
-              pN.metalScrewdriversUnits = pN.flatScrewdriversUnits;
-              delete naveInventories['default_nave'];
-            }
-
-            if (!naveInventories[primaryNId]) {
-              naveInventories[primaryNId] = {
-                ironKg: Number(row.fragmentos_hierro_kg || 0),
-                metalKg: Number(row.fragmentos_metal_kg || 0),
-                plasticKg: Number(row.pellets_plastico_kg || 0),
-                epoxiKg: Number(row.pegamento_epoxi_kg || 0),
-                producedRodsUnits: totalRods,
-                producedStarRodsUnits: starRods,
-                producedFlatRodsUnits: flatRods,
-                producedIronRodsUnits: starRods,
-                producedMetalRodsUnits: flatRods,
-                producedScrewdriversUnits: totalScrewdrivers,
-                starScrewdriversUnits: starScrewdrivers,
-                flatScrewdriversUnits: flatScrewdrivers,
-                ironScrewdriversUnits: starScrewdrivers,
-                metalScrewdriversUnits: flatScrewdrivers
-              };
-            } else if (totalScrewdrivers > 0) {
-              let sumNaveScrewdrivers = 0;
-              for (const nI of Object.values(naveInventories) as any[]) {
-                sumNaveScrewdrivers += (nI.producedScrewdriversUnits || 0);
-              }
-              if (sumNaveScrewdrivers < totalScrewdrivers) {
-                const diff = totalScrewdrivers - sumNaveScrewdrivers;
-                const pN = naveInventories[primaryNId];
-                pN.starScrewdriversUnits = (pN.starScrewdriversUnits || 0) + (starScrewdrivers > 0 ? Math.min(diff, starScrewdrivers) : diff);
-                pN.flatScrewdriversUnits = (pN.flatScrewdriversUnits || 0) + Math.max(0, diff - (pN.starScrewdriversUnits || 0));
-                pN.ironScrewdriversUnits = pN.starScrewdriversUnits;
-                pN.metalScrewdriversUnits = pN.flatScrewdriversUnits;
-                pN.producedScrewdriversUnits = (pN.starScrewdriversUnits || 0) + (pN.flatScrewdriversUnits || 0);
-              }
-            }
-          }
-
-          return {
-            studentId: String(row.alumno_id),
-            ironKg: Number(row.fragmentos_hierro_kg || 0),
-            metalKg: Number(row.fragmentos_metal_kg || 0),
-            plasticKg: Number(row.pellets_plastico_kg || 0),
-            epoxiKg: Number(row.pegamento_epoxi_kg || 0),
-            rodProductionMode: row.rod_production_mode || null,
-            producedRodsUnits: totalRods,
-            producedStarRodsUnits: starRods,
-            producedFlatRodsUnits: flatRods,
-            producedIronRodsUnits: starRods,
-            producedMetalRodsUnits: flatRods,
-            producedScrewdriversUnits: totalScrewdrivers,
-            starScrewdriversUnits: starScrewdrivers,
-            flatScrewdriversUnits: flatScrewdrivers,
-            ironScrewdriversUnits: starScrewdrivers,
-            metalScrewdriversUnits: flatScrewdrivers,
-            line1PendingHours: Number(row.line1_pending_hours || 0),
-            line2PendingHours: Number(row.line2_pending_hours || 0),
-            naveInventories: naveInventories || undefined,
-            lastCalculatedAt: row.ultima_calculada ? new Date(row.ultima_calculada).toISOString() : new Date().toISOString(),
-            updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString()
-          };
-        });
-      }
-
-      // Reconstruct db.rawMaterialOrders from Supabase "materias_primas_pedidos"
-      if (resRawOrders.rows.length > 0) {
-        db.rawMaterialOrders = resRawOrders.rows.map((row: any) => {
-          const rawInvoicedAt = row.invoiced_at
-            ? new Date(row.invoiced_at).toISOString()
-            : ((['facturado', 'entregado', 'finalizado'].includes(String(row.estado)) || row.invoice_number)
-                ? (row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : undefined)
-                : undefined);
-          return {
-            id: String(row.id),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre),
-            announcementId: String(row.announcement_id),
-            materialType: String(row.materia_tipo) as any,
-            materialTitle: String(row.materia_titulo),
-            quantity: Number(row.cantidad),
-            unitWeightKg: Number(row.peso_unitario_kg),
-            totalKg: Number(row.peso_total_kg),
-            basePrice: Number(row.precio_base),
-            ivaAmount: Number(row.importe_iva),
-            transportCost: Number(row.coste_transporte),
-            totalAmount: Number(row.importe_total),
-            needsTransport: Boolean(row.necesita_transporte),
-            deliveryAddress: String(row.direccion_entrega || ''),
-            pickupVehicleId: row.vehiculo_recogida_id ? String(row.vehiculo_recogida_id) : undefined,
-            status: String(row.estado) as any,
-            requestedAt: row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : (row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : (row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : '2026-09-01T00:00:00.000Z')),
-            approvedAt: row.fecha_aprobado ? new Date(row.fecha_aprobado).toISOString() : undefined,
-            shippedAt: row.shipped_at ? new Date(row.shipped_at).toISOString() : undefined,
-            estimatedDeliveryAt: row.fecha_estimada_entrega ? new Date(row.fecha_estimada_entrega).toISOString() : undefined,
-            deliveredAt: row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : undefined,
-            invoicedAt: rawInvoicedAt,
-            invoiceNumber: row.invoice_number ? String(row.invoice_number) : (rawInvoicedAt ? `FACT-2026-${String(row.id).slice(-4)}` : undefined),
-            items: row.items ? (typeof row.items === 'string' ? JSON.parse(row.items) : row.items) : undefined,
-          sellerId: row.seller_id ? String(row.seller_id) : undefined,
-          sellerName: row.seller_name ? String(row.seller_name) : undefined,
-          sellerLevel: row.seller_level === 'official' ? 'official' : (row.seller_level ? Number(row.seller_level) : undefined),
-          buyerLevel: row.buyer_level ? Number(row.buyer_level) : undefined,
-          discountPercentage: row.discount_percentage ? Number(row.discount_percentage) : 0,
-          insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
-          transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
-          lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-          negotiationHistory: row.negotiation_history ? (typeof row.negotiation_history === 'string' ? JSON.parse(row.negotiation_history) : row.negotiation_history) : undefined,
-          inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
-          destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined
-        };
-      });
-    }
-
-      // Reconstruct db.rawMaterialAnnouncements from Supabase "anuncios_materia_prima"
-      db.rawMaterialAnnouncements = (resRawAnnouncements && resRawAnnouncements.rows) ? resRawAnnouncements.rows.map((row: any) => {
-        let parsedLevel: number | 'official' | undefined = undefined;
-        if (row.seller_level === 'official') {
-          parsedLevel = 'official';
-        } else if (row.seller_level) {
-          const numLevel = Number(row.seller_level);
-          if (!isNaN(numLevel)) parsedLevel = numLevel as any;
-        }
-
-        let parsedDuration: number | 'indefinido' = 'indefinido';
-        if (row.duration_days && row.duration_days !== 'indefinido') {
-          const numDur = Number(row.duration_days);
-          if (!isNaN(numDur)) parsedDuration = numDur;
-        }
-
-        let parsedStock: number | 'ilimitado' = 'ilimitado';
-        if (row.stock && row.stock !== 'ilimitado') {
-          const numStock = Number(row.stock);
-          if (!isNaN(numStock)) parsedStock = numStock;
-        }
-
-        let parsedPriceAlert: any = undefined;
-        if (row.price_alert) {
-          try {
-            parsedPriceAlert = typeof row.price_alert === 'string' ? JSON.parse(row.price_alert) : row.price_alert;
-          } catch (e) {
-            console.warn('[Supabase Parse] price_alert JSON parse error:', e);
-          }
-        }
-
-        return {
-          id: String(row.id),
-          materialType: String(row.material_type) as any,
-          title: String(row.title),
-          presentation: String(row.presentation || 'Pallet'),
-          unitWeightKg: Number(row.unit_weight_kg || 1000),
-          isPallet: Boolean(row.is_pallet),
-          pricePerUnit: Number(row.price_per_unit || 0),
-          description: String(row.description || ''),
-          updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
-          durationDays: parsedDuration,
-          expirationDate: row.expiration_date ? new Date(row.expiration_date).toISOString() : undefined,
-          stock: parsedStock,
-          active: Boolean(row.active),
-          sellerId: row.seller_id ? String(row.seller_id) : undefined,
-          sellerName: row.seller_name ? String(row.seller_name) : undefined,
-          sellerLevel: parsedLevel,
-          sellerLocation: row.seller_location ? String(row.seller_location) : undefined,
-          sellerMunicipality: row.seller_municipality ? String(row.seller_municipality) : undefined,
-          sellerProvince: row.seller_province ? String(row.seller_province) : undefined,
-          isDesTornillo: Boolean(row.is_des_tornillo),
-          priceAlert: parsedPriceAlert
-        };
-      }) : [];
-
-      // Reconstruct db.companyProfiles
-      db.companyProfiles = (resProfiles && resProfiles.rows) ? resProfiles.rows.map((row: any) => ({
-        id: String(row.id),
-        studentId: String(row.student_id),
-        companyName: String(row.company_name),
-        description: String(row.description || ''),
-        logoUrl: row.logo_url ? String(row.logo_url) : undefined,
-        level: Number(row.level || 1),
-        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
-      })) : [];
-
-      // Reconstruct db.marketContacts
-      db.marketContacts = (resContacts && resContacts.rows) ? resContacts.rows.map((row: any) => ({
-        id: String(row.id),
-        userId: String(row.user_id),
-        contactId: String(row.contact_id),
-        createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()
-      })) : [];
-
-      // Reconstruct db.marketMessages
-      db.marketMessages = (resMessages && resMessages.rows) ? resMessages.rows.map((row: any) => {
-        const parsedData = row.invoice_data ? (typeof row.invoice_data === 'string' ? JSON.parse(row.invoice_data) : row.invoice_data) : undefined;
-        const msgType = String(row.type || 'text');
-        return {
-          id: String(row.id),
-          chatId: String(row.chat_id),
-          senderId: String(row.sender_id),
-          senderName: String(row.sender_name),
-          recipientId: String(row.recipient_id),
-          recipientName: String(row.recipient_name),
-          content: String(row.content),
-          timestamp: row.timestamp ? new Date(row.timestamp).toISOString() : new Date().toISOString(),
-          read: Boolean(row.read),
-          type: msgType as any,
-          invoiceData: msgType === 'invoice' ? parsedData : undefined,
-          promissoryNoteData: msgType === 'promissory_note' ? parsedData : undefined
-        };
-      }) : [];
-
-      // Reconstruct db.courtLawsuits from Supabase "demandas_judiciales"
-      db.courtLawsuits = (resLawsuits && resLawsuits.rows) ? resLawsuits.rows.map((row: any) => {
-        const atts = row.archivos_adjuntos
-          ? (typeof row.archivos_adjuntos === 'string' ? JSON.parse(row.archivos_adjuntos) : row.archivos_adjuntos)
-          : [];
-        const pnData = row.pagare_datos
-          ? (typeof row.pagare_datos === 'string' ? JSON.parse(row.pagare_datos) : row.pagare_datos)
-          : undefined;
-
-        return {
-          id: String(row.id),
-          caseNumber: String(row.numero_autos),
-          courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
-          type: String(row.tipo) as any,
-          subtype: row.subtipo ? String(row.subtipo) as any : undefined,
-          plaintiffId: String(row.demandante_id),
-          plaintiffName: String(row.demandante_nombre),
-          plaintiffNif: row.demandante_nif ? String(row.demandante_nif) : undefined,
-          plaintiffIban: row.demandante_iban ? String(row.demandante_iban) : undefined,
-          defendantId: String(row.demandado_id),
-          defendantName: String(row.demandado_nombre),
-          defendantNif: row.demandado_nif ? String(row.demandado_nif) : undefined,
-          defendantIban: row.demandado_iban ? String(row.demandado_iban) : undefined,
-          claimedAmount: Number(row.cuantia_reclamada || 0),
-          interestAndCostsAmount: Number(row.intereses_costas || 0),
-          totalClaimAmount: Number(row.cuantia_total || row.cuantia_reclamada || 0),
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : undefined,
-          goodsDescription: String(row.descripcion_bienes || ''),
-          facts: String(row.hechos || ''),
-          legalBasis: String(row.fundamentos_derecho || ''),
-          petitum: String(row.petitum || ''),
-          evidenceSummary: String(row.resumen_prueba || ''),
-          attachments: atts,
-          relatedOrderId: row.pedido_relacionado_id ? String(row.pedido_relacionado_id) : undefined,
-          promissoryNoteNumber: row.pagare_numero ? String(row.pagare_numero) : undefined,
-          promissoryNoteId: row.pagare_id ? String(row.pagare_id) : undefined,
-          promissoryNoteDueDate: row.pagare_vencimiento ? new Date(row.pagare_vencimiento).toISOString() : undefined,
-          promissoryNoteData: pnData,
-          status: String(row.estado) as any,
-          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-          updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString(),
-          admissionDate: row.fecha_admision ? new Date(row.fecha_admision).toISOString() : undefined,
-          admissionNotes: row.notas_admision ? String(row.notas_admision) : undefined,
-          resolutionDate: row.fecha_resolucion ? new Date(row.fecha_resolucion).toISOString() : undefined,
-          resolutionNotes: row.notas_resolucion ? String(row.notas_resolucion) : undefined,
-          judgeComments: row.comentarios_juez ? String(row.comentarios_juez) : undefined,
-          executionTransferId: row.transferencia_ejecucion_id ? String(row.transferencia_ejecucion_id) : undefined,
-          lawyerFeeAmount: row.minuta_abogado ? Number(row.minuta_abogado) : undefined,
-          lawyerFeeIva: row.minuta_iva ? Number(row.minuta_iva) : undefined,
-          lawyerFeeTotal: row.minuta_total ? Number(row.minuta_total) : undefined,
-          lawyerFeeInvoiceNumber: row.minuta_factura_num ? String(row.minuta_factura_num) : undefined,
-          embargoDate: row.embargo_fecha ? new Date(row.embargo_fecha).toISOString() : undefined,
-          embargoAmount: row.embargo_importe ? Number(row.embargo_importe) : undefined,
-          embargoTransferId: row.embargo_transfer_id ? String(row.embargo_transfer_id) : undefined,
-          embargoNotes: row.embargo_notas ? String(row.embargo_notas) : undefined,
-          defendantAnswered: Boolean(row.contestacion_realizada),
-          defendantAnswerDate: row.contestacion_fecha ? new Date(row.contestacion_fecha).toISOString() : undefined,
-          defendantAnswerType: row.contestacion_tipo ? String(row.contestacion_tipo) as any : undefined,
-          defendantAnswerFacts: row.contestacion_hechos ? String(row.contestacion_hechos) : undefined,
-          defendantAnswerAttachments: row.contestacion_adjuntos
-            ? (typeof row.contestacion_adjuntos === 'string' ? JSON.parse(row.contestacion_adjuntos) : row.contestacion_adjuntos)
-            : undefined,
-          defendantDeadlineDate: row.plazo_limite_contestacion ? new Date(row.plazo_limite_contestacion).toISOString() : undefined,
-          defendantLawyerFeeAmount: row.minuta_demandado_base ? Number(row.minuta_demandado_base) : undefined,
-          defendantLawyerFeeIva: row.minuta_demandado_iva ? Number(row.minuta_demandado_iva) : undefined,
-          defendantLawyerFeeTotal: row.minuta_demandado_total ? Number(row.minuta_demandado_total) : undefined,
-          defendantLawyerFeeInvoiceNumber: row.minuta_demandado_factura_num ? String(row.minuta_demandado_factura_num) : undefined
-        };
-      }) : [];
-
-      // G1-E1: Inicializar explícitamente vacíos en caché local para evitar conservar datos obsoletos de loadLocalAuxiliaryBaseForRestore()
+      // G1-E1, G1-F2-C-E3.1, G1-F2-C-E3.2, G1-F2-C-E3.3.1, G1-F2-C-E3.3.2, G1-F2-C-E3.3.3, G1-F2-C-E3.4.1, G1-F2-C-E3.4.2, G1-F2-C-E3.4.3 y G1-F2-C-E3.4.4: Inicializar explícitamente vacíos en caché local para evitar conservar datos obsoletos de loadLocalAuxiliaryBaseForRestore()
       db.notifications = [];
       db.teacherScrewdriverListings = [];
+      db.courtLawsuits = [];
+      db.companyProfiles = [];
+      db.marketMessages = [];
+      db.jobListings = [];
+      db.rawMaterialAnnouncements = [];
+      db.rawMaterialOrders = [];
+      db.marketContacts = [];
+      db.payrollRecords = [];
+      db.telecomInvoices = [];
+      db.electricityBills = [];
+      db.taxObligations = [];
+      db.loans = [];
+      db.rentalInvoices = [];
+      db.paymentObligations = [];
+      db.transfers = [];
+      db.properties = [];
+      db.naveFloorPlans = [];
+      db.telecomContracts = [];
+      db.officeOrders = [];
+      db.electricityContracts = [];
+      db.hiredEmployees = [];
+      db.purchasedVehicles = [];
+      db.machineryAcquisitions = [];
+      db.acquisitions = [];
+      db.rawMaterialInventories = [];
 
       db.isSeed = false;
       atomicWriteDbFile(db, DB_FILE, { allowOverwriteCorrupt: true });
       clearAllSessionCaches();
-      console.log(`[Supabase Restore] Successfully restored ${resCuentas.rows.length} accounts, ${restoredTransfers.length} transfers, ${db.properties.length} properties, ${db.acquisitions.length} acquisitions, ${db.paymentObligations.length} obligations, ${resLoans.rows.length} loans, ${resJobs.rows.length} jobs, ${resEmployees.rows.length} employees, ${resPayrolls.rows.length} payrolls, ${resTaxes.rows.length} taxes, ${resContracts.rows.length} electricity contracts, ${resFloorPlans.rows.length} floor plans from Supabase (G1-E1: notificaciones y profesor_anuncios_destornilladores excluidas de descarga ordinaria).`);
-      return { restoredUsers: resCuentas.rows.length, restoredMovements: resMov.rows.length };
+      console.log(`[Supabase Restore] Successfully restored ${resCuentas.rows.length} accounts from Supabase (G1-E1, E3.1, E3.2, E3.3.1, E3.3.2, E3.3.3, E3.4.1, E3.4.2, E3.4.3 y E3.4.4: 27 tablas excluidas de la descarga ordinaria; adquisiciones e inventario de materias primas no precargados en caché local ordinaria y todas las consultas operativas continúan realizándose directamente contra PostgreSQL).`);
+      // 0 indica que no se han precargado movimientos en la caché local ordinaria, no que PostgreSQL carezca de movimientos.
+      return { restoredUsers: resCuentas.rows.length, restoredMovements: 0 };
   } catch (e) {
     console.error('[Supabase Restore Error]', sanitizeDbErrorMessage(e));
     throw e;
@@ -7000,8 +6051,8 @@ function mapElectricityBillRowFromPg(row: any): ElectricityBill {
     cupsCode: String(row.cups_code || ''),
     periodMonth: Number(row.mes || row.mes_periodo || 1),
     periodYear: Number(row.anio || row.ano_periodo || new Date().getFullYear()),
-    startDate: String(row.fecha_inicio || ''),
-    endDate: String(row.fecha_fin || ''),
+    startDate: row.fecha_inicio instanceof Date ? row.fecha_inicio.toISOString().slice(0, 10) : String(row.fecha_inicio || ''),
+    endDate: row.fecha_fin instanceof Date ? row.fecha_fin.toISOString().slice(0, 10) : String(row.fecha_fin || ''),
     daysCount: Number(row.dias_facturados || 30),
     contractedPowerKw: Number(row.potencia_contratada_kw || 15),
     pricePerKwDay: Number(row.precio_kw_dia || 0.11),
@@ -7187,7 +6238,7 @@ function buildRawMaterialsPayload(inv: any) {
 
 async function calculateAndPersistStudentProductionPg(
   rawStudentId: string,
-  options?: { rodModeOverride?: 'estrella' | 'plana' }
+  options?: { rodModeOverride?: 'estrella' | 'plana'; idempotencyKey?: string }
 ): Promise<{
   canonicalStudentId: string;
   studentName: string;
@@ -7401,7 +6452,7 @@ async function calculateAndPersistStudentProductionPg(
       electricityContracts: freshElecContracts,
       vehicles: freshVehicles
     };
-  });
+  }, options?.idempotencyKey);
 
   // 6. Post-commit local memory/db.json cache sync (only after PG commit succeeds)
   try {
@@ -7760,7 +6811,6 @@ function normalizeAndFixTaxObligations(db: DatabaseSchema): boolean {
 
     if (changed) {
       anyChanged = true;
-      syncTaxObligationToSupabase(tax).catch(e => console.error(e));
     }
   }
 
@@ -7778,7 +6828,6 @@ function normalizeAndFixTaxObligations(db: DatabaseSchema): boolean {
       existing.amount = Math.round((existing.amount + tax.amount) * 100) / 100;
       toRemoveIds.add(tax.id);
       anyChanged = true;
-      syncTaxObligationToSupabase(existing).catch(e => console.error(e));
     }
   }
 
@@ -7787,6 +6836,370 @@ function normalizeAndFixTaxObligations(db: DatabaseSchema): boolean {
     anyChanged = true;
   }
   return anyChanged;
+}
+
+async function normalizeAndFixTaxObligationsPg(): Promise<boolean> {
+  if (!dbPool) return false;
+
+  const txRes = await withPostgresTransaction(async (client) => {
+    const taxRes = await client.query(
+      `SELECT id, alumno_id, alumno_nombre, tipo, concepto, importe, fecha_vencimiento, estado, fecha_pago, nomina_id
+       FROM obligaciones_fiscales
+       WHERE estado = 'pendiente'
+       ORDER BY alumno_id ASC, fecha_vencimiento ASC, id ASC
+       FOR UPDATE`
+    );
+
+    const rows = taxRes?.rows || [];
+    if (rows.length === 0) {
+      return { anyChanged: false, updatedList: [] as Array<{ id: string; concept: string; amount: number; dueDate: string }>, deletedIds: [] as string[] };
+    }
+
+    const studentIds = Array.from(new Set(rows.map((r: any) => String(r.alumno_id)).filter(Boolean)));
+    const empMap = new Map<string, Array<{ grossSalaryMonthly: number; hireDate?: string; status?: string; dismissedAt?: string }>>();
+
+    if (studentIds.length > 0) {
+      const empRes = await client.query(
+        `SELECT alumno_id, sueldo_bruto_mensual, fecha_contratacion, estado, fecha_despido
+         FROM empleados_contratados
+         WHERE alumno_id = ANY($1::text[])`,
+        [studentIds]
+      );
+      for (const er of (empRes?.rows || [])) {
+        const sid = String(er.alumno_id || '');
+        if (!sid) continue;
+        if (!empMap.has(sid)) empMap.set(sid, []);
+        empMap.get(sid)!.push({
+          grossSalaryMonthly: Number(er.sueldo_bruto_mensual || 0),
+          hireDate: er.fecha_contratacion ? new Date(er.fecha_contratacion).toISOString() : undefined,
+          status: er.estado ? String(er.estado) : 'activo',
+          dismissedAt: er.fecha_despido ? new Date(er.fecha_despido).toISOString() : undefined,
+        });
+      }
+    }
+
+    const calcGrossPgForMonth = (studentId: string, targetMonth: number, targetYear: number): number => {
+      const emps = empMap.get(studentId) || [];
+      let totalGross = 0;
+      for (const emp of emps) {
+        if (emp.status === 'despedido' && emp.dismissedAt) {
+          const dParts = emp.dismissedAt.split('T')[0].split('-');
+          const dYear = parseInt(dParts[0], 10);
+          const dMonth = parseInt(dParts[1], 10);
+          if (targetYear > dYear || (targetYear === dYear && targetMonth > dMonth)) {
+            continue;
+          }
+        }
+        if (!emp.hireDate) {
+          totalGross += emp.grossSalaryMonthly;
+          continue;
+        }
+        const parts = emp.hireDate.split('T')[0].split('-');
+        const hireYear = parseInt(parts[0], 10);
+        const hireMonth = parseInt(parts[1], 10);
+        const hireDay = parseInt(parts[2], 10);
+        if (targetYear < hireYear || (targetYear === hireYear && targetMonth < hireMonth)) {
+          continue;
+        }
+        if (hireYear === targetYear && hireMonth === targetMonth) {
+          const daysInMonth = new Date(targetYear, targetMonth, 0).getDate();
+          const daysWorked = Math.max(1, daysInMonth - hireDay + 1);
+          totalGross += (emp.grossSalaryMonthly / daysInMonth) * daysWorked;
+        } else {
+          totalGross += emp.grossSalaryMonthly;
+        }
+      }
+      return Math.round(totalGross * 100) / 100;
+    };
+
+    type NormTax = {
+      id: string;
+      studentId: string;
+      type: string;
+      concept: string;
+      amount: number;
+      dueDate: string;
+      dirty: boolean;
+    };
+
+    const normalized: NormTax[] = rows.map((r: any) => ({
+      id: String(r.id),
+      studentId: String(r.alumno_id),
+      type: String(r.tipo || ''),
+      concept: String(r.concepto || ''),
+      amount: Number(r.importe || 0),
+      dueDate: r.fecha_vencimiento ? new Date(r.fecha_vencimiento).toISOString() : new Date().toISOString(),
+      dirty: false
+    }));
+
+    for (const tax of normalized) {
+      const d = new Date(tax.dueDate);
+      if (tax.type === 'ss_employee' || tax.type === 'ss_company' || tax.type === 'ss' || tax.type === 'seguridad_social') {
+        if (d.getDate() !== 20) {
+          d.setDate(20);
+          tax.dueDate = d.toISOString();
+          tax.dirty = true;
+        }
+        const match = tax.concept.match(/(\d{1,2})\/(\d{4})/);
+        let targetMonth = d.getMonth() === 0 ? 12 : d.getMonth();
+        let targetYear = d.getMonth() === 0 ? d.getFullYear() - 1 : d.getFullYear();
+        if (match) {
+          targetMonth = parseInt(match[1], 10);
+          targetYear = parseInt(match[2], 10);
+        }
+
+        const mGross = calcGrossPgForMonth(tax.studentId, targetMonth, targetYear);
+        if (tax.type === 'ss_employee') {
+          const newConcept = `Cuotas Seguridad Social Trabajador (6,48%) Mes ${targetMonth}/${targetYear}`;
+          if (tax.concept !== newConcept) {
+            tax.concept = newConcept;
+            tax.dirty = true;
+          }
+          if (mGross > 0) {
+            const expectedSS = Math.round(mGross * 0.0648 * 100) / 100;
+            if (tax.amount !== expectedSS) {
+              tax.amount = expectedSS;
+              tax.dirty = true;
+            }
+          }
+        } else if (tax.type === 'ss_company') {
+          const newConcept = `Aportación patronal Seguridad Social (75%) Mes ${targetMonth}/${targetYear}`;
+          if (tax.concept !== newConcept) {
+            tax.concept = newConcept;
+            tax.dirty = true;
+          }
+          if (mGross > 0) {
+            const expectedSSComp = Math.round(mGross * 0.75 * 100) / 100;
+            if (tax.amount !== expectedSSComp) {
+              tax.amount = expectedSSComp;
+              tax.dirty = true;
+            }
+          }
+        }
+      }
+
+      if (tax.type === 'irpf') {
+        const month = d.getMonth();
+        let correctMonth = 9;
+        let correctYear = d.getFullYear();
+        let qNum = 3;
+
+        if (month === 7 || month === 9) {
+          correctMonth = 9;
+          qNum = 3;
+        } else if (month === 10 || month === 0) {
+          correctMonth = 0;
+          correctYear = d.getFullYear();
+          qNum = 4;
+        } else if (month === 1 || month === 3) {
+          correctMonth = 3;
+          qNum = 1;
+        } else if (month === 4 || month === 6) {
+          correctMonth = 6;
+          qNum = 2;
+        }
+
+        if (d.getDate() !== 15 || d.getMonth() !== correctMonth) {
+          const fixedDate = new Date(correctYear, correctMonth, 15, 9, 0, 0);
+          tax.dueDate = fixedDate.toISOString();
+          tax.dirty = true;
+        }
+
+        const refYear = correctMonth === 0 ? correctYear - 1 : correctYear;
+        const newConcept = `Retenciones IRPF de nóminas (17%) Trimestre Q${qNum} ${refYear}`;
+        if (tax.concept !== newConcept) {
+          tax.concept = newConcept;
+          tax.dirty = true;
+        }
+
+        const qGross =
+          calcGrossPgForMonth(tax.studentId, (qNum - 1) * 3 + 1, refYear) +
+          calcGrossPgForMonth(tax.studentId, (qNum - 1) * 3 + 2, refYear) +
+          calcGrossPgForMonth(tax.studentId, (qNum - 1) * 3 + 3, refYear);
+
+        if (qGross > 0) {
+          const expectedIRPF = Math.round(qGross * 0.17 * 100) / 100;
+          if (tax.amount !== expectedIRPF) {
+            tax.amount = expectedIRPF;
+            tax.dirty = true;
+          }
+        }
+      }
+    }
+
+    const pendingMap = new Map<string, NormTax>();
+    const toRemoveIds = new Set<string>();
+    for (const tax of normalized) {
+      const key = `${tax.studentId}-${tax.type}-${tax.dueDate}`;
+      if (!pendingMap.has(key)) {
+        pendingMap.set(key, tax);
+      } else {
+        const existing = pendingMap.get(key)!;
+        existing.amount = Math.round((existing.amount + tax.amount) * 100) / 100;
+        existing.dirty = true;
+        toRemoveIds.add(tax.id);
+      }
+    }
+
+    let anyChanged = false;
+    const updatedList: Array<{ id: string; concept: string; amount: number; dueDate: string }> = [];
+    for (const tax of normalized) {
+      if (toRemoveIds.has(tax.id)) continue;
+      if (tax.dirty) {
+        anyChanged = true;
+        await client.query(
+          `UPDATE obligaciones_fiscales
+           SET concepto = $1, importe = $2, fecha_vencimiento = $3
+           WHERE id = $4 AND estado = 'pendiente'`,
+          [tax.concept, tax.amount, tax.dueDate, tax.id]
+        );
+        updatedList.push({
+          id: tax.id,
+          concept: tax.concept,
+          amount: tax.amount,
+          dueDate: tax.dueDate
+        });
+      }
+    }
+
+    const deletedIds = Array.from(toRemoveIds);
+    if (deletedIds.length > 0) {
+      anyChanged = true;
+      await client.query(
+        `DELETE FROM obligaciones_fiscales
+         WHERE id = ANY($1::text[]) AND estado = 'pendiente'`,
+        [deletedIds]
+      );
+    }
+
+    return { anyChanged, updatedList, deletedIds };
+  });
+
+  if (txRes && txRes.anyChanged) {
+    try {
+      const currentDb = readDb();
+      if (Array.isArray(currentDb.taxObligations) && currentDb.taxObligations.length > 0) {
+        let localDirty = false;
+        const delSet = new Set(txRes.deletedIds);
+        if (delSet.size > 0) {
+          const before = currentDb.taxObligations.length;
+          currentDb.taxObligations = currentDb.taxObligations.filter(t => !delSet.has(t.id));
+          if (currentDb.taxObligations.length !== before) localDirty = true;
+        }
+        for (const u of txRes.updatedList) {
+          const localTax = currentDb.taxObligations.find(t => t.id === u.id && t.status === 'pendiente');
+          if (localTax && (localTax.concept !== u.concept || localTax.amount !== u.amount || localTax.dueDate !== u.dueDate)) {
+            localTax.concept = u.concept;
+            localTax.amount = u.amount;
+            localTax.dueDate = u.dueDate;
+            localDirty = true;
+          }
+        }
+        if (localDirty) {
+          writeDb(currentDb);
+        }
+      }
+    } catch (cacheErr) {
+      console.warn('[Payroll Worker Tax Normalize Post-COMMIT Cache Sync Warning]:', cacheErr);
+    }
+  }
+
+  return Boolean(txRes?.anyChanged);
+}
+
+async function isEmployeePayrollPaidPg(
+  pgRunner: { query: (text: string, params?: any[]) => Promise<any> },
+  studentId: string,
+  employeeId: string,
+  employeeName: string,
+  periodMonth: number,
+  periodYear: number,
+  knownStudentAccount?: string
+): Promise<boolean> {
+  const cleanEmpName = (employeeName || '').toLowerCase().trim();
+
+  // 1. Check in PostgreSQL registros_nomina
+  const prRes = await pgRunner.query(
+    `SELECT id, paid_employee_ids, detalles_empleados
+     FROM registros_nomina
+     WHERE alumno_id = $1 AND mes = $2 AND anio = $3`,
+    [studentId, periodMonth, periodYear]
+  );
+
+  for (const row of (prRes?.rows || [])) {
+    const paidIds = row.paid_employee_ids !== null && row.paid_employee_ids !== undefined
+      ? (Array.isArray(row.paid_employee_ids)
+          ? row.paid_employee_ids
+          : safeParseJsonField<string[]>(row.paid_employee_ids, []))
+      : null;
+    if (Array.isArray(paidIds) && paidIds.includes(employeeId)) {
+      return true;
+    }
+
+    const breakdown = row.detalles_empleados !== null && row.detalles_empleados !== undefined
+      ? (Array.isArray(row.detalles_empleados)
+          ? row.detalles_empleados
+          : safeParseJsonField<any[]>(row.detalles_empleados, []))
+      : null;
+    if (Array.isArray(breakdown)) {
+      if (breakdown.some((b: any) =>
+        b && (b.employeeId === employeeId || (cleanEmpName && b.employeeName && String(b.employeeName).toLowerCase().trim() === cleanEmpName))
+      )) {
+        return true;
+      }
+    }
+
+    // Legacy check: if record was created before breakdown tracking
+    if (paidIds === null && breakdown === null) {
+      return true;
+    }
+  }
+
+  // 2. Resolve student account number if not provided
+  let studentAccount = knownStudentAccount;
+  if (!studentAccount) {
+    const accRes = await pgRunner.query(
+      `SELECT account_number FROM cuentas WHERE id = $1 LIMIT 1`,
+      [studentId]
+    );
+    studentAccount = accRes?.rows?.[0]?.account_number ? String(accRes.rows[0].account_number) : undefined;
+  }
+
+  // 3. Check in PostgreSQL movimientos
+  const movRes = await pgRunner.query(
+    `SELECT concepto, sender_id, sender_account, receiver_id, receiver_name
+     FROM movimientos
+     WHERE (cuenta_id = $1 OR sender_id = $1 OR ($2::text IS NOT NULL AND sender_account = $2))
+       AND tipo = 'TRANSFER_OUT'
+       AND (LOWER(COALESCE(concepto, '')) LIKE '%nómina%' OR LOWER(COALESCE(concepto, '')) LIKE '%nomina%')`,
+    [studentId, studentAccount || null]
+  );
+
+  for (const m of (movRes?.rows || [])) {
+    const concept = String(m.concepto || '');
+    const receiverId = m.receiver_id ? String(m.receiver_id) : '';
+    const receiverName = m.receiver_name ? String(m.receiver_name) : '';
+
+    const matchesReceiver = receiverId === `empleado-${employeeId}` ||
+      receiverId === employeeId ||
+      (cleanEmpName !== '' && receiverName.toLowerCase().trim() === cleanEmpName);
+
+    const matchesNameInConcept = cleanEmpName !== '' && concept.toLowerCase().includes(cleanEmpName);
+
+    const matchesPeriod = (
+      concept.includes(`Mes ${periodMonth}/${periodYear}`) ||
+      concept.includes(`${periodMonth}/${periodYear}`) ||
+      concept.includes(`mes ${periodMonth}/${periodYear}`)
+    );
+
+    const isPayrollTransfer = concept.toLowerCase().includes('nómina') || concept.toLowerCase().includes('nomina');
+
+    if ((matchesReceiver || matchesNameInConcept) && matchesPeriod && isPayrollTransfer) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function isEmployeePayrollPaid(
@@ -7859,33 +7272,33 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
 
   // If PostgreSQL is available, execute with full ACID transactions and row locking
   if (dbPool) {
-    const initSnapshot = readDb();
-    const normChanged = normalizeAndFixTaxObligations(initSnapshot);
-    if (normChanged) {
-      try {
-        const freshForNorm = readDb();
-        if (normalizeAndFixTaxObligations(freshForNorm)) {
-          writeDb(freshForNorm);
-        }
-      } catch (normSyncErr) {
-        console.error('[Payroll Worker Tax Normalize Sync Warning]:', normSyncErr);
-      }
+    try {
+      await normalizeAndFixTaxObligationsPg();
+    } catch (normErr) {
+      console.error('[Payroll Worker PG Tax Normalize Error]:', normErr);
     }
 
     // 1. Process Payroll on day 26 or later of the corresponding month
     if (currentDay >= 26) {
-      // Find students who have hired active employees
-      const freshDiscovery = readDb();
-      let studentsWithEmployees = new Set((freshDiscovery.hiredEmployees || []).filter(e => e.status !== 'despedido').map(e => e.studentId));
+      // Find students who have hired active employees directly from PostgreSQL
+      const studentsWithEmployees = new Set<string>();
       try {
-        const empRes = await dbPool.query("SELECT DISTINCT alumno_id FROM empleados_contratados WHERE alumno_id IS NOT NULL AND (estado IS NULL OR estado != 'despedido')");
+        const empRes = await safeDbQuery(
+          `SELECT DISTINCT e.alumno_id
+           FROM empleados_contratados e
+           INNER JOIN cuentas c ON c.id = e.alumno_id
+           WHERE e.alumno_id IS NOT NULL
+             AND (e.estado IS NULL OR e.estado != 'despedido')
+             AND c.role = 'student'
+           ORDER BY e.alumno_id ASC`
+        );
         if (empRes && empRes.rows) {
           empRes.rows.forEach((r: any) => {
-            if (r.alumno_id) studentsWithEmployees.add(r.alumno_id);
+            if (r.alumno_id) studentsWithEmployees.add(String(r.alumno_id));
           });
         }
       } catch (e) {
-        // Fallback to memory set
+        console.error('[Payroll Worker PG Employee Discovery Error]:', e);
       }
 
       for (const studentId of studentsWithEmployees) {
@@ -7901,28 +7314,23 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
             const studentRow = studentRes.rows[0];
             if (studentRow.role !== 'student') return;
 
-            // Fetch active hired employees for this student (excluding dismissed)
-            let myEmployees: any[] = [];
+            // Fetch active hired employees for this student directly from PostgreSQL (excluding dismissed)
             const empDbRes = await client.query(
               "SELECT * FROM empleados_contratados WHERE alumno_id = $1 AND (estado IS NULL OR estado != 'despedido') ORDER BY fecha_contratacion ASC",
               [studentId]
             );
-            if (empDbRes && empDbRes.rows && empDbRes.rows.length > 0) {
-              myEmployees = empDbRes.rows.map((r: any) => ({
-                id: r.id,
-                studentId: r.alumno_id,
-                employeeName: r.nombre_empleado,
-                grossSalaryMonthly: Number(r.sueldo_bruto_mensual),
-                hireDate: r.fecha_contratacion ? new Date(r.fecha_contratacion).toISOString() : undefined,
-                jobOfferId: r.oferta_id,
-                gender: r.genero,
-                age: r.edad,
-                role: r.puesto,
-                status: r.estado || 'activo'
-              }));
-            } else {
-              myEmployees = (readDb().hiredEmployees || []).filter(e => e.studentId === studentId && e.status !== 'despedido');
-            }
+            const myEmployees: any[] = (empDbRes?.rows || []).map((r: any) => ({
+              id: r.id,
+              studentId: r.alumno_id,
+              employeeName: r.nombre_empleado,
+              grossSalaryMonthly: Number(r.sueldo_bruto_mensual),
+              hireDate: r.fecha_contratacion ? new Date(r.fecha_contratacion).toISOString() : undefined,
+              jobOfferId: r.oferta_id,
+              gender: r.genero,
+              age: r.edad,
+              role: r.puesto,
+              status: r.estado || 'activo'
+            }));
 
             if (myEmployees.length === 0) return;
 
@@ -8937,318 +8345,442 @@ async function checkAndProcessAutomatedElectricity(_db?: DatabaseSchema): Promis
   if (dbPool) {
     let modified = false;
 
-    // 0. Standardize existing electricity bills due date to day 1 synchronously on fresh snapshot
+    // 0. Standardize existing electricity bills due date to day 1 directly in PostgreSQL
     try {
-      const freshForNormalize = readDb();
-      let normDirty = false;
-      for (const bill of freshForNormalize.electricityBills || []) {
-        if (bill.dueDate) {
-          const d = new Date(bill.dueDate);
-          if (d.getDate() !== 1) {
-            d.setDate(1);
-            bill.dueDate = d.toISOString();
-            normDirty = true;
-          }
+      const normRes = await safeDbQuery(
+        `SELECT id, fecha_vencimiento FROM facturas_electricidad WHERE fecha_vencimiento IS NOT NULL AND COALESCE(estado, '') != 'anulada'`
+      );
+      const normalizedIds = new Map<string, string>();
+      for (const row of normRes?.rows || []) {
+        const d = new Date(row.fecha_vencimiento);
+        if (!isNaN(d.getTime()) && d.getDate() !== 1) {
+          d.setDate(1);
+          const normIso = d.toISOString();
+          await safeDbQuery(
+            `UPDATE facturas_electricidad SET fecha_vencimiento = $1 WHERE id = $2`,
+            [normIso, String(row.id)]
+          );
+          normalizedIds.set(String(row.id), normIso);
+          modified = true;
         }
       }
-      if (normDirty) {
-        writeDb(freshForNormalize);
-        modified = true;
+      if (normalizedIds.size > 0) {
+        try {
+          const freshForNormalize = readDb();
+          let normDirty = false;
+          for (const bill of freshForNormalize.electricityBills || []) {
+            const normIso = normalizedIds.get(bill.id);
+            if (normIso && bill.dueDate !== normIso) {
+              bill.dueDate = normIso;
+              normDirty = true;
+            }
+          }
+          if (normDirty) {
+            writeDb(freshForNormalize);
+          }
+        } catch (cacheNormErr) {
+          console.error('[Electricity Normalize Post-PG Cache Warning]:', cacheNormErr);
+        }
       }
     } catch (normErr) {
-      console.error('[Electricity Normalize Sync Warning]:', normErr);
+      console.error('[Electricity Normalize PG Error]:', normErr);
     }
 
-    // 0b. Filter out erroneous pre-contract bills, refunding paid ones atomically in PG first
-    const discoveryForRefunds = readDb();
-    const contractsForDiscovery = discoveryForRefunds.electricityContracts || [];
-    for (const bill of discoveryForRefunds.electricityBills || []) {
-      const contract = contractsForDiscovery.find(c => c.studentId === bill.studentId && c.status === 'active');
-      if (!contract) continue;
-      const cDate = new Date(contract.contractDate || Date.now());
-      const cYear = cDate.getFullYear();
-      const cMonth = cDate.getMonth() + 1;
-      if (bill.periodYear < cYear || (bill.periodYear === cYear && bill.periodMonth < cMonth)) {
-        let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
-        if (bill.status === 'pagado') {
-          const refundKey = `refund_elec_${bill.id}`;
-          try {
-            refundPostCommit = await withPostgresTransaction(async (client) => {
-              const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
-              if (checkIdem.rows.length > 0) return { refunded: false };
-
-              const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [bill.studentId]);
-              if (accRes.rows.length === 0) return { refunded: false };
-
-              const currentBalance = Number(accRes.rows[0].saldo);
-              const newBalance = Math.round((currentBalance + bill.totalAmount) * 100) / 100;
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, bill.studentId]);
-
-              const movId = generateId('mov-refund');
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'iberluz-comercializadora', 'IberLuz Suministro Eléctrico S.A.', 'ES00-IBER-LUZ-0000', $2, $5, $6)`,
-                [movId, bill.studentId, bill.totalAmount, `Abono por regularización factura eléctrica pre-contrato Mes ${bill.periodMonth}/${bill.periodYear}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
-              );
-
-              await client.query("UPDATE facturas_electricidad SET estado = 'anulada' WHERE id = $1", [bill.id]).catch(() => {});
-
-              await client.query(
-                "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
-                [refundKey, JSON.stringify({ refunded: true, amount: bill.totalAmount })]
-              );
-
-              return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
-            });
-          } catch (refundErr) {
-            console.error('[Electricity Refund Error]:', refundErr);
-            continue;
-          }
-        }
-
-        try {
-          const freshDb = readDb();
-          if (!freshDb.users) freshDb.users = [];
-          const studentIdx = freshDb.users.findIndex(u => u.id === bill.studentId);
-          if (studentIdx === -1 && freshDb.users.length <= 1 && bill.studentId !== 'profesor-1') {
-            console.warn('[Electricity Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
-            continue;
-          }
-
-          let dbDirty = false;
-          if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
-            const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
-            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
-              (t.senderId === bill.studentId || t.receiverId === bill.studentId) &&
-              Date.parse(t.timestamp) > confirmedTimeMs
-            );
-            if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
-              freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
-              dbDirty = true;
-            }
-            if (freshDb.transfers) {
-              const prevLen = freshDb.transfers.length;
-              freshDb.transfers = freshDb.transfers.filter(t => !t.concept.includes(`factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear}`));
-              if (freshDb.transfers.length !== prevLen) dbDirty = true;
-            }
-          }
-          if (freshDb.electricityBills) {
-            const prevLen = freshDb.electricityBills.length;
-            freshDb.electricityBills = freshDb.electricityBills.filter(b => b.id !== bill.id);
-            if (freshDb.electricityBills.length !== prevLen) dbDirty = true;
-          }
-          if (dbDirty) {
-            writeDb(freshDb);
-            modified = true;
-          }
-        } catch (localSyncErr) {
-          console.error('[Electricity Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
-        }
-      }
-    }
-
-    // 1. Generate bill for previous completed month if not existing
-    const genSnapshot = readDb();
-    for (const contract of (genSnapshot.electricityContracts || []).filter(c => c.status === 'active')) {
-      const existingBill = (genSnapshot.electricityBills || []).find(
-        b => b.studentId === contract.studentId && b.periodMonth === prevMonth && b.periodYear === prevYear
-      );
-      if (!existingBill) {
-        const newBill = calculateElectricityForStudent(contract.studentId, prevMonth, prevYear, genSnapshot);
-        if (newBill) {
-          await syncElectricityBillToSupabase(newBill);
-          try {
-            const freshDb = readDb();
-            if (!freshDb.electricityBills) freshDb.electricityBills = [];
-            const alreadyInFresh = freshDb.electricityBills.some(
-              b => b.id === newBill.id || (b.studentId === newBill.studentId && b.periodMonth === prevMonth && b.periodYear === prevYear)
-            );
-            if (!alreadyInFresh) {
-              freshDb.electricityBills.push(newBill);
-              writeDb(freshDb);
-            }
-            modified = true;
-          } catch (localSyncErr) {
-            console.error('[Electricity Bill Gen Post-Sync db.json Warning]:', localSyncErr);
-          }
-        }
-      }
-    }
-
-    // 2. Automated electricity payment on the 1st of each month (or any time past due date)
-    if (currentDay >= 1) {
-      const paySnapshot = readDb();
-      const pendingBills = (paySnapshot.electricityBills || []).filter(
-        b => b.status === 'pendiente' && new Date(b.dueDate) <= now
+    // 0b. Filter out erroneous pre-contract bills directly from PostgreSQL, refunding paid ones atomically in PG
+    try {
+      const preContractRes = await safeDbQuery(
+        `SELECT f.*, c.fecha_contrato AS contract_date
+         FROM facturas_electricidad f
+         JOIN contratos_electricos c ON c.alumno_id = f.alumno_id AND c.estado = 'active'
+         WHERE COALESCE(f.estado, '') != 'anulada'`
       );
 
-      for (const bill of pendingBills) {
-        const student = (paySnapshot.users || []).find(u => u.id === bill.studentId && u.role === 'student');
-        if (!student) continue;
+      for (const row of preContractRes?.rows || []) {
+        const bill = mapElectricityBillRowFromPg(row);
+        const cDate = new Date(row.contract_date || Date.now());
+        const cYear = cDate.getFullYear();
+        const cMonth = cDate.getMonth() + 1;
+        if (bill.periodYear < cYear || (bill.periodYear === cYear && bill.periodMonth < cMonth)) {
+          let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
+          if (bill.status === 'pagado') {
+            const refundKey = `refund_elec_${bill.id}`;
+            try {
+              refundPostCommit = await withPostgresTransaction(async (client) => {
+                const checkIdem = await client.query(
+                  'SELECT clave FROM operaciones_idempotencia WHERE clave = $1 FOR UPDATE',
+                  [refundKey]
+                );
+                if (checkIdem.rows.length > 0) return { refunded: false };
 
-        const txId = generateId('tx');
-        const nowIso = now.toISOString();
-        const concept = `Pago domiciliado de factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear} (Nº ${bill.billNumber})`;
-        const rawIdemKey = `electricity_payment_${bill.studentId}_${bill.id || bill.billNumber}`;
+                const billLockRes = await client.query(
+                  'SELECT id, estado FROM facturas_electricidad WHERE id = $1 FOR UPDATE',
+                  [bill.id]
+                );
+                if (billLockRes.rows.length === 0 || billLockRes.rows[0].estado === 'anulada') {
+                  return { refunded: false };
+                }
 
-        let txOutcome: any = null;
-        try {
-          txOutcome = await executeWithIdempotency(rawIdemKey, async (key) => {
-            return await withPostgresTransaction(async (client) => {
-              const accRes = await client.query(
-                'SELECT id, alumno, saldo, account_number, usuario, password, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
-                [bill.studentId]
-              );
-              if (accRes.rows.length === 0) {
-                return { status: 'no_account' as const };
-              }
+                const accRes = await client.query(
+                  'SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
+                  [bill.studentId]
+                );
+                if (accRes.rows.length === 0) return { refunded: false };
 
-              const currentBal = Number(accRes.rows[0].saldo);
-              const studentDisplayName = accRes.rows[0].alumno || student.name;
-              if (currentBal < bill.totalAmount) {
-                return {
-                  status: 'insufficient_funds' as const,
-                  billId: bill.id,
-                  logEntry: {
-                    id: generateId('log'),
-                    action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
-                    details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${studentDisplayName}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${currentBal}€`,
-                    timestamp: nowIso,
-                    studentId: student.id,
-                    studentName: studentDisplayName
-                  }
-                };
-              }
+                const currentBalance = Number(accRes.rows[0].saldo);
+                const newBalance = Math.round((currentBalance + bill.totalAmount) * 100) / 100;
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, bill.studentId]);
 
-              const newBal = Math.round((currentBal - bill.totalAmount) * 100) / 100;
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, student.id]);
+                const movId = generateId('mov-refund');
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'iberluz-comercializadora', 'IberLuz Suministro Eléctrico S.A.', 'ES00-IBER-LUZ-0000', $2, $5, $6)`,
+                  [movId, bill.studentId, bill.totalAmount, `Abono por regularización factura eléctrica pre-contrato Mes ${bill.periodMonth}/${bill.periodYear}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
+                );
 
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                [
-                  txId + '-out',
-                  student.id,
-                  bill.totalAmount,
-                  nowIso,
-                  concept,
-                  student.id,
-                  studentDisplayName,
-                  accRes.rows[0].account_number,
-                  'iberluz-comercializadora',
-                  'IberLuz Comercializadora S.A.',
-                  'ES210001000299887722'
-                ]
-              );
+                await client.query("UPDATE facturas_electricidad SET estado = 'anulada' WHERE id = $1", [bill.id]);
 
-              const paidBillCopy: ElectricityBill = {
-                ...bill,
-                status: 'pagado',
-                paidDate: nowIso
-              };
-              await syncElectricityBillToSupabase(paidBillCopy, client);
+                const idemInsRes = await client.query(
+                  'INSERT INTO operaciones_idempotencia (clave, respuesta, fecha) VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP) ON CONFLICT (clave) DO NOTHING RETURNING clave',
+                  [refundKey, JSON.stringify({ refunded: true, amount: bill.totalAmount })]
+                );
+                if (idemInsRes.rows.length === 0) {
+                  throw new Error(`Reembolso eléctrico duplicado detectado para ${refundKey}`);
+                }
 
-              const transfer: Transfer = {
-                id: txId,
-                senderId: student.id,
-                senderName: studentDisplayName,
-                senderAccount: accRes.rows[0].account_number,
-                receiverId: 'iberluz-comercializadora',
-                receiverName: 'IberLuz Comercializadora S.A.',
-                receiverAccount: 'ES210001000299887722',
-                amount: bill.totalAmount,
-                concept,
-                timestamp: nowIso
-              };
+                return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
+              });
+            } catch (refundErr) {
+              console.error('[Electricity Refund Error]:', refundErr);
+              continue;
+            }
+          } else {
+            try {
+              await withPostgresTransaction(async (client) => {
+                await client.query(
+                  "UPDATE facturas_electricidad SET estado = 'anulada' WHERE id = $1 AND COALESCE(estado, '') != 'anulada'",
+                  [bill.id]
+                );
+              });
+            } catch (voidErr) {
+              console.error('[Electricity Pre-Contract Void Error]:', voidErr);
+              continue;
+            }
+          }
 
-              const logEntry = {
-                id: `log_elec_${bill.id || bill.billNumber}`,
-                action: 'ELECTRICITY_AUTOMATED_PAYMENT',
-                details: `Pago automático de electricidad IberLuz realizado el día 1 para ${studentDisplayName}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
-                timestamp: nowIso,
-                studentId: student.id,
-                studentName: studentDisplayName
-              };
-
-              return {
-                status: 'paid' as const,
-                studentId: accRes.rows[0].id,
-                billId: bill.id,
-                paidDate: nowIso,
-                newBalance: newBal,
-                transfer,
-                logEntry,
-                committedAtIso: nowIso
-              };
-            }, key);
-          });
-        } catch (elecTxErr) {
-          console.error(`[Electricity Payment PG Error for Bill ${bill.billNumber}]:`, elecTxErr);
-          continue;
-        }
-
-        if (txOutcome && (txOutcome === true || txOutcome.status === 'paid')) {
+          modified = true;
           try {
             const freshDb = readDb();
             if (!freshDb.users) freshDb.users = [];
-            if (!freshDb.electricityBills) freshDb.electricityBills = [];
-            if (!freshDb.transfers) freshDb.transfers = [];
-            if (!freshDb.systemLogs) freshDb.systemLogs = [];
+            const studentIdx = freshDb.users.findIndex(u => u.id === bill.studentId);
+            if (studentIdx === -1 && freshDb.users.length <= 1 && bill.studentId !== 'profesor-1') {
+              console.warn('[Electricity Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+              continue;
+            }
 
-            const targetStudentId = txOutcome.studentId || bill.studentId;
-            const memStudent = freshDb.users.find(u => u.id === targetStudentId);
-            if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
-              console.warn('[Electricity Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
-            } else {
-              let dbDirty = false;
-              const memBill = freshDb.electricityBills.find(b => b.id === (txOutcome.billId || bill.id));
-              const paidDateToSet = txOutcome.paidDate || nowIso;
-              if (memBill && (memBill.status !== 'pagado' || memBill.paidDate !== paidDateToSet)) {
-                memBill.status = 'pagado';
-                memBill.paidDate = paidDateToSet;
+            let dbDirty = false;
+            if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
+              const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
+              const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
+                (t.senderId === bill.studentId || t.receiverId === bill.studentId) &&
+                Date.parse(t.timestamp) > confirmedTimeMs
+              );
+              if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
+                freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
                 dbDirty = true;
               }
-              if (txOutcome.newBalance !== undefined && memStudent) {
-                const confirmedTimeMs = Date.parse(txOutcome.committedAtIso || paidDateToSet);
-                const createdTxId = txOutcome.transfer?.id;
-                const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
-                  (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
-                  t.id !== createdTxId &&
-                  Date.parse(t.timestamp) > confirmedTimeMs
-                );
-                if (!hasNewerTransfer && memStudent.balance !== txOutcome.newBalance) {
-                  memStudent.balance = txOutcome.newBalance;
-                  dbDirty = true;
-                }
-              }
-              if (txOutcome.transfer && !freshDb.transfers.some(t => t.id === txOutcome.transfer.id)) {
-                freshDb.transfers.unshift(txOutcome.transfer);
-                dbDirty = true;
-              }
-              if (txOutcome.logEntry && !freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
-                freshDb.systemLogs.unshift(txOutcome.logEntry);
-                dbDirty = true;
-              }
-              if (dbDirty) {
-                writeDb(freshDb);
+              if (freshDb.transfers) {
+                const prevLen = freshDb.transfers.length;
+                freshDb.transfers = freshDb.transfers.filter(t => !t.concept.includes(`factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear}`));
+                if (freshDb.transfers.length !== prevLen) dbDirty = true;
               }
             }
-          } catch (localSyncErr) {
-            console.error('[Electricity Post-COMMIT db.json Sync Warning]:', localSyncErr);
-          }
-          modified = true;
-        } else if (txOutcome && txOutcome.status === 'insufficient_funds' && txOutcome.logEntry) {
-          try {
-            const freshDb = readDb();
-            if (!freshDb.systemLogs) freshDb.systemLogs = [];
-            if (!freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
-              freshDb.systemLogs.unshift(txOutcome.logEntry);
+            if (freshDb.electricityBills) {
+              const prevLen = freshDb.electricityBills.length;
+              freshDb.electricityBills = freshDb.electricityBills.filter(b => b.id !== bill.id);
+              if (freshDb.electricityBills.length !== prevLen) dbDirty = true;
+            }
+            if (dbDirty) {
               writeDb(freshDb);
             }
           } catch (localSyncErr) {
-            console.error('[Electricity Insufficient Funds Log Sync Warning]:', localSyncErr);
+            console.error('[Electricity Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
           }
         }
+      }
+    } catch (preContractQueryErr) {
+      console.error('[Electricity Pre-Contract PG Query Error]:', preContractQueryErr);
+    }
+
+    // 1. Generate bill for previous completed month directly from PostgreSQL state
+    try {
+      const [contractsPgRes, cuentasPgRes, acqPgRes, machPgRes, empPgRes, existingPrevBillsPgRes] = await Promise.all([
+        safeDbQuery(`SELECT * FROM contratos_electricos WHERE estado = 'active'`),
+        safeDbQuery(`SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas`),
+        safeDbQuery(`SELECT * FROM adquisiciones`),
+        safeDbQuery(`SELECT * FROM maquinaria_adquisiciones`),
+        safeDbQuery(`SELECT * FROM empleados_contratados WHERE COALESCE(estado, 'activo') != 'despedido'`),
+        safeDbQuery(
+          `SELECT alumno_id FROM facturas_electricidad WHERE mes = $1 AND anio = $2 AND COALESCE(estado, '') != 'anulada'`,
+          [prevMonth, prevYear]
+        )
+      ]);
+
+      const activeContractsPg = (contractsPgRes?.rows || []).map(mapElectricityContractRowFromPg);
+      const existingPrevStudentIds = new Set<string>(
+        (existingPrevBillsPgRes?.rows || []).map((r: any) => String(r.alumno_id))
+      );
+
+      if (activeContractsPg.length > 0) {
+        const pgSnapshot = {
+          users: (cuentasPgRes?.rows || []).map((r: any) => ({
+            id: String(r.id),
+            name: String(r.alumno || r.usuario || r.id),
+            username: String(r.usuario || r.id),
+            accountNumber: String(r.account_number || ''),
+            balance: Number(r.saldo || 0),
+            role: (r.role || 'student') as any,
+            level: (Number(r.level || 1) as 1 | 2 | 3)
+          })),
+          electricityContracts: activeContractsPg,
+          acquisitions: (acqPgRes?.rows || []).map(mapAcquisitionRowFromPg),
+          machineryAcquisitions: (machPgRes?.rows || []).map(mapMachineryRowFromPg),
+          hiredEmployees: (empPgRes?.rows || []).map(mapHiredEmployeeRow)
+        } as unknown as DatabaseSchema;
+
+        for (const contract of activeContractsPg) {
+          if (existingPrevStudentIds.has(contract.studentId)) continue;
+          const newBill = calculateElectricityForStudent(contract.studentId, prevMonth, prevYear, pgSnapshot);
+          if (newBill) {
+            try {
+              const existingPgRes = await safeDbQuery(
+                `SELECT id FROM facturas_electricidad WHERE alumno_id = $1 AND mes = $2 AND anio = $3 AND COALESCE(estado, '') != 'anulada' LIMIT 1`,
+                [contract.studentId, prevMonth, prevYear]
+              );
+              if (existingPgRes && existingPgRes.rows.length > 0) {
+                continue;
+              }
+              await syncElectricityBillToSupabase(newBill);
+              existingPrevStudentIds.add(contract.studentId);
+            } catch (billGenErr) {
+              console.error(
+                `[Electricity Bill Gen PG Error] Error persistiendo factura ${newBill.billNumber} (contrato ${contract.id}, alumno ${contract.studentId}, periodo ${prevMonth}/${prevYear}):`,
+                billGenErr
+              );
+              continue;
+            }
+            try {
+              const freshDb = readDb();
+              if (!freshDb.electricityBills) freshDb.electricityBills = [];
+              const alreadyInFresh = freshDb.electricityBills.some(
+                b => b.id === newBill.id || (b.studentId === newBill.studentId && b.periodMonth === prevMonth && b.periodYear === prevYear)
+              );
+              if (!alreadyInFresh) {
+                freshDb.electricityBills.push(newBill);
+                writeDb(freshDb);
+              }
+            } catch (localSyncErr) {
+              console.error('[Electricity Bill Gen Post-Sync db.json Warning]:', localSyncErr);
+            }
+            modified = true;
+          }
+        }
+      }
+    } catch (billGenLoadErr) {
+      console.error('[Electricity Bill Gen PG Load Error]:', billGenLoadErr);
+    }
+
+    // 2. Automated electricity payment on the 1st of each month (or any time past due date) directly from PostgreSQL
+    if (currentDay >= 1) {
+      try {
+        const dueBillsPgRes = await safeDbQuery(
+          `SELECT f.*, c.id AS student_acc_id, c.alumno AS student_acc_name, c.role AS student_acc_role
+           FROM facturas_electricidad f
+           JOIN cuentas c ON c.id = f.alumno_id
+           WHERE f.estado = 'pendiente'
+             AND f.fecha_vencimiento <= $1
+             AND c.role = 'student'
+           ORDER BY f.fecha_vencimiento ASC, f.id ASC`,
+          [now]
+        );
+
+        for (const row of dueBillsPgRes?.rows || []) {
+          const bill = mapElectricityBillRowFromPg(row);
+          const studentDisplayFromJoin = String(row.student_acc_name || bill.studentName || bill.studentId);
+
+          const txId = generateId('tx');
+          const nowIso = now.toISOString();
+          const concept = `Pago domiciliado de factura de electricidad IberLuz Mes ${bill.periodMonth}/${bill.periodYear} (Nº ${bill.billNumber})`;
+          const rawIdemKey = `electricity_payment_${bill.studentId}_${bill.id || bill.billNumber}`;
+
+          let txOutcome: any = null;
+          try {
+            txOutcome = await executeWithIdempotency(rawIdemKey, async (key) => {
+              return await withPostgresTransaction(async (client) => {
+                const billLockRes = await client.query(
+                  `SELECT id, estado, importe_total FROM facturas_electricidad WHERE id = $1 FOR UPDATE`,
+                  [bill.id]
+                );
+                if (billLockRes.rows.length === 0 || billLockRes.rows[0].estado !== 'pendiente') {
+                  return { status: 'already_processed' as const };
+                }
+
+                const accRes = await client.query(
+                  'SELECT id, alumno, saldo, account_number, usuario, password, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
+                  [bill.studentId]
+                );
+                if (accRes.rows.length === 0) {
+                  return { status: 'no_account' as const };
+                }
+
+                const currentBal = Number(accRes.rows[0].saldo);
+                const studentDisplayName = accRes.rows[0].alumno || studentDisplayFromJoin;
+                if (currentBal < bill.totalAmount) {
+                  return {
+                    status: 'insufficient_funds' as const,
+                    billId: bill.id,
+                    logEntry: {
+                      id: generateId('log'),
+                      action: 'ELECTRICITY_PAYMENT_FAILED_NO_FUNDS',
+                      details: `Intento de cargo automático de electricidad IberLuz el día 1 fallido por saldo insuficiente para ${studentDisplayName}: Factura ${bill.billNumber} (${bill.totalAmount}€). Saldo actual: ${currentBal}€`,
+                      timestamp: nowIso,
+                      studentId: bill.studentId,
+                      studentName: studentDisplayName
+                    }
+                  };
+                }
+
+                const newBal = Math.round((currentBal - bill.totalAmount) * 100) / 100;
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, bill.studentId]);
+
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                  [
+                    txId + '-out',
+                    bill.studentId,
+                    bill.totalAmount,
+                    nowIso,
+                    concept,
+                    bill.studentId,
+                    studentDisplayName,
+                    accRes.rows[0].account_number,
+                    'iberluz-comercializadora',
+                    'IberLuz Comercializadora S.A.',
+                    'ES210001000299887722'
+                  ]
+                );
+
+                const paidBillCopy: ElectricityBill = {
+                  ...bill,
+                  status: 'pagado',
+                  paidDate: nowIso
+                };
+                await syncElectricityBillToSupabase(paidBillCopy, client);
+
+                const transfer: Transfer = {
+                  id: txId,
+                  senderId: bill.studentId,
+                  senderName: studentDisplayName,
+                  senderAccount: accRes.rows[0].account_number,
+                  receiverId: 'iberluz-comercializadora',
+                  receiverName: 'IberLuz Comercializadora S.A.',
+                  receiverAccount: 'ES210001000299887722',
+                  amount: bill.totalAmount,
+                  concept,
+                  timestamp: nowIso
+                };
+
+                const logEntry = {
+                  id: `log_elec_${bill.id || bill.billNumber}`,
+                  action: 'ELECTRICITY_AUTOMATED_PAYMENT',
+                  details: `Pago automático de electricidad IberLuz realizado el día 1 para ${studentDisplayName}: Factura ${bill.billNumber} por importe de ${bill.totalAmount}€`,
+                  timestamp: nowIso,
+                  studentId: bill.studentId,
+                  studentName: studentDisplayName
+                };
+
+                return {
+                  status: 'paid' as const,
+                  studentId: accRes.rows[0].id,
+                  billId: bill.id,
+                  paidDate: nowIso,
+                  newBalance: newBal,
+                  transfer,
+                  logEntry,
+                  committedAtIso: nowIso
+                };
+              }, key);
+            });
+          } catch (elecTxErr) {
+            console.error(`[Electricity Payment PG Error for Bill ${bill.billNumber}]:`, elecTxErr);
+            continue;
+          }
+
+          if (txOutcome && (txOutcome === true || txOutcome.status === 'paid')) {
+            try {
+              const freshDb = readDb();
+              if (!freshDb.users) freshDb.users = [];
+              if (!freshDb.electricityBills) freshDb.electricityBills = [];
+              if (!freshDb.transfers) freshDb.transfers = [];
+              if (!freshDb.systemLogs) freshDb.systemLogs = [];
+
+              const targetStudentId = txOutcome.studentId || bill.studentId;
+              const memStudent = freshDb.users.find(u => u.id === targetStudentId);
+              if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
+                console.warn('[Electricity Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+              } else {
+                let dbDirty = false;
+                const memBill = freshDb.electricityBills.find(b => b.id === (txOutcome.billId || bill.id));
+                const paidDateToSet = txOutcome.paidDate || nowIso;
+                if (memBill && (memBill.status !== 'pagado' || memBill.paidDate !== paidDateToSet)) {
+                  memBill.status = 'pagado';
+                  memBill.paidDate = paidDateToSet;
+                  dbDirty = true;
+                }
+                if (txOutcome.newBalance !== undefined && memStudent) {
+                  const confirmedTimeMs = Date.parse(txOutcome.committedAtIso || paidDateToSet);
+                  const createdTxId = txOutcome.transfer?.id;
+                  const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                    (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
+                    t.id !== createdTxId &&
+                    Date.parse(t.timestamp) > confirmedTimeMs
+                  );
+                  if (!hasNewerTransfer && memStudent.balance !== txOutcome.newBalance) {
+                    memStudent.balance = txOutcome.newBalance;
+                    dbDirty = true;
+                  }
+                }
+                if (txOutcome.transfer && !freshDb.transfers.some(t => t.id === txOutcome.transfer.id)) {
+                  freshDb.transfers.unshift(txOutcome.transfer);
+                  dbDirty = true;
+                }
+                if (txOutcome.logEntry && !freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
+                  freshDb.systemLogs.unshift(txOutcome.logEntry);
+                  dbDirty = true;
+                }
+                if (dbDirty) {
+                  writeDb(freshDb);
+                }
+              }
+            } catch (localSyncErr) {
+              console.error('[Electricity Post-COMMIT db.json Sync Warning]:', localSyncErr);
+            }
+            modified = true;
+          } else if (txOutcome && txOutcome.status === 'insufficient_funds' && txOutcome.logEntry) {
+            try {
+              const freshDb = readDb();
+              if (!freshDb.systemLogs) freshDb.systemLogs = [];
+              if (!freshDb.systemLogs.some(l => l.id === txOutcome.logEntry.id)) {
+                freshDb.systemLogs.unshift(txOutcome.logEntry);
+                writeDb(freshDb);
+              }
+            } catch (localSyncErr) {
+              console.error('[Electricity Insufficient Funds Log Sync Warning]:', localSyncErr);
+            }
+          }
+        }
+      } catch (dueBillsErr) {
+        console.error('[Electricity Due Bills PG Query Error]:', dueBillsErr);
       }
     }
 
@@ -9387,346 +8919,426 @@ async function checkAndProcessAutomatedTelecom(_db?: DatabaseSchema): Promise<bo
 
   if (dbPool) {
     let modified = false;
-    const discoverySnapshot = readDb();
-    const activeContracts = (discoverySnapshot.telecomContracts || []).filter(c => c.status === 'active');
+    try {
+      const [contractsPgRes, cuentasPgRes, invoicesPgRes] = await Promise.all([
+        safeDbQuery(`SELECT * FROM contratos_telecom WHERE estado = 'active'`),
+        safeDbQuery(`SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas WHERE role = 'student'`),
+        safeDbQuery(`SELECT * FROM facturas_telecom`)
+      ]);
 
-    for (const contract of activeContracts) {
-      const studentSnapshot = (discoverySnapshot.users || []).find(u => u.id === contract.studentId && u.role === 'student');
-      if (!studentSnapshot) continue;
-
-      const cDate = new Date(contract.contractDate);
-      const startYear = cDate.getFullYear();
-      const startMonth = cDate.getMonth() + 1; // 1-indexed
-
-      // 1. Clean up any premature invoices created on contract sign-up date before the 1st of the following month
-      const freshForCleanup = readDb();
-      const prematureInvoices = (freshForCleanup.telecomInvoices || []).filter(inv => {
-        if (inv.contractId !== contract.id) return false;
-        const invDate = new Date(inv.issueDate);
-        const firstDueOfContract = new Date(startYear, startMonth, 1, 0, 0, 0);
-        return invDate < firstDueOfContract;
-      });
-
-      for (const premInv of prematureInvoices) {
-        let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
-        if (premInv.status === 'pagado') {
-          const refundKey = `refund_tel_${premInv.id}`;
-          try {
-            refundPostCommit = await withPostgresTransaction(async (client) => {
-              const checkIdem = await client.query('SELECT clave FROM operaciones_idempotencia WHERE clave = $1', [refundKey]);
-              if (checkIdem.rows.length > 0) return { refunded: false };
-
-              const accRes = await client.query('SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE', [studentSnapshot.id]);
-              if (accRes.rows.length === 0) return { refunded: false };
-
-              const currentBalance = Number(accRes.rows[0].saldo);
-              const newBalance = Math.round((currentBalance + premInv.totalAmount) * 100) / 100;
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentSnapshot.id]);
-
-              const movId = generateId('mov-refund');
-              await client.query(
-                `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                 VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'telecom-provider', 'Compañía Telecomunicaciones', 'ES00-TEL-0000-0000', $2, $5, $6)`,
-                [movId, studentSnapshot.id, premInv.totalAmount, `Abono por regularización factura telecom pre-contrato ${premInv.invoiceNumber}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
-              );
-
-              await client.query("UPDATE facturas_telecom SET estado = 'anulada' WHERE id = $1", [premInv.id]).catch(() => {});
-
-              await client.query(
-                "INSERT INTO operaciones_idempotencia (clave, resultado, estado) VALUES ($1, $2, 'COMPLETED') ON CONFLICT (clave) DO NOTHING",
-                [refundKey, JSON.stringify({ refunded: true, amount: premInv.totalAmount })]
-              );
-
-              return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
-            });
-          } catch (refundErr) {
-            console.error('[Telecom Refund Error]:', refundErr);
-            continue;
-          }
-        }
-
-        try {
-          const freshDb = readDb();
-          if (!freshDb.users) freshDb.users = [];
-          const studentIdx = freshDb.users.findIndex(u => u.id === studentSnapshot.id);
-          if (studentIdx === -1 && freshDb.users.length <= 1 && studentSnapshot.id !== 'profesor-1') {
-            console.warn('[Telecom Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
-            continue;
-          }
-
-          let dbDirty = false;
-          if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
-            const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
-            const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
-              (t.senderId === studentSnapshot.id || t.receiverId === studentSnapshot.id) &&
-              Date.parse(t.timestamp) > confirmedTimeMs
-            );
-            if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
-              freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
-              dbDirty = true;
-            }
-            if (freshDb.transfers) {
-              const prevLen = freshDb.transfers.length;
-              freshDb.transfers = freshDb.transfers.filter(t => !(t.senderId === studentSnapshot.id && t.amount === premInv.totalAmount && t.concept.includes(premInv.invoiceNumber)));
-              if (freshDb.transfers.length !== prevLen) dbDirty = true;
-            }
-          }
-          if (freshDb.telecomInvoices) {
-            const prevLen = freshDb.telecomInvoices.length;
-            freshDb.telecomInvoices = freshDb.telecomInvoices.filter(i => i.id !== premInv.id);
-            if (freshDb.telecomInvoices.length !== prevLen) dbDirty = true;
-          }
-          if (dbDirty) {
-            writeDb(freshDb);
-            modified = true;
-          }
-        } catch (localSyncErr) {
-          console.error('[Telecom Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
-        }
+      const activeContracts = (contractsPgRes?.rows || []).map(mapTelecomContractRowFromPg);
+      const studentsById = new Map<string, User>();
+      for (const r of cuentasPgRes?.rows || []) {
+        const u: User = {
+          id: String(r.id),
+          name: String(r.alumno || r.usuario || r.id),
+          username: String(r.usuario || r.id),
+          accountNumber: String(r.account_number || ''),
+          balance: Number(r.saldo || 0),
+          role: 'student',
+          level: (Number(r.level || 1) as 1 | 2 | 3)
+        };
+        studentsById.set(u.id, u);
+        if (u.username) studentsById.set(u.username.toLowerCase(), u);
       }
 
-      // 2. Process billing for any completed month where payment is due (due on 1st of month M+1)
-      let curY = startYear;
-      let curM = startMonth;
+      const pgInvoices = (invoicesPgRes?.rows || []).map(mapTelecomInvoiceRowFromPg);
 
-      while (curY < nowYear || (curY === nowYear && curM <= nowMonth)) {
-        const paymentDueDate = new Date(curY, curM, 1, 9, 0, 0);
+      for (const contract of activeContracts) {
+        const studentSnapshot = studentsById.get(contract.studentId) || studentsById.get(String(contract.studentId).toLowerCase());
+        if (!studentSnapshot) continue;
 
-        if (now >= paymentDueDate) {
-          const periodSnapshot = readDb();
-          const existingInvoice = (periodSnapshot.telecomInvoices || []).find(
-            inv => inv.contractId === contract.id && inv.periodMonth === curM && inv.periodYear === curY
-          );
+        const cDate = new Date(contract.contractDate);
+        const startYear = cDate.getFullYear();
+        const startMonth = cDate.getMonth() + 1; // 1-indexed
 
-          if (!existingInvoice) {
-            const daysInMonth = new Date(curY, curM, 0).getDate();
-            let baseAmount = contract.monthlyPrice;
-            let isProrated = false;
-            let activeDays = daysInMonth;
+        // 1. Clean up any premature invoices directly from PostgreSQL records
+        const firstDueOfContract = new Date(startYear, startMonth, 1, 0, 0, 0);
+        const prematureInvoices = pgInvoices.filter(inv => {
+          if (inv.contractId !== contract.id) return false;
+          if ((inv.status as string) === 'anulada') return false;
+          const invDate = new Date(inv.issueDate);
+          return invDate < firstDueOfContract;
+        });
 
-            if (curY === startYear && curM === startMonth) {
-              const startDay = cDate.getDate();
-              activeDays = Math.max(1, daysInMonth - startDay + 1);
-              baseAmount = Math.round((contract.monthlyPrice * (activeDays / daysInMonth)) * 100) / 100;
-              isProrated = true;
-            }
-
-            const ivaAmount = Math.round((baseAmount * 0.21) * 100) / 100;
-            const totalAmount = Math.round((baseAmount + ivaAmount) * 100) / 100;
-
-            const invoiceNumber = `TEL-${curY}-${String(curM).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
-            const invoiceConcept = isProrated
-              ? `Cuota proporcional de Servicio ${contract.planName} (${activeDays}/${daysInMonth} días del mes de alta ${curM}/${curY})`
-              : `Cuota Mensual de Servicio ${contract.planName} (Mes ${curM}/${curY})`;
-
-            const invoiceId = generateId('tel_inv');
-            const baseInvoice: TelecomInvoice = {
-              id: invoiceId,
-              invoiceNumber,
-              studentId: studentSnapshot.id,
-              studentName: studentSnapshot.name,
-              companyName: studentSnapshot.name,
-              nifCif: 'B-' + Math.floor(10000000 + Math.random() * 90000000),
-              contractId: contract.id,
-              planName: contract.planName,
-              provider: contract.provider,
-              periodMonth: curM,
-              periodYear: curY,
-              issueDate: paymentDueDate.toISOString(),
-              dueDate: paymentDueDate.toISOString(),
-              subtotal: baseAmount,
-              ivaRate: 21,
-              ivaAmount,
-              totalAmount,
-              status: 'pendiente',
-              items: [
-                {
-                  concept: invoiceConcept,
-                  amount: baseAmount
-                }
-              ],
-              paymentMethod: 'Adeudo directo automático en cuenta (1 de mes)'
-            };
-
-            const txId = generateId('tx');
-            const nowIso = now.toISOString();
-            const transferConcept = `Pago domiciliado cuota telecomunicaciones ${contract.planName} (${curM}/${curY})`;
-            const rawIdemKey = `telecom_payment_${contract.studentId}_${contract.id}_${curY}_${curM}`;
-
-            let txResult: any = null;
+        for (const premInv of prematureInvoices) {
+          let refundPostCommit: { refunded: boolean; newBalance?: number; committedAtIso?: string } | null = null;
+          if (premInv.status === 'pagado') {
+            const refundKey = `refund_tel_${premInv.id}`;
             try {
-              txResult = await executeWithIdempotency(rawIdemKey, async (key) => {
-                return await withPostgresTransaction(async (client) => {
-                  const accRes = await client.query(
-                    'SELECT id, alumno, saldo, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
-                    [studentSnapshot.id]
-                  );
-                  if (accRes.rows.length === 0) {
-                    const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
-                    await syncTelecomInvoiceToSupabase(pendingInv, client);
-                    return { outcome: 'no_account' as const, invoice: pendingInv };
-                  }
+              refundPostCommit = await withPostgresTransaction(async (client) => {
+                const checkIdem = await client.query(
+                  'SELECT clave FROM operaciones_idempotencia WHERE clave = $1 FOR UPDATE',
+                  [refundKey]
+                );
+                if (checkIdem.rows.length > 0) return { refunded: false };
 
-                  const currentBal = Number(accRes.rows[0].saldo);
-                  const studentDisplayName = accRes.rows[0].alumno || studentSnapshot.name;
-                  if (currentBal >= totalAmount) {
-                    const newBal = Math.round((currentBal - totalAmount) * 100) / 100;
-                    await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, studentSnapshot.id]);
+                const invLockRes = await client.query(
+                  'SELECT id, estado FROM facturas_telecom WHERE id = $1 FOR UPDATE',
+                  [premInv.id]
+                );
+                if (invLockRes.rows.length > 0 && invLockRes.rows[0].estado === 'anulada') {
+                  return { refunded: false };
+                }
 
-                    await client.query(
-                      `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-                       VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-                      [
-                        txId + '-out',
-                        studentSnapshot.id,
-                        totalAmount,
-                        nowIso,
-                        transferConcept,
-                        studentSnapshot.id,
-                        studentDisplayName,
-                        accRes.rows[0].account_number,
-                        'telecom-provider',
-                        contract.provider,
-                        'ES880004000199223344'
-                      ]
-                    );
+                const accRes = await client.query(
+                  'SELECT id, saldo, alumno, usuario, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
+                  [studentSnapshot.id]
+                );
+                if (accRes.rows.length === 0) return { refunded: false };
 
-                    const paidInv: TelecomInvoice = {
-                      ...baseInvoice,
-                      status: 'pagado',
-                      paidDate: paymentDueDate.toISOString()
-                    };
-                    await syncTelecomInvoiceToSupabase(paidInv, client);
+                const currentBalance = Number(accRes.rows[0].saldo);
+                const newBalance = Math.round((currentBalance + premInv.totalAmount) * 100) / 100;
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentSnapshot.id]);
 
-                    const transfer: Transfer = {
-                      id: txId,
-                      senderId: studentSnapshot.id,
-                      senderName: studentDisplayName,
-                      senderAccount: accRes.rows[0].account_number,
-                      receiverId: 'telecom-provider',
-                      receiverName: contract.provider,
-                      receiverAccount: 'ES880004000199223344',
-                      amount: totalAmount,
-                      concept: transferConcept,
-                      timestamp: paymentDueDate.toISOString()
-                    };
+                const movId = generateId('mov-refund');
+                await client.query(
+                  `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                   VALUES ($1, $2, 'DEPOSIT', $3, NOW(), $4, 'telecom-provider', 'Compañía Telecomunicaciones', 'ES00-TEL-0000-0000', $2, $5, $6)`,
+                  [movId, studentSnapshot.id, premInv.totalAmount, `Abono por regularización factura telecom pre-contrato ${premInv.invoiceNumber}`, accRes.rows[0].alumno || accRes.rows[0].usuario, accRes.rows[0].account_number]
+                );
 
-                    const logEntry = {
-                      id: `log_tel_${contract.id}_${curY}_${curM}`,
-                      action: 'TELECOM_AUTOMATED_PAYMENT',
-                      details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${studentDisplayName}: ${totalAmount}€ (IVA incl.)`,
-                      timestamp: paymentDueDate.toISOString(),
-                      studentId: studentSnapshot.id,
-                      studentName: studentDisplayName
-                    };
+                await client.query("UPDATE facturas_telecom SET estado = 'anulada' WHERE id = $1", [premInv.id]);
 
-                    return {
-                      outcome: 'paid' as const,
-                      studentId: accRes.rows[0].id,
-                      invoice: paidInv,
-                      newBalance: newBal,
-                      transfer,
-                      logEntry,
-                      committedAtIso: paymentDueDate.toISOString()
-                    };
-                  } else {
-                    const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
-                    await syncTelecomInvoiceToSupabase(pendingInv, client);
+                const idemInsRes = await client.query(
+                  'INSERT INTO operaciones_idempotencia (clave, respuesta, fecha) VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP) ON CONFLICT (clave) DO NOTHING RETURNING clave',
+                  [refundKey, JSON.stringify({ refunded: true, amount: premInv.totalAmount })]
+                );
+                if (idemInsRes.rows.length === 0) {
+                  throw new Error(`Reembolso telecom duplicado detectado para ${refundKey}`);
+                }
 
-                    const logEntry = {
-                      id: generateId('log'),
-                      action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
-                      details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${studentDisplayName}: ${totalAmount}€. Saldo actual: ${currentBal}€`,
-                      timestamp: nowIso,
-                      studentId: studentSnapshot.id,
-                      studentName: studentDisplayName
-                    };
-
-                    return {
-                      outcome: 'insufficient_funds' as const,
-                      studentId: accRes.rows[0].id,
-                      invoice: pendingInv,
-                      logEntry
-                    };
-                  }
-                }, key);
+                return { refunded: true, newBalance, committedAtIso: new Date().toISOString() };
               });
-            } catch (telTxErr) {
-              console.error(`[Telecom Billing PG Error for Contract ${contract.id} ${curM}/${curY}]:`, telTxErr);
-              curM++;
-              if (curM > 12) {
-                curM = 1;
-                curY++;
-              }
+            } catch (refundErr) {
+              console.error(
+                `[Telecom Refund Error] Factura ${premInv.invoiceNumber} (${premInv.id}), contrato ${contract.id}, alumno ${studentSnapshot.id}, periodo ${premInv.periodMonth}/${premInv.periodYear}:`,
+                refundErr
+              );
+              continue;
+            }
+          } else {
+            try {
+              await withPostgresTransaction(async (client) => {
+                await client.query(
+                  "UPDATE facturas_telecom SET estado = 'anulada' WHERE id = $1 AND COALESCE(estado, '') != 'anulada'",
+                  [premInv.id]
+                );
+              });
+            } catch (voidErr) {
+              console.error(
+                `[Telecom Premature Invoice Void Error] Factura ${premInv.invoiceNumber} (${premInv.id}), contrato ${contract.id}, alumno ${studentSnapshot.id}, periodo ${premInv.periodMonth}/${premInv.periodYear}:`,
+                voidErr
+              );
+              continue;
+            }
+          }
+
+          (premInv as any).status = 'anulada';
+          modified = true;
+
+          try {
+            const freshDb = readDb();
+            if (!freshDb.users) freshDb.users = [];
+            const studentIdx = freshDb.users.findIndex(u => u.id === studentSnapshot.id);
+            if (studentIdx === -1 && freshDb.users.length <= 1 && studentSnapshot.id !== 'profesor-1') {
+              console.warn('[Telecom Refund Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
               continue;
             }
 
-            if (txResult && txResult.invoice) {
-              try {
-                const freshDb = readDb();
-                if (!freshDb.users) freshDb.users = [];
-                if (!freshDb.telecomInvoices) freshDb.telecomInvoices = [];
-                if (!freshDb.transfers) freshDb.transfers = [];
-                if (!freshDb.systemLogs) freshDb.systemLogs = [];
-
-                const targetStudentId = txResult.studentId || studentSnapshot.id;
-                const memStudent = freshDb.users.find(u => u.id === targetStudentId);
-                if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
-                  console.warn('[Telecom Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
-                } else {
-                  let dbDirty = false;
-                  const invToSave: TelecomInvoice = txResult.invoice;
-                  const existingInvIdx = freshDb.telecomInvoices.findIndex(
-                    i => i.id === invToSave.id || (i.contractId === invToSave.contractId && i.periodMonth === invToSave.periodMonth && i.periodYear === invToSave.periodYear)
-                  );
-                  if (existingInvIdx === -1) {
-                    freshDb.telecomInvoices.unshift(invToSave);
-                    dbDirty = true;
-                  }
-
-                  if (txResult.outcome === 'paid') {
-                    if (txResult.newBalance !== undefined && memStudent) {
-                      const confirmedTimeMs = Date.parse(txResult.committedAtIso || invToSave.paidDate || nowIso);
-                      const createdTxId = txResult.transfer?.id;
-                      const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
-                        (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
-                        t.id !== createdTxId &&
-                        Date.parse(t.timestamp) > confirmedTimeMs
-                      );
-                      if (!hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
-                        memStudent.balance = txResult.newBalance;
-                        dbDirty = true;
-                      }
-                    }
-                    if (txResult.transfer && !freshDb.transfers.some(t => t.id === txResult.transfer.id)) {
-                      freshDb.transfers.unshift(txResult.transfer);
-                      dbDirty = true;
-                    }
-                  }
-
-                  if (txResult.logEntry && !freshDb.systemLogs.some(l => l.id === txResult.logEntry.id)) {
-                    freshDb.systemLogs.unshift(txResult.logEntry);
-                    dbDirty = true;
-                  }
-
-                  if (dbDirty) {
-                    writeDb(freshDb);
-                  }
-                }
-              } catch (localSyncErr) {
-                console.error('[Telecom Post-COMMIT db.json Sync Warning]:', localSyncErr);
+            let dbDirty = false;
+            if (refundPostCommit?.refunded && studentIdx !== -1 && refundPostCommit.newBalance !== undefined) {
+              const confirmedTimeMs = Date.parse(refundPostCommit.committedAtIso || '');
+              const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && (freshDb.transfers || []).some(t =>
+                (t.senderId === studentSnapshot.id || t.receiverId === studentSnapshot.id) &&
+                Date.parse(t.timestamp) > confirmedTimeMs
+              );
+              if (!hasNewerTransfer && freshDb.users[studentIdx].balance !== refundPostCommit.newBalance) {
+                freshDb.users[studentIdx].balance = refundPostCommit.newBalance;
+                dbDirty = true;
               }
-              modified = true;
+              if (freshDb.transfers) {
+                const prevLen = freshDb.transfers.length;
+                freshDb.transfers = freshDb.transfers.filter(t => !(t.senderId === studentSnapshot.id && t.amount === premInv.totalAmount && t.concept.includes(premInv.invoiceNumber)));
+                if (freshDb.transfers.length !== prevLen) dbDirty = true;
+              }
             }
+            if (freshDb.telecomInvoices) {
+              const prevLen = freshDb.telecomInvoices.length;
+              freshDb.telecomInvoices = freshDb.telecomInvoices.filter(i => i.id !== premInv.id);
+              if (freshDb.telecomInvoices.length !== prevLen) dbDirty = true;
+            }
+            if (dbDirty) {
+              writeDb(freshDb);
+            }
+          } catch (localSyncErr) {
+            console.error('[Telecom Refund Post-COMMIT db.json Sync Warning]:', localSyncErr);
           }
         }
 
-        curM++;
-        if (curM > 12) {
-          curM = 1;
-          curY++;
+        // 2. Process billing for any completed month where payment is due (due on 1st of month M+1)
+        let curY = startYear;
+        let curM = startMonth;
+
+        while (curY < nowYear || (curY === nowYear && curM <= nowMonth)) {
+          const paymentDueDate = new Date(curY, curM, 1, 9, 0, 0);
+
+          if (now >= paymentDueDate) {
+            const existingPgForPeriod = pgInvoices.find(
+              inv => inv.contractId === contract.id && inv.periodMonth === curM && inv.periodYear === curY
+            );
+
+            if (!existingPgForPeriod) {
+              const daysInMonth = new Date(curY, curM, 0).getDate();
+              let baseAmount = contract.monthlyPrice;
+              let isProrated = false;
+              let activeDays = daysInMonth;
+
+              if (curY === startYear && curM === startMonth) {
+                const startDay = cDate.getDate();
+                activeDays = Math.max(1, daysInMonth - startDay + 1);
+                baseAmount = Math.round((contract.monthlyPrice * (activeDays / daysInMonth)) * 100) / 100;
+                isProrated = true;
+              }
+
+              const ivaAmount = Math.round((baseAmount * 0.21) * 100) / 100;
+              const totalAmount = Math.round((baseAmount + ivaAmount) * 100) / 100;
+
+              const invoiceNumber = `TEL-${curY}-${String(curM).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
+              const invoiceConcept = isProrated
+                ? `Cuota proporcional de Servicio ${contract.planName} (${activeDays}/${daysInMonth} días del mes de alta ${curM}/${curY})`
+                : `Cuota Mensual de Servicio ${contract.planName} (Mes ${curM}/${curY})`;
+
+              const invoiceId = generateId('tel_inv');
+              const baseInvoice: TelecomInvoice = {
+                id: invoiceId,
+                invoiceNumber,
+                studentId: studentSnapshot.id,
+                studentName: studentSnapshot.name,
+                companyName: studentSnapshot.name,
+                nifCif: 'B-' + Math.floor(10000000 + Math.random() * 90000000),
+                contractId: contract.id,
+                planName: contract.planName,
+                provider: contract.provider,
+                periodMonth: curM,
+                periodYear: curY,
+                issueDate: paymentDueDate.toISOString(),
+                dueDate: paymentDueDate.toISOString(),
+                subtotal: baseAmount,
+                ivaRate: 21,
+                ivaAmount,
+                totalAmount,
+                status: 'pendiente',
+                items: [
+                  {
+                    concept: invoiceConcept,
+                    amount: baseAmount
+                  }
+                ],
+                paymentMethod: 'Adeudo directo automático en cuenta (1 de mes)'
+              };
+
+              const txId = generateId('tx');
+              const nowIso = now.toISOString();
+              const transferConcept = `Pago domiciliado cuota telecomunicaciones ${contract.planName} (${curM}/${curY})`;
+              const rawIdemKey = `telecom_payment_${contract.studentId}_${contract.id}_${curY}_${curM}`;
+
+              let txResult: any = null;
+              try {
+                txResult = await executeWithIdempotency(rawIdemKey, async (key) => {
+                  return await withPostgresTransaction(async (client) => {
+                    const existingInTxRes = await client.query(
+                      `SELECT * FROM facturas_telecom WHERE contrato_id = $1 AND mes = $2 AND anio = $3 LIMIT 1 FOR UPDATE`,
+                      [contract.id, curM, curY]
+                    );
+                    if (existingInTxRes.rows.length > 0) {
+                      const existingRow = existingInTxRes.rows[0];
+                      if (existingRow.estado === 'anulada') {
+                        return { outcome: 'already_annulled' as const };
+                      }
+                      return {
+                        outcome: 'already_exists' as const,
+                        invoice: mapTelecomInvoiceRowFromPg(existingRow)
+                      };
+                    }
+
+                    const accRes = await client.query(
+                      'SELECT id, alumno, saldo, account_number, role FROM cuentas WHERE id = $1 FOR UPDATE',
+                      [studentSnapshot.id]
+                    );
+                    if (accRes.rows.length === 0) {
+                      const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
+                      await syncTelecomInvoiceToSupabase(pendingInv, client);
+                      return { outcome: 'no_account' as const, invoice: pendingInv };
+                    }
+
+                    const currentBal = Number(accRes.rows[0].saldo);
+                    const studentDisplayName = accRes.rows[0].alumno || studentSnapshot.name;
+                    if (currentBal >= totalAmount) {
+                      const newBal = Math.round((currentBal - totalAmount) * 100) / 100;
+                      await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBal, studentSnapshot.id]);
+
+                      await client.query(
+                        `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+                         VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                        [
+                          txId + '-out',
+                          studentSnapshot.id,
+                          totalAmount,
+                          nowIso,
+                          transferConcept,
+                          studentSnapshot.id,
+                          studentDisplayName,
+                          accRes.rows[0].account_number,
+                          'telecom-provider',
+                          contract.provider,
+                          'ES880004000199223344'
+                        ]
+                      );
+
+                      const paidInv: TelecomInvoice = {
+                        ...baseInvoice,
+                        status: 'pagado',
+                        paidDate: paymentDueDate.toISOString()
+                      };
+                      await syncTelecomInvoiceToSupabase(paidInv, client);
+
+                      const transfer: Transfer = {
+                        id: txId,
+                        senderId: studentSnapshot.id,
+                        senderName: studentDisplayName,
+                        senderAccount: accRes.rows[0].account_number,
+                        receiverId: 'telecom-provider',
+                        receiverName: contract.provider,
+                        receiverAccount: 'ES880004000199223344',
+                        amount: totalAmount,
+                        concept: transferConcept,
+                        timestamp: paymentDueDate.toISOString()
+                      };
+
+                      const logEntry = {
+                        id: `log_tel_${contract.id}_${curY}_${curM}`,
+                        action: 'TELECOM_AUTOMATED_PAYMENT',
+                        details: `Cobro mensual automático de telecomunicaciones ${contract.planName} para ${studentDisplayName}: ${totalAmount}€ (IVA incl.)`,
+                        timestamp: paymentDueDate.toISOString(),
+                        studentId: studentSnapshot.id,
+                        studentName: studentDisplayName
+                      };
+
+                      return {
+                        outcome: 'paid' as const,
+                        studentId: accRes.rows[0].id,
+                        invoice: paidInv,
+                        newBalance: newBal,
+                        transfer,
+                        logEntry,
+                        committedAtIso: paymentDueDate.toISOString()
+                      };
+                    } else {
+                      const pendingInv: TelecomInvoice = { ...baseInvoice, status: 'pendiente' };
+                      await syncTelecomInvoiceToSupabase(pendingInv, client);
+
+                      const logEntry = {
+                        id: generateId('log'),
+                        action: 'TELECOM_PAYMENT_FAILED_NO_FUNDS',
+                        details: `Intento de cobro automático de telecomunicaciones ${contract.planName} fallido por saldo insuficiente para ${studentDisplayName}: ${totalAmount}€. Saldo actual: ${currentBal}€`,
+                        timestamp: nowIso,
+                        studentId: studentSnapshot.id,
+                        studentName: studentDisplayName
+                      };
+
+                      return {
+                        outcome: 'insufficient_funds' as const,
+                        studentId: accRes.rows[0].id,
+                        invoice: pendingInv,
+                        logEntry
+                      };
+                    }
+                  }, key);
+                });
+              } catch (telTxErr) {
+                console.error(
+                  `[Telecom Billing PG Error] Factura ${invoiceNumber} (${invoiceId}), contrato ${contract.id}, alumno ${studentSnapshot.id}, periodo ${curM}/${curY}:`,
+                  telTxErr
+                );
+                curM++;
+                if (curM > 12) {
+                  curM = 1;
+                  curY++;
+                }
+                continue;
+              }
+
+              if (txResult && txResult.invoice) {
+                pgInvoices.push(txResult.invoice);
+                try {
+                  const freshDb = readDb();
+                  if (!freshDb.users) freshDb.users = [];
+                  if (!freshDb.telecomInvoices) freshDb.telecomInvoices = [];
+                  if (!freshDb.transfers) freshDb.transfers = [];
+                  if (!freshDb.systemLogs) freshDb.systemLogs = [];
+
+                  const targetStudentId = txResult.studentId || studentSnapshot.id;
+                  const memStudent = freshDb.users.find(u => u.id === targetStudentId);
+                  if (!memStudent && freshDb.users.length <= 1 && targetStudentId !== 'profesor-1') {
+                    console.warn('[Telecom Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+                  } else {
+                    let dbDirty = false;
+                    const invToSave: TelecomInvoice = txResult.invoice;
+                    const existingInvIdx = freshDb.telecomInvoices.findIndex(
+                      i => i.id === invToSave.id || (i.contractId === invToSave.contractId && i.periodMonth === invToSave.periodMonth && i.periodYear === invToSave.periodYear)
+                    );
+                    if (existingInvIdx === -1) {
+                      freshDb.telecomInvoices.unshift(invToSave);
+                      dbDirty = true;
+                    }
+
+                    if (txResult.outcome === 'paid') {
+                      if (txResult.newBalance !== undefined && memStudent) {
+                        const confirmedTimeMs = Date.parse(txResult.committedAtIso || invToSave.paidDate || nowIso);
+                        const createdTxId = txResult.transfer?.id;
+                        const hasNewerTransfer = Number.isFinite(confirmedTimeMs) && freshDb.transfers.some(t =>
+                          (t.senderId === targetStudentId || t.receiverId === targetStudentId) &&
+                          t.id !== createdTxId &&
+                          Date.parse(t.timestamp) > confirmedTimeMs
+                        );
+                        if (!hasNewerTransfer && memStudent.balance !== txResult.newBalance) {
+                          memStudent.balance = txResult.newBalance;
+                          dbDirty = true;
+                        }
+                      }
+                      if (txResult.transfer && !freshDb.transfers.some(t => t.id === txResult.transfer.id)) {
+                        freshDb.transfers.unshift(txResult.transfer);
+                        dbDirty = true;
+                      }
+                    }
+
+                    if (txResult.logEntry && !freshDb.systemLogs.some(l => l.id === txResult.logEntry.id)) {
+                      freshDb.systemLogs.unshift(txResult.logEntry);
+                      dbDirty = true;
+                    }
+
+                    if (dbDirty) {
+                      writeDb(freshDb);
+                    }
+                  }
+                } catch (localSyncErr) {
+                  console.error('[Telecom Post-COMMIT db.json Sync Warning]:', localSyncErr);
+                }
+                modified = true;
+              }
+            }
+          }
+
+          curM++;
+          if (curM > 12) {
+            curM = 1;
+            curY++;
+          }
         }
       }
+    } catch (telecomPgErr) {
+      console.error('[Telecom Automated PG Load Error]:', telecomPgErr);
     }
 
     return modified;
@@ -10498,6 +10110,27 @@ function readDb(targetFile: string = DB_FILE): DatabaseSchema {
 function writeDb(db: DatabaseSchema, targetFile: string = DB_FILE) {
   db.isSeed = false;
   atomicWriteDbFile(db, targetFile);
+}
+
+function isMinimalEmergencyDbState(
+  db: DatabaseSchema | null | undefined,
+  expectedUserIds: Array<string | undefined | null> = []
+): boolean {
+  if (!db || !Array.isArray(db.users)) return true;
+  const cleanExpected = expectedUserIds
+    .map(id => (typeof id === 'string' ? id.trim() : ''))
+    .filter(Boolean);
+  if (cleanExpected.length === 0) {
+    return Boolean(db.isSeed && db.users.length <= 1);
+  }
+  const hasAnyExpectedUser = cleanExpected.some(
+    id => id !== 'profesor-1' && db.users.some(u => String(u.id) === id || String(u.username || '').toLowerCase() === id.toLowerCase())
+  );
+  const needsStudentPresence = cleanExpected.some(id => id !== 'profesor-1');
+  if (needsStudentPresence && !hasAnyExpectedUser && db.users.length <= 1) {
+    return true;
+  }
+  return false;
 }
 
 // Generate unique account number
@@ -11747,6 +11380,11 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
       if (db.telecomInvoices) db.telecomInvoices = db.telecomInvoices.filter(ti => ti.studentId !== userId);
       if (db.officeOrders) db.officeOrders = db.officeOrders.filter(oo => oo.studentId !== userId);
       if (db.naveFloorPlans) db.naveFloorPlans = db.naveFloorPlans.filter(fp => fp.studentId !== userId);
+      if (db.companyProfiles) {
+        db.companyProfiles = db.companyProfiles.filter(
+          p => p.studentId !== userId && p.id !== userId && p.id !== `profile-${userId}`
+        );
+      }
 
       if (!db.systemLogs) db.systemLogs = [];
       db.systemLogs.unshift({
@@ -11759,6 +11397,7 @@ const handleDeleteUserRoute = async (req: express.Request, res: express.Response
       writeDb(db);
       clearStudentMarketGateCache(userId, true);
       invalidateStudentSessionCache(userId);
+      invalidateCompanyLogoBufferCache(userId);
     }
 
     return res.json({
@@ -12266,7 +11905,7 @@ function sortTransfersDesc(list: any[]): any[] {
   });
 }
 
-// Get transfers (PostgreSQL Source of Truth with In-Memory fallback)
+// Get transfers (PostgreSQL Source of Truth with In-Memory fallback when !dbPool)
 const handleGetTransfersRoute = async (req: express.Request, res: express.Response) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
@@ -12275,7 +11914,6 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
 
   const requestedRole = String(req.query.role || '').trim();
   const requestedUserId = req.query.userId !== undefined && req.query.userId !== null ? String(req.query.userId).trim() : '';
-  const db = readDb();
 
   if (requestedRole === 'teacher') {
     if (authUser.role !== 'teacher') {
@@ -12288,25 +11926,32 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
            FROM movimientos
            ORDER BY fecha DESC, id DESC`
         );
-        if (movsRes && movsRes.rows && movsRes.rows.length > 0) {
-          const mapped = movsRes.rows.map(r => ({
-            id: String(r.id),
-            amount: Number(r.importe),
-            concept: String(r.concepto || ''),
-            date: new Date(r.fecha).toISOString(),
-            fecha: new Date(r.fecha).toISOString(),
-            timestamp: new Date(r.fecha).toISOString(),
-            senderId: String(r.sender_id || r.cuenta_id),
-            senderName: String(r.sender_name || ''),
-            senderAccount: String(r.sender_account || ''),
-            receiverId: String(r.receiver_id || ''),
-            receiverName: String(r.receiver_name || ''),
-            receiverAccount: String(r.receiver_account || '')
-          }));
-          return res.json({ transfers: sortTransfersDesc(mapped) });
+        if (!movsRes || !Array.isArray(movsRes.rows)) {
+          return res.status(503).json({ error: 'Error al consultar los movimientos en la base de datos.' });
         }
-      } catch (e) {}
+        const mapped = movsRes.rows.map(r => ({
+          id: String(r.id),
+          amount: Number(r.importe),
+          concept: String(r.concepto || ''),
+          tipo: String(r.tipo || ''),
+          type: String(r.tipo || ''),
+          date: new Date(r.fecha).toISOString(),
+          fecha: new Date(r.fecha).toISOString(),
+          timestamp: new Date(r.fecha).toISOString(),
+          senderId: String(r.sender_id || r.cuenta_id),
+          senderName: String(r.sender_name || ''),
+          senderAccount: String(r.sender_account || ''),
+          receiverId: String(r.receiver_id || ''),
+          receiverName: String(r.receiver_name || ''),
+          receiverAccount: String(r.receiver_account || '')
+        }));
+        return res.json({ transfers: sortTransfersDesc(mapped) });
+      } catch (e) {
+        console.error('[GET /api/transfers Teacher PG Error]:', e);
+        return res.status(503).json({ error: 'Error al consultar los movimientos en la base de datos.' });
+      }
     }
+    const db = readDb();
     return res.json({ transfers: sortTransfersDesc(db.transfers || []) });
   }
 
@@ -12330,27 +11975,33 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
          ORDER BY fecha DESC, id DESC`,
         [targetUserId]
       );
-      if (movsRes && Array.isArray(movsRes.rows)) {
-        const mapped = movsRes.rows.map(r => ({
-          id: String(r.id),
-          amount: Number(r.importe),
-          concept: String(r.concepto || ''),
-          tipo: String(r.tipo || ''),
-          type: String(r.tipo || ''),
-          date: new Date(r.fecha).toISOString(),
-          fecha: new Date(r.fecha).toISOString(),
-          timestamp: new Date(r.fecha).toISOString(),
-          senderId: String(r.sender_id || r.cuenta_id),
-          senderName: String(r.sender_name || ''),
-          senderAccount: String(r.sender_account || ''),
-          receiverId: String(r.receiver_id || ''),
-          receiverName: String(r.receiver_name || ''),
-          receiverAccount: String(r.receiver_account || '')
-        }));
-        return res.json({ transfers: sortTransfersDesc(mapped) });
+      if (!movsRes || !Array.isArray(movsRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las transferencias en la base de datos.' });
       }
-    } catch (e) {}
+      const mapped = movsRes.rows.map(r => ({
+        id: String(r.id),
+        amount: Number(r.importe),
+        concept: String(r.concepto || ''),
+        tipo: String(r.tipo || ''),
+        type: String(r.tipo || ''),
+        date: new Date(r.fecha).toISOString(),
+        fecha: new Date(r.fecha).toISOString(),
+        timestamp: new Date(r.fecha).toISOString(),
+        senderId: String(r.sender_id || r.cuenta_id),
+        senderName: String(r.sender_name || ''),
+        senderAccount: String(r.sender_account || ''),
+        receiverId: String(r.receiver_id || ''),
+        receiverName: String(r.receiver_name || ''),
+        receiverAccount: String(r.receiver_account || '')
+      }));
+      return res.json({ transfers: sortTransfersDesc(mapped) });
+    } catch (e) {
+      console.error('[GET /api/transfers User PG Error]:', e);
+      return res.status(503).json({ error: 'Error al consultar las transferencias en la base de datos.' });
+    }
   }
+
+  const db = readDb();
   const filtered = (db.transfers || []).filter(tx => tx.senderId === targetUserId || tx.receiverId === targetUserId);
   return res.json({ transfers: sortTransfersDesc(filtered) });
 };
@@ -12358,7 +12009,7 @@ const handleGetTransfersRoute = async (req: express.Request, res: express.Respon
 app.get('/api/transfers', requireAuth, handleGetTransfersRoute);
 app.get('/transfers', requireAuth, handleGetTransfersRoute);
 
-// Get single account details with its real movements (Owner or Teacher only)
+// Get single account details with its real movements (Owner or Teacher only; PostgreSQL authoritative when configured)
 app.get('/api/accounts/:id', requireAuth, async (req, res) => {
   const id = String(req.params.id || '').trim();
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
@@ -12368,26 +12019,27 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
   if (authUser.role !== 'teacher' && authUser.id !== id) {
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar esta cuenta.' });
   }
-  const db = readDb();
-  let user: any = (db.users || []).find(u => u.id === id);
-  let movements: any[] = [];
-  let pgMovsLoaded = false;
 
   if (dbPool) {
     try {
       const userRes = await safeDbQuery('SELECT id, alumno, usuario, role, saldo, level, account_number FROM cuentas WHERE id = $1', [id]);
-      if (userRes && userRes.rows && userRes.rows.length > 0) {
-        const uRow = userRes.rows[0];
-        user = {
-          id: String(uRow.id),
-          name: String(uRow.alumno || 'Estudiante'),
-          username: String(uRow.usuario || uRow.alumno || id),
-          role: String(uRow.role || 'student') as any,
-          balance: Number(uRow.saldo || 0),
-          level: Number(uRow.level || 1),
-          accountNumber: uRow.account_number ? String(uRow.account_number) : undefined
-        } as any;
+      if (!userRes || !Array.isArray(userRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar la cuenta en la base de datos.' });
       }
+      if (userRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Cuenta no encontrada' });
+      }
+      const uRow = userRes.rows[0];
+      const pgUser: any = {
+        id: String(uRow.id),
+        name: String(uRow.alumno || 'Estudiante'),
+        username: String(uRow.usuario || uRow.alumno || id),
+        role: String(uRow.role || 'student') as any,
+        balance: Number(uRow.saldo || 0),
+        level: Number(uRow.level || 1),
+        accountNumber: uRow.account_number ? String(uRow.account_number) : undefined
+      };
+
       const movsRes = await safeDbQuery(
         `SELECT id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account
          FROM movimientos
@@ -12395,39 +12047,48 @@ app.get('/api/accounts/:id', requireAuth, async (req, res) => {
          ORDER BY fecha DESC, id DESC`,
         [id]
       );
-      if (movsRes && Array.isArray(movsRes.rows)) {
-        pgMovsLoaded = true;
-        movements = sortTransfersDesc(movsRes.rows.map(r => ({
-          id: String(r.id),
-          amount: Number(r.importe),
-          concept: String(r.concepto || ''),
-          tipo: String(r.tipo || ''),
-          type: String(r.tipo || ''),
-          date: new Date(r.fecha).toISOString(),
-          fecha: new Date(r.fecha).toISOString(),
-          timestamp: new Date(r.fecha).toISOString(),
-          senderId: String(r.sender_id || r.cuenta_id),
-          senderName: String(r.sender_name || ''),
-          senderAccount: String(r.sender_account || ''),
-          receiverId: String(r.receiver_id || ''),
-          receiverName: String(r.receiver_name || ''),
-          receiverAccount: String(r.receiver_account || '')
-        })));
+      if (!movsRes || !Array.isArray(movsRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los movimientos de la cuenta en la base de datos.' });
       }
-    } catch (e) {}
+      const movements = sortTransfersDesc(movsRes.rows.map(r => ({
+        id: String(r.id),
+        amount: Number(r.importe),
+        concept: String(r.concepto || ''),
+        tipo: String(r.tipo || ''),
+        type: String(r.tipo || ''),
+        date: new Date(r.fecha).toISOString(),
+        fecha: new Date(r.fecha).toISOString(),
+        timestamp: new Date(r.fecha).toISOString(),
+        senderId: String(r.sender_id || r.cuenta_id),
+        senderName: String(r.sender_name || ''),
+        senderAccount: String(r.sender_account || ''),
+        receiverId: String(r.receiver_id || ''),
+        receiverName: String(r.receiver_name || ''),
+        receiverAccount: String(r.receiver_account || '')
+      })));
+
+      return res.json({
+        account: {
+          ...sanitizeUserRecord(pgUser, true),
+          movements
+        }
+      });
+    } catch (e) {
+      console.error('[GET /api/accounts/:id PG Error]:', e);
+      return res.status(503).json({ error: 'Error al consultar la cuenta en la base de datos.' });
+    }
   }
 
+  const db = readDb();
+  const user: any = (db.users || []).find(u => u.id === id);
   if (!user) {
     return res.status(404).json({ error: 'Cuenta no encontrada' });
   }
-
-  if (!pgMovsLoaded && movements.length === 0) {
-    movements = sortTransfersDesc((db.transfers || []).filter(tx => tx.senderId === id || tx.receiverId === id).map(tx => ({
-      ...tx,
-      fecha: (tx as any).date || tx.timestamp,
-      timestamp: (tx as any).date || tx.timestamp
-    })));
-  }
+  const movements = sortTransfersDesc((db.transfers || []).filter(tx => tx.senderId === id || tx.receiverId === id).map(tx => ({
+    ...tx,
+    fecha: (tx as any).date || tx.timestamp,
+    timestamp: (tx as any).date || tx.timestamp
+  })));
 
   return res.json({
     account: {
@@ -12762,6 +12423,7 @@ async function executeFullSimulationReset(keepUsers: boolean, defaultBalance: nu
   db.isSeed = false;
   writeDb(db);
   clearAllSessionCaches();
+  clearAllCompanyLogoBufferCache();
 }
 
 // Reset simulation (Teacher only)
@@ -12944,7 +12606,7 @@ app.post('/api/restore', requireTeacher, async (req, res) => {
 
 // ================= REAL ESTATE & COMPANY PORTAL API ENDPOINTS =================
 
-// Get all property listings (with live Supabase sync)
+// Get all property listings (PostgreSQL authoritative when configured)
 app.get('/api/properties', requireAuth, async (req, res) => {
   const bypass = req.headers['x-bypass-cache'] === 'true' || req.query.fresh === 'true';
   const now = Date.now();
@@ -12954,40 +12616,45 @@ app.get('/api/properties', requireAuth, async (req, res) => {
   }
   totalSessionCacheMisses++;
 
-  const db = readDb();
-  let properties = db.properties || [];
   if (dbPool) {
     try {
       const resInm = await safeDbQuery('SELECT * FROM inmuebles ORDER BY fecha_creacion DESC');
-      if (resInm && resInm.rows) {
-        properties = resInm.rows.map(row => ({
-          id: String(row.id),
-          title: String(row.titulo),
-          type: String(row.tipo) as PropertyType,
-          operation: String(row.operacion) as OperationType,
-          surfaceM2: Number(row.superficie_m2),
-          price: Number(row.precio),
-          pricePerM2: Number(row.precio_m2),
-          ivaRate: 0.21,
-          landPercentage: Number(row.porcentaje_suelo),
-          locationScope: 'municipio',
-          community: row.comunidad || 'Comunidad de Madrid',
-          municipality: row.municipio || 'Madrid',
-          address: row.direccion || 'Calle Principal, Nº 1',
-          imageUrl: row.imagen_url || PROPERTY_IMAGES.local_comercial[0],
-          status: row.estado as ('available' | 'sold' | 'rented'),
-          ownerId: row.propietario_id || 'corp-1',
-          ownerName: row.propietario_nombre || 'Inmobiliaria Polígonos de España S.A.',
-          deferredPaymentConfig: row.config_pago_aplazado ? (typeof row.config_pago_aplazado === 'string' ? JSON.parse(row.config_pago_aplazado) : row.config_pago_aplazado) : undefined,
-          createdTimestamp: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString()
-        }));
+      if (!resInm || !Array.isArray(resInm.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los inmuebles en la base de datos.' });
       }
+      const properties = resInm.rows.map(row => ({
+        id: String(row.id),
+        title: String(row.titulo),
+        type: String(row.tipo) as PropertyType,
+        operation: String(row.operacion) as OperationType,
+        surfaceM2: Number(row.superficie_m2),
+        price: Number(row.precio),
+        pricePerM2: Number(row.precio_m2),
+        ivaRate: 0.21,
+        landPercentage: Number(row.porcentaje_suelo),
+        locationScope: 'municipio',
+        community: row.comunidad || 'Comunidad de Madrid',
+        municipality: row.municipio || 'Madrid',
+        address: row.direccion || 'Calle Principal, Nº 1',
+        imageUrl: row.imagen_url || PROPERTY_IMAGES.local_comercial[0],
+        status: row.estado as ('available' | 'sold' | 'rented'),
+        ownerId: row.propietario_id || 'corp-1',
+        ownerName: row.propietario_nombre || 'Inmobiliaria Polígonos de España S.A.',
+        deferredPaymentConfig: row.config_pago_aplazado ? (typeof row.config_pago_aplazado === 'string' ? JSON.parse(row.config_pago_aplazado) : row.config_pago_aplazado) : undefined,
+        createdTimestamp: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString()
+      }));
+      globalCatalogCache.properties = { data: { properties }, cachedAt: Date.now() };
+      return res.json({ properties });
     } catch (e) {
-      console.warn('[Supabase Real-Time Read Warning for Properties]:', e);
+      console.error('[GET /api/properties PG Error]:', e);
+      return res.status(503).json({ error: 'Error al consultar los inmuebles en la base de datos.' });
     }
   }
+
+  const db = readDb();
+  const properties = db.properties || [];
   globalCatalogCache.properties = { data: { properties }, cachedAt: Date.now() };
-  res.json({ properties });
+  return res.json({ properties });
 });
 
 // Get acquisitions (filtered by studentId; PostgreSQL as source of truth when configured)
@@ -13043,23 +12710,25 @@ app.get('/api/acquisitions', requireAuth, async (req, res) => {
 });
 
 // Publish single property or batch/group of properties (Teacher only)
-app.post('/api/properties', requireTeacher, (req, res) => {
-  const { mode, property, batch } = req.body;
-  const db = readDb();
+app.post('/api/properties', requireTeacher, async (req, res) => {
+  const { mode, property, batch } = req.body || {};
+  const createdProperties: PropertyListing[] = [];
 
   if (mode === 'single' && property) {
-    const ownerName = property.ownerName && property.ownerName !== 'Profesor de Contabilidad' 
-      ? property.ownerName 
+    const ownerName = property.ownerName && property.ownerName !== 'Profesor de Contabilidad'
+      ? property.ownerName
       : REALISTIC_CORPORATE_SELLERS[0].name;
 
+    const surfaceM2 = Number(property.surfaceM2) || 150;
+    const price = Number(property.price) || 200000;
     const newProperty: PropertyListing = {
       id: generateId('inm'),
       title: property.title || 'Inmueble Comercial',
       type: property.type || 'local_comercial',
       operation: property.operation || 'compra',
-      surfaceM2: Number(property.surfaceM2) || 150,
-      price: Number(property.price) || 200000,
-      pricePerM2: Number((Number(property.price) / Number(property.surfaceM2)).toFixed(2)),
+      surfaceM2,
+      price,
+      pricePerM2: Number((price / surfaceM2).toFixed(2)),
       ivaRate: 0.21,
       landPercentage: Number(property.landPercentage) || generateLandPercentage(),
       locationScope: property.locationScope || 'municipio',
@@ -13073,17 +12742,9 @@ app.post('/api/properties', requireTeacher, (req, res) => {
       deferredPaymentConfig: property.deferredPaymentConfig,
       createdTimestamp: new Date().toISOString()
     };
-
-    db.properties.unshift(newProperty);
-    writeDb(db);
-    syncPropertyToSupabase(newProperty).catch(e => console.error(e));
-
-    return res.status(201).json({ success: true, message: 'Anuncio publicado exitosamente.', properties: [newProperty] });
-  }
-
-  if (mode === 'batch' && batch) {
+    createdProperties.push(newProperty);
+  } else if (mode === 'batch' && batch) {
     const count = Math.min(20, Math.max(1, Number(batch.count) || 3));
-    const createdProperties: PropertyListing[] = [];
 
     for (let i = 0; i < count; i++) {
       const type: PropertyType = batch.type || getRandomElement(['nave_industrial', 'almacen', 'local_comercial']);
@@ -13143,48 +12804,218 @@ app.post('/api/properties', requireTeacher, (req, res) => {
         deferredPaymentConfig: operation === 'compra' && batch.deferredPaymentConfig?.allowed ? batch.deferredPaymentConfig : undefined,
         createdTimestamp: new Date().toISOString()
       };
-
-      db.properties.unshift(newProp);
       createdProperties.push(newProp);
-      syncPropertyToSupabase(newProp).catch(e => console.error(e));
     }
-
-    writeDb(db);
-    return res.status(201).json({ success: true, message: `Se han publicado ${createdProperties.length} anuncios correctamente.`, properties: createdProperties });
+  } else {
+    return res.status(400).json({ error: 'Configuración de publicación no válida.' });
   }
 
-  return res.status(400).json({ error: 'Configuración de publicación no válida.' });
+  const responseMessage = mode === 'single'
+    ? 'Anuncio publicado exitosamente.'
+    : `Se han publicado ${createdProperties.length} anuncios correctamente.`;
+
+  if (dbPool) {
+    try {
+      await withPostgresTransaction(async (client) => {
+        for (const prop of createdProperties) {
+          await syncPropertyToSupabase(prop, client);
+        }
+      });
+
+      delete globalCatalogCache.properties;
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[POST /api/properties Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo; se omite writeDb.');
+        } else {
+          if (!Array.isArray(db.properties)) db.properties = [];
+          let dbDirty = false;
+          for (let i = createdProperties.length - 1; i >= 0; i--) {
+            const prop = createdProperties[i];
+            if (!db.properties.some(p => p.id === prop.id)) {
+              db.properties.unshift(prop);
+              dbDirty = true;
+            }
+          }
+          if (dbDirty) {
+            writeDb(db);
+          }
+        }
+      } catch (cacheErr) {
+        console.warn('[POST /api/properties Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.status(201).json({ success: true, message: responseMessage, properties: createdProperties });
+    } catch (err: any) {
+      console.error('[POST /api/properties PG Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al publicar inmuebles en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  if (!db.properties) db.properties = [];
+  for (let i = createdProperties.length - 1; i >= 0; i--) {
+    db.properties.unshift(createdProperties[i]);
+  }
+  writeDb(db);
+  delete globalCatalogCache.properties;
+  return res.status(201).json({ success: true, message: responseMessage, properties: createdProperties });
 });
 
-// Delete ALL property listings (Teacher option)
-app.delete('/api/properties', requireTeacher, (req, res) => {
+// Delete ALL unacquired/unreferenced available property listings (Teacher option)
+app.delete('/api/properties', requireTeacher, async (req, res) => {
+  if (dbPool) {
+    try {
+      const txOut = await withPostgresTransaction(async (client) => {
+        const delRes = await client.query(
+          `DELETE FROM inmuebles i
+           WHERE i.estado = 'available'
+             AND NOT EXISTS (SELECT 1 FROM adquisiciones a WHERE a.inmueble_id = i.id)
+             AND NOT EXISTS (
+               SELECT 1 FROM prestamos p
+               WHERE p.garantia_inmueble_id = i.id
+                 AND p.estado NOT IN ('rechazado', 'cancelado', 'pagado')
+             )
+           RETURNING id`
+        );
+        const remRes = await client.query('SELECT COUNT(*)::int AS cnt FROM inmuebles');
+        return {
+          deletedIds: (delRes?.rows || []).map((r: any) => String(r.id)),
+          remainingCount: Number(remRes?.rows?.[0]?.cnt || 0)
+        };
+      });
+
+      delete globalCatalogCache.properties;
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[DELETE /api/properties Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo; se omite writeDb.');
+        } else if (Array.isArray(db.properties) && txOut.deletedIds.length > 0) {
+          const delSet = new Set(txOut.deletedIds);
+          const beforeLen = db.properties.length;
+          db.properties = db.properties.filter(p => !delSet.has(String(p.id)));
+          if (db.properties.length !== beforeLen) {
+            writeDb(db);
+          }
+        }
+      } catch (cacheErr) {
+        console.warn('[DELETE /api/properties Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      const msg = txOut.remainingCount > 0
+        ? `Se han eliminado ${txOut.deletedIds.length} inmuebles disponibles (se conservan ${txOut.remainingCount} inmueble(s) ya adquiridos, alquilados o con garantía activa).`
+        : 'Todos los anuncios de inmuebles disponibles han sido eliminados correctamente.';
+      return res.json({ success: true, deletedCount: txOut.deletedIds.length, skippedInUseCount: txOut.remainingCount, message: msg });
+    } catch (err: any) {
+      console.error('[DELETE /api/properties PG Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar inmuebles en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  db.properties = [];
+  const inUsePropIds = new Set<string>([
+    ...((db.acquisitions || []).map(a => String(a.propertyId))),
+    ...((db.loans || []).filter(l => !['rechazado', 'cancelado', 'pagado', 'rejected', 'denied_teacher', 'paid_off'].includes(String(l.status))).map(l => String(l.collateral?.propertyId || (l as any).collateralPropertyId || '')))
+  ]);
+  const beforeCount = (db.properties || []).length;
+  db.properties = (db.properties || []).filter(p => p.status !== 'available' || inUsePropIds.has(String(p.id)));
+  const deletedCount = beforeCount - db.properties.length;
   writeDb(db);
-  safeDbQuery('DELETE FROM inmuebles').catch(e => console.error('Error deleting all inmuebles:', e));
-  res.json({ success: true, message: 'Todos los anuncios de inmuebles han sido eliminados correctamente.' });
+  delete globalCatalogCache.properties;
+  return res.json({ success: true, deletedCount, message: 'Todos los anuncios de inmuebles han sido eliminados correctamente.' });
 });
 
 // Delete property listing (Teacher only)
 app.delete('/api/properties/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
+  if (!id) {
+    return res.status(400).json({ error: 'ID de inmueble requerido.' });
+  }
+
+  if (dbPool) {
+    try {
+      await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query(
+          'SELECT id, estado FROM inmuebles WHERE id = $1 FOR UPDATE',
+          [String(id)]
+        );
+        if (!lockRes || lockRes.rows.length === 0) {
+          const err: any = new Error('Anuncio de inmueble no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const propRow = lockRes.rows[0];
+        if (String(propRow.estado) !== 'available') {
+          const err: any = new Error('No se puede eliminar un inmueble que ya ha sido adquirido o alquilado.');
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const acqDep = await client.query('SELECT id FROM adquisiciones WHERE inmueble_id = $1 LIMIT 1', [String(id)]);
+        if (acqDep && acqDep.rows.length > 0) {
+          const err: any = new Error('No se puede eliminar un inmueble con adquisiciones vinculadas.');
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const loanDep = await client.query(
+          `SELECT id FROM prestamos
+           WHERE garantia_inmueble_id = $1
+             AND estado NOT IN ('rechazado', 'cancelado', 'pagado')
+           LIMIT 1`,
+          [String(id)]
+        );
+        if (loanDep && loanDep.rows.length > 0) {
+          const err: any = new Error('No se puede eliminar un inmueble vinculado como garantía de un préstamo activo.');
+          err.statusCode = 409;
+          throw err;
+        }
+
+        await deletePropertyFromSupabase(String(id), client);
+      });
+
+      delete globalCatalogCache.properties;
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[DELETE /api/properties/:id Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo; se omite writeDb.');
+        } else if (Array.isArray(db.properties)) {
+          const beforeLen = db.properties.length;
+          db.properties = db.properties.filter(p => String(p.id) !== String(id));
+          if (db.properties.length !== beforeLen) {
+            writeDb(db);
+          }
+        }
+      } catch (cacheErr) {
+        console.warn('[DELETE /api/properties/:id Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, message: 'Anuncio eliminado correctamente.' });
+    } catch (e: any) {
+      console.error('[Supabase Delete Property Error]:', e);
+      return res.status(e.statusCode || 500).json({ error: e.message || 'Error al eliminar el inmueble de la base de datos central.' });
+    }
+  }
+
   const db = readDb();
-  
-  const index = db.properties.findIndex(p => String(p.id) === String(id));
+  const index = (db.properties || []).findIndex(p => String(p.id) === String(id));
   if (index === -1) {
     return res.status(404).json({ error: 'Anuncio de inmueble no encontrado' });
+  }
+  const prop = db.properties[index];
+  const hasAcq = (db.acquisitions || []).some(a => String(a.propertyId) === String(id));
+  const hasLoan = (db.loans || []).some(l => String(l.collateral?.propertyId || (l as any).collateralPropertyId || '') === String(id) && !['rechazado', 'cancelado', 'pagado', 'rejected', 'denied_teacher', 'paid_off'].includes(String(l.status)));
+  if (prop.status !== 'available' || hasAcq || hasLoan) {
+    return res.status(409).json({ error: 'No se puede eliminar un inmueble que ya ha sido adquirido, alquilado o vinculado a un préstamo activo.' });
   }
 
   db.properties.splice(index, 1);
   writeDb(db);
-  try {
-    await deletePropertyFromSupabase(String(id));
-  } catch (e) {
-    console.error('[Supabase Delete Property Error]:', e);
-    return res.status(500).json({ error: 'Error al eliminar el inmueble de la base de datos central.' });
-  }
-
-  res.json({ success: true, message: 'Anuncio eliminado correctamente.' });
+  delete globalCatalogCache.properties;
+  return res.json({ success: true, message: 'Anuncio eliminado correctamente.' });
 });
 
 // Buy or Rent Property (Student Action)
@@ -13999,15 +13830,24 @@ app.post('/api/machinery/buy', requireAuth, async (req, res) => {
   if (!studentId) {
     return res.status(400).json({ error: 'Falta el identificador del alumno (studentId)' });
   }
-  const db = readDb();
-
-  let student = db.users.find(u => u.id === studentId || u.username === studentId);
-  if (!student && !dbPool) {
-    return res.status(404).json({ error: 'Estudiante no encontrado' });
-  }
-
-  // Check for automatic payments and overdue debt blocking
-  if (student) {
+  if (dbPool) {
+    const canonStudent = await resolveCanonicalStudentAccount(studentId);
+    if (!canonStudent) {
+      return res.status(404).json({ error: 'Estudiante no encontrado' });
+    }
+    await processStudentAutomaticPayments(undefined, canonStudent.id);
+    const studentStatus = await getStudentPaymentStatusAsync(undefined, canonStudent.id);
+    if (studentStatus.isBlocked) {
+      return res.status(400).json({
+        error: `Operación de compra de maquinaria bloqueada: Tienes vencimientos impagados pendientes por un total de ${formatCurrency(studentStatus.totalOverdueAmount)} (incluyendo el 5% de interés de demora). Tu cuenta no puede quedar en números rojos. Las salidas manuales de dinero están bloqueadas hasta regularizar tu saldo.`
+      });
+    }
+  } else {
+    const db = readDb();
+    const student = db.users.find(u => u.id === studentId || u.username === studentId);
+    if (!student) {
+      return res.status(404).json({ error: 'Estudiante no encontrado' });
+    }
     await processStudentAutomaticPayments(db, student.id);
     const updatedDb = readDb();
     const studentStatus = getStudentPaymentStatus(updatedDb, student.id);
@@ -14440,7 +14280,14 @@ app.post('/api/machinery/buy', requireAuth, async (req, res) => {
         }, key);
       } else {
         // Fallback in-memory (only when dbPool is absent)
-        const acquisitions = db.acquisitions.filter(a => a.studentId === studentId);
+        const db = readDb();
+        const student = (db.users || []).find(u => u.id === studentId || u.username === studentId);
+        if (!student) {
+          const err: any = new Error('Estudiante no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const acquisitions = (db.acquisitions || []).filter(a => a.studentId === studentId || a.studentId === student.id);
         const targetAcquisition = acquisitions.find(a => a.id === targetNaveId || a.propertyId === targetNaveId);
         if (!targetAcquisition) {
           const err: any = new Error(`Para comprar esta maquinaria se requiere obligatoriamente disponer de una nave industrial de al menos ${machinery.requiredSurfaceM2} m² (superficie de producción). Por favor, adquiere o alquila una nave industrial adecuada antes de continuar.`);
@@ -14697,15 +14544,27 @@ app.post('/api/machinery/buy', requireAuth, async (req, res) => {
           }
           if (anyResult.newTransfer) {
             if (!memDb.transfers) memDb.transfers = [];
-            memDb.transfers.unshift(anyResult.newTransfer);
+            const txId = anyResult.newTransfer.id;
+            if (!memDb.transfers.some(t => t.id === txId || t.id === `${txId}-out`)) {
+              memDb.transfers.unshift(anyResult.newTransfer);
+            }
           }
           if (anyResult.machineryAcquisition) {
             if (!memDb.machineryAcquisitions) memDb.machineryAcquisitions = [];
-            memDb.machineryAcquisitions.unshift(anyResult.machineryAcquisition);
+            const mIdx = memDb.machineryAcquisitions.findIndex(m => m.id === anyResult.machineryAcquisition.id);
+            if (mIdx !== -1) {
+              memDb.machineryAcquisitions[mIdx] = anyResult.machineryAcquisition;
+            } else {
+              memDb.machineryAcquisitions.unshift(anyResult.machineryAcquisition);
+            }
           }
           if (anyResult.generatedObligations && anyResult.generatedObligations.length > 0) {
             if (!memDb.paymentObligations) memDb.paymentObligations = [];
-            memDb.paymentObligations.push(...anyResult.generatedObligations);
+            for (const ob of anyResult.generatedObligations) {
+              if (!memDb.paymentObligations.some(existing => existing.id === ob.id)) {
+                memDb.paymentObligations.push(ob);
+              }
+            }
           }
           if (anyResult.floorPlan) {
             if (!memDb.naveFloorPlans) memDb.naveFloorPlans = [];
@@ -14722,6 +14581,7 @@ app.post('/api/machinery/buy', requireAuth, async (req, res) => {
               memDb.naveFloorPlans.push(anyResult.floorPlan);
             }
           }
+          writeDb(memDb);
         }
       } catch (cacheErr) {
         console.warn('[Machinery Buy post-commit cache sync warning]:', cacheErr);
@@ -14748,6 +14608,10 @@ app.put('/api/student/machinery/:id/relocate', requireAuth, async (req, res) => 
   }
   const { id } = req.params;
   const { targetNaveId, studentId: rawStudentId } = req.body || {};
+  const cleanTargetNaveId = targetNaveId !== undefined && targetNaveId !== null ? String(targetNaveId).trim() : '';
+  if (!cleanTargetNaveId) {
+    return res.status(400).json({ error: 'Debe especificar la nave industrial de destino (targetNaveId).' });
+  }
   const requestedStudentId = rawStudentId ? String(rawStudentId).trim() : '';
   if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
     console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó trasladar maquinaria ${id} en nombre de ${requestedStudentId}`);
@@ -14756,7 +14620,16 @@ app.put('/api/student/machinery/:id/relocate', requireAuth, async (req, res) => 
   const studentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string) || (req.body?.idempotency_key as string);
-  const idemKey = rawIdemKey || (id && targetNaveId ? `relocate_${id}_${targetNaveId}` : undefined);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `relocate_${authUser.id}_${id}_${cleanRawIdem}`
+    : `relocate_${authUser.id}_${id}_${cleanTargetNaveId}_${Math.floor(Date.now() / 4000)}`;
+  const requestFingerprint = cleanRawIdem
+    ? crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ id: String(id), targetNaveId: cleanTargetNaveId, studentId: studentId || '' }), 'utf8')
+        .digest('hex')
+    : '';
 
   try {
     const operation = async (key?: string) => {
@@ -15020,60 +14893,80 @@ app.put('/api/student/machinery/:id/relocate', requireAuth, async (req, res) => 
           message: `Iniciado el proceso de traslado de ${machRow.linea_titulo || 'Maquinaria'} a ${targetTitle}. Se han cargado ${totalAmount.toFixed(2)} € en cuenta por desmontaje, transporte (${distanceKm} km) y montaje. Se ha generado la factura correspondiente.`,
           machinery: machineryResponse,
           relocationInvoice,
-          newBalance
+          newBalance,
+          ...(requestFingerprint ? { __requestFingerprint: requestFingerprint } : {})
         };
       }, key);
     };
 
-    const result = idemKey ? await executeWithIdempotency(idemKey, operation) : await operation();
+    const result: any = idemKey ? await executeWithIdempotency(idemKey, operation) : await operation();
+
+    if (cleanRawIdem && result?.__requestFingerprint && result.__requestFingerprint !== requestFingerprint) {
+      return res.status(409).json({
+        error: 'La clave de idempotencia ya fue utilizada para un traslado de maquinaria distinto.'
+      });
+    }
 
     // 10. Update db.json cache safely AFTER PostgreSQL COMMIT
     try {
       const db = readDb();
-      if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
-      const macInMem = db.machineryAcquisitions.find((m: any) => m.id === id);
-      if (macInMem) {
-        macInMem.status = 'en_traslado';
-        macInMem.relocationStatus = 'desmontaje';
-        macInMem.relocationStartDate = result.machinery.relocationStartDate;
-        macInMem.relocationDisassemblyEndDate = result.machinery.relocationDisassemblyEndDate;
-        macInMem.relocationReassemblyEndDate = result.machinery.relocationReassemblyEndDate;
-        macInMem.relocationTargetNaveId = result.machinery.relocationTargetNaveId;
-        macInMem.relocationTargetNaveTitle = result.machinery.relocationTargetNaveTitle;
-        macInMem.relocationInvoice = result.relocationInvoice;
-        if (!macInMem.relocationInvoices) macInMem.relocationInvoices = [];
-        macInMem.relocationInvoices.unshift(result.relocationInvoice);
+      const targetSid = result?.machinery?.studentId;
+      if (isMinimalEmergencyDbState(db, [targetSid])) {
+        console.warn('[Relocate Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+      } else {
+        if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+        const macInMem = db.machineryAcquisitions.find((m: any) => m.id === id);
+        if (macInMem) {
+          macInMem.status = 'en_traslado';
+          macInMem.relocationStatus = 'desmontaje';
+          macInMem.relocationStartDate = result.machinery.relocationStartDate;
+          macInMem.relocationDisassemblyEndDate = result.machinery.relocationDisassemblyEndDate;
+          macInMem.relocationReassemblyEndDate = result.machinery.relocationReassemblyEndDate;
+          macInMem.relocationTargetNaveId = result.machinery.relocationTargetNaveId;
+          macInMem.relocationTargetNaveTitle = result.machinery.relocationTargetNaveTitle;
+          macInMem.relocationInvoice = result.relocationInvoice;
+          if (!macInMem.relocationInvoices) macInMem.relocationInvoices = [];
+          if (!macInMem.relocationInvoices.some((inv: any) => inv.id === result.relocationInvoice.id)) {
+            macInMem.relocationInvoices.unshift(result.relocationInvoice);
+          }
+        }
+
+        if (!db.relocationInvoices) db.relocationInvoices = [];
+        if (!db.relocationInvoices.some((inv: any) => inv.id === result.relocationInvoice.id)) {
+          db.relocationInvoices.push(result.relocationInvoice);
+        }
+
+        const studentInMem = (db.users || []).find((u: any) => u.id === result.machinery.studentId || String(u.id) === String(result.machinery.studentId));
+        if (studentInMem) {
+          studentInMem.balance = result.newBalance;
+        }
+
+        if (!db.transfers) db.transfers = [];
+        const trfId = `trsl-trf-${result.relocationInvoice.id}`;
+        if (!db.transfers.some((t: any) => t.id === trfId)) {
+          db.transfers.push({
+            id: trfId,
+            studentId: result.machinery.studentId,
+            amount: result.relocationInvoice.totalAmount,
+            concept: `Pago factura traslado, desmontaje y montaje de maquinaria #${id}`,
+            date: result.machinery.relocationStartDate,
+            type: 'egreso',
+            recipient: 'Logística y Montajes Industriales España S.L.',
+            status: 'completado'
+          } as any);
+        }
+
+        writeDb(db);
       }
-
-      if (!db.relocationInvoices) db.relocationInvoices = [];
-      db.relocationInvoices.push(result.relocationInvoice);
-
-      const studentInMem = (db.users || []).find((u: any) => u.id === result.machinery.studentId || String(u.id) === String(result.machinery.studentId));
-      if (studentInMem) {
-        studentInMem.balance = result.newBalance;
-      }
-
-      if (!db.transfers) db.transfers = [];
-      db.transfers.push({
-        id: `trsl-trf-${Date.now()}`,
-        studentId: result.machinery.studentId,
-        amount: result.relocationInvoice.totalAmount,
-        concept: `Pago factura traslado, desmontaje y montaje de maquinaria #${id}`,
-        date: result.machinery.relocationStartDate,
-        type: 'egreso',
-        recipient: 'Logística y Montajes Industriales España S.L.',
-        status: 'completado'
-      } as any);
-
-      writeDb(db);
     } catch (cacheErr) {
       console.warn('[Relocate cache sync warning]:', cacheErr);
     }
 
-    return res.json(result);
+    const { __requestFingerprint: _ignoredRelocFp, _postCommitData: _ignoredRelocPc, ...publicRelocateResult } = result || {};
+    return res.json(publicRelocateResult);
   } catch (err: any) {
     console.error('[Machinery Relocate Error]:', err);
-    return res.status(err.statusCode || 400).json({ error: err.message || 'Error al procesar la reubicación de la maquinaria' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar la reubicación de la maquinaria' });
   }
 });
 
@@ -15106,39 +14999,68 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
   totalSessionCacheMisses++;
   console.log('[API COMPANY] Cache MISS for:', sId);
 
-  const db = readDb();
-
   if (dbPool) {
-    // Reconciliación transaccional en PostgreSQL de maquinaria en reubicación activa (únicamente si el alumno tiene máquinas en ese estado)
-    const hasRelocatingInMem = (db.machineryAcquisitions || []).some(
-      (m: any) => m.studentId === studentId && (m.relocationStatus === 'desmontaje' || m.relocationStatus === 'remontaje')
-    );
-    if (hasRelocatingInMem) {
-      try {
+    try {
+      const accRes = await safeDbQuery(
+        `SELECT id, alumno, usuario, account_number, saldo, role, level
+         FROM cuentas
+         WHERE id = $1 OR LOWER(usuario) = LOWER($1)
+         LIMIT 1`,
+        [studentId]
+      );
+      if (!accRes || accRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Usuario / Empresa no encontrada' });
+      }
+      const accRow = accRes.rows[0];
+      const effectiveSid = String(accRow.id);
+      const studentUsername = String(accRow.usuario || '');
+      const user: User = {
+        id: effectiveSid,
+        name: String(accRow.alumno || studentUsername || effectiveSid),
+        username: studentUsername || effectiveSid,
+        accountNumber: String(accRow.account_number || ''),
+        balance: Number(accRow.saldo || 0),
+        role: (accRow.role as any) || 'student',
+        level: (Number(accRow.level || 1) as 1 | 2 | 3)
+      };
+
+      // Reconciliación transaccional en PostgreSQL de maquinaria en reubicación o fin de montaje inicial
+      const machPreCheck = await safeDbQuery(
+        `SELECT id, estado, fecha_fin_montaje, relocation_status
+         FROM maquinaria_adquisiciones
+         WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2)`,
+        [effectiveSid, studentUsername]
+      );
+      const needsMachTx = (machPreCheck?.rows || []).some((row: any) =>
+        row.relocation_status === 'desmontaje' ||
+        row.relocation_status === 'remontaje' ||
+        ((row.estado === 'en_montaje' || row.estado === 'montaje') &&
+          (!row.relocation_status || row.relocation_status === 'completed') &&
+          row.fecha_fin_montaje &&
+          new Date(row.fecha_fin_montaje) <= new Date())
+      );
+
+      if (needsMachTx) {
         await withPostgresTransaction(async (client) => {
-          // Bloquear exclusivamente las filas de maquinaria del alumno en reubicación activa
-          const relocatingRows = await client.query(
-            `SELECT id, estado, relocation_status, relocation_disassembly_end_date, relocation_reassembly_end_date, relocation_target_nave_id, relocation_target_nave_title
+          const machLockRows = await client.query(
+            `SELECT id, estado, fecha_fin_montaje, relocation_status, relocation_disassembly_end_date, relocation_reassembly_end_date, relocation_target_nave_id, relocation_target_nave_title
              FROM maquinaria_adquisiciones
-             WHERE alumno_id = $1
-               AND relocation_status IN ('desmontaje', 'remontaje')
+             WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2)
              ORDER BY id ASC
              FOR UPDATE`,
-            [studentId]
+            [effectiveSid, studentUsername]
           );
 
-          for (const row of relocatingRows.rows) {
-            // Paso 1: Transición +4 horas (desmontaje -> remontaje)
+          for (const row of machLockRows.rows) {
             if (row.relocation_status === 'desmontaje') {
               const res4h = await client.query(
                 `UPDATE maquinaria_adquisiciones
                  SET relocation_status = 'remontaje',
                      estado = 'en_montaje'
                  WHERE id = $1
-                   AND alumno_id = $2
                    AND relocation_status = 'desmontaje'
                    AND relocation_disassembly_end_date <= CURRENT_TIMESTAMP`,
-                [row.id, studentId]
+                [row.id]
               );
               if (res4h.rowCount && res4h.rowCount > 0) {
                 row.relocation_status = 'remontaje';
@@ -15146,7 +15068,6 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
               }
             }
 
-            // Paso 2: Transición +8 horas (remontaje -> completed)
             if (row.relocation_status === 'remontaje') {
               const res8h = await client.query(
                 `UPDATE maquinaria_adquisiciones
@@ -15155,160 +15076,265 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
                      nave_instalada_id = relocation_target_nave_id,
                      nave_instalada_titulo = relocation_target_nave_title
                  WHERE id = $1
-                   AND alumno_id = $2
                    AND relocation_status = 'remontaje'
                    AND relocation_reassembly_end_date <= CURRENT_TIMESTAMP`,
-                [row.id, studentId]
+                [row.id]
               );
               if (res8h.rowCount && res8h.rowCount > 0) {
                 row.relocation_status = 'completed';
                 row.estado = 'operativa';
               }
             }
+
+            if ((row.estado === 'en_montaje' || row.estado === 'montaje') &&
+                (!row.relocation_status || row.relocation_status === 'completed') &&
+                row.fecha_fin_montaje &&
+                new Date(row.fecha_fin_montaje) <= new Date()) {
+              await client.query(
+                `UPDATE maquinaria_adquisiciones
+                 SET estado = 'operativa'
+                 WHERE id = $1 AND estado IN ('en_montaje', 'montaje')`,
+                [row.id]
+              );
+            }
           }
         });
-      } catch (relocErr) {
-        console.warn('[Machinery relocation check warning]:', relocErr);
       }
-    }
 
-    try {
-      // Sincronizar representación en memoria con el estado comprometido en PostgreSQL
-      const resMachStudent = await safeDbQuery(
-        'SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 ORDER BY fecha_compra DESC',
-        [studentId]
-      );
-      if (resMachStudent && resMachStudent.rows && resMachStudent.rows.length > 0) {
-        if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
-        for (const row of resMachStudent.rows) {
-          const m = db.machineryAcquisitions.find((item: any) => item.id === String(row.id));
-          const equip = row.equipamiento ? (typeof row.equipamiento === 'string' ? JSON.parse(row.equipamiento) : row.equipamiento) : [];
-          if (m) {
-            m.status = (row.estado === 'en_montaje' || row.estado === 'montaje') ? 'en_montaje' : (row.estado === 'en_traslado' ? 'en_traslado' : (row.estado === 'pendiente_energia' ? 'pendiente_energia' : 'operativa'));
-            m.installedAtNaveId = String(row.nave_instalada_id);
-            m.installedAtNaveTitle = String(row.nave_instalada_titulo);
-            m.installedNaveId = String(row.nave_instalada_id);
-            m.installedNaveTitle = String(row.nave_instalada_titulo);
-            m.installationNaveId = String(row.nave_instalada_id);
-            m.installationNaveTitle = String(row.nave_instalada_titulo);
-            m.relocationStatus = row.relocation_status ? String(row.relocation_status) : undefined;
-            m.relocationTargetNaveId = row.relocation_target_nave_id ? String(row.relocation_target_nave_id) : undefined;
-            m.relocationTargetNaveTitle = row.relocation_target_nave_title ? String(row.relocation_target_nave_title) : undefined;
-            m.relocationStartDate = row.relocation_start_date ? new Date(row.relocation_start_date).toISOString() : undefined;
-            m.relocationDisassemblyEndDate = row.relocation_disassembly_end_date ? new Date(row.relocation_disassembly_end_date).toISOString() : undefined;
-            m.relocationReassemblyEndDate = row.relocation_reassembly_end_date ? new Date(row.relocation_reassembly_end_date).toISOString() : undefined;
-          } else {
-            db.machineryAcquisitions.push({
-              id: String(row.id),
-              studentId: String(row.alumno_id),
-              studentName: String(row.alumno_nombre),
-              machineryId: String(row.maquinaria_id),
-              category: String(row.categoria) as any,
-              lineTitle: String(row.linea_titulo),
-              title: String(row.linea_titulo),
-              optionTitle: String(row.linea_titulo),
-              lathesCount: 1,
-              productionCapacityUnitsPerHour: Number(row.capacidad_produccion_unidades_hora || 60),
-              imageUrl: '/images/machinery/maquinaria_cnc.jpg',
-              basePrice: Number(row.precio_base),
-              financedPrice: Number(row.precio_financiado || row.precio_base),
-              deferredPrice: Number(row.precio_financiado || row.precio_base),
-              ivaAmount: Number(row.importe_iva),
-              totalPrice: Number(row.precio_total),
-              downPaymentPaid: Number(row.entrada_pagada),
-              pendingBalance: Number(row.saldo_pendiente),
-              paymentMethod: String(row.metodo_pago) as any,
-              installmentsCount: row.numero_cuotas ? Number(row.numero_cuotas) : undefined,
-              installmentCount: row.numero_cuotas ? Number(row.numero_cuotas) : undefined,
-              purchaseDate: new Date(row.fecha_compra).toISOString(),
-              assemblyDays: Number(row.dias_montaje || 5),
-              assemblyEndDate: row.fecha_fin_montaje ? new Date(row.fecha_fin_montaje).toISOString() : new Date().toISOString(),
-              assemblyFinishDate: row.fecha_fin_montaje ? new Date(row.fecha_fin_montaje).toISOString() : new Date().toISOString(),
-              status: (row.estado === 'en_montaje' || row.estado === 'montaje') ? 'en_montaje' : (row.estado === 'en_traslado' ? 'en_traslado' : (row.estado === 'pendiente_energia' ? 'pendiente_energia' : 'operativa')),
-              installedAtNaveId: String(row.nave_instalada_id),
-              installedNaveId: String(row.nave_instalada_id),
-              installationNaveId: String(row.nave_instalada_id),
-              installedAtNaveTitle: String(row.nave_instalada_titulo),
-              installedNaveTitle: String(row.nave_instalada_titulo),
-              installationNaveTitle: String(row.nave_instalada_titulo),
-              installationSurfaceM2: 300,
-              requiredStaff: Number(row.personal_requerido || 2),
-              requiredPowerKW: Number(row.potencia_kw || 35),
-              powerKw: Number(row.potencia_kw || 35),
-              equipmentList: equip,
-              equipment: equip,
-              relocationStatus: row.relocation_status ? String(row.relocation_status) as any : undefined,
-              relocationTargetNaveId: row.relocation_target_nave_id ? String(row.relocation_target_nave_id) : undefined,
-              relocationTargetNaveTitle: row.relocation_target_nave_title ? String(row.relocation_target_nave_title) : undefined,
-              relocationStartDate: row.relocation_start_date ? new Date(row.relocation_start_date).toISOString() : undefined,
-              relocationDisassemblyEndDate: row.relocation_disassembly_end_date ? new Date(row.relocation_disassembly_end_date).toISOString() : undefined,
-              relocationReassemblyEndDate: row.relocation_reassembly_end_date ? new Date(row.relocation_reassembly_end_date).toISOString() : undefined
-            });
-          }
+      const [
+        pgAcqRes,
+        pgMachRes,
+        pgOblRes,
+        pgRentalInvRes,
+        pgLoansRes,
+        pgEmpRes,
+        pgVehRes,
+        pgPayrollRes,
+        pgTaxRes,
+        naveFloorPlans
+      ] = await Promise.all([
+        safeDbQuery(`SELECT * FROM adquisiciones WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM obligaciones_pago WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_vencimiento ASC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM facturas_alquiler WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_emision DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM prestamos WHERE (alumno_id = $1 OR ($2 != '' AND alumno_id = $2)) AND estado = 'active' ORDER BY fecha_creacion DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM empleados_contratados WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_contratacion DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM vehiculos_comprados WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM registros_nomina WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_nomina DESC`, [effectiveSid, studentUsername]),
+        safeDbQuery(`SELECT * FROM obligaciones_fiscales WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_vencimiento ASC`, [effectiveSid, studentUsername]),
+        getStudentFloorPlansAsync(effectiveSid)
+      ]);
+
+      const acquisitions = (pgAcqRes?.rows || []).map(mapAcquisitionRowFromPg);
+      const machineryAcquisitions = (pgMachRes?.rows || []).map((row: any) => {
+        const mapped = mapMachineryRowFromPg(row);
+        if (mapped.requiredStaff === 5 || !mapped.requiredStaff) {
+          mapped.requiredStaff = 2;
+        }
+        return mapped;
+      });
+      const obligations: PaymentObligation[] = (pgOblRes?.rows || [])
+        .filter((row: any) => !String(row.adquisicion_id || '').startsWith('promissory_'))
+        .map((row: any) => ({
+          id: String(row.id),
+          acquisitionId: String(row.adquisicion_id),
+          studentId: String(row.alumno_id),
+          studentName: String(row.alumno_nombre),
+          propertyTitle: String(row.inmueble_titulo),
+          type: String(row.tipo) as any,
+          amount: Number(row.importe),
+          dueDate: new Date(row.fecha_vencimiento).toISOString(),
+          status: String(row.estado) as ('pendiente' | 'pagado' | 'vencido'),
+          paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+          installmentNumber: Number(row.numero_cuota || 1),
+          totalInstallments: Number(row.total_cuotas || 1),
+          penaltyInterest: row.intereses_demora !== null && row.intereses_demora !== undefined ? Number(row.intereses_demora) : 0,
+          penaltyPaid: Boolean(row.intereses_demora_pagados)
+        }));
+      const rentalInvoices: RentalInstallmentInvoice[] = (pgRentalInvRes?.rows || []).map(mapRentalInvoiceRow);
+      const loans: BankLoan[] = (pgLoansRes?.rows || []).map((row: any) => {
+        const parsedSchedule = safeParseJsonField<AmortizationRow[]>(row.tabla_amortizacion, []);
+        return {
+          id: String(row.id),
+          studentId: String(row.alumno_id),
+          studentName: String(row.alumno_nombre || ''),
+          studentAccount: String(row.alumno_cuenta || ''),
+          requestedAmount: Number(row.importe_solicitado || 0),
+          offeredAmount: Number(row.importe_ofrecido || 0),
+          approvedAmount: row.importe_concedido ? Number(row.importe_concedido) : undefined,
+          termMonths: Number(row.plazo_meses || 12),
+          annualInterestRate: Number(row.tipo_interes || 4.5),
+          euriborRate: Number(row.euribor || 3.5),
+          spread: Number(row.diferencial || 1.0),
+          openingFee: Number(row.comision_apertura || 0),
+          monthlyPayment: Number(row.cuota_mensual || 0),
+          amortizationFrequency: (row.modalidad as 'monthly' | 'annual') || 'monthly',
+          installmentPayment: row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0),
+          collateral: {
+            type: String(row.garantia_tipo || 'property') as ('property' | 'private_residence'),
+            propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
+            propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
+            surfaceM2: Number(row.garantia_superficie_m2 || 0),
+            appraisalValue: Number(row.garantia_valor_tasacion || 0)
+          },
+          status: String(row.estado) as any,
+          requiresTeacherApproval: Boolean(row.requiere_profesor),
+          teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
+          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
+          acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
+          schedule: Array.isArray(parsedSchedule) ? parsedSchedule : []
+        };
+      });
+      const studentHiredEmployees = (pgEmpRes?.rows || []).map(mapHiredEmployeeRow);
+      const purchasedVehicles = (pgVehRes?.rows || []).map(mapVehicleRowFromPg);
+      const studentPayrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) => ({
+        id: String(row.id),
+        studentId: String(row.alumno_id),
+        studentName: String(row.alumno_nombre || ''),
+        payrollDate: row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString(),
+        periodMonth: Number(row.mes || 1),
+        periodYear: Number(row.anio || new Date().getFullYear()),
+        employeeCount: Number(row.num_empleados || 0),
+        totalGrossSalary: Number(row.total_bruto || 0),
+        totalEmployeeSS: Number(row.total_ss_empleado || 0),
+        totalEmployeeIRPF: Number(row.total_irpf || 0),
+        totalNetSalaryPaid: Number(row.total_liquido || 0),
+        totalCompanySS: Number(row.total_ss_empresa || 0),
+        isProportional: Boolean(row.es_proporcional),
+        status: 'paid',
+        createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : (row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString()),
+        employeeBreakdown: row.detalles_empleados ? safeParseJsonField<any[]>(row.detalles_empleados, undefined as any) : undefined,
+        paidEmployeeIds: row.paid_employee_ids ? safeParseJsonField<string[]>(row.paid_employee_ids, undefined as any) : undefined
+      }));
+      const studentTaxObligations: TaxObligation[] = (pgTaxRes?.rows || []).map((row: any) => ({
+        id: String(row.id),
+        studentId: String(row.alumno_id),
+        studentName: String(row.alumno_nombre || ''),
+        type: String(row.tipo) as any,
+        concept: String(row.concepto || ''),
+        amount: Number(row.importe || 0),
+        dueDate: row.fecha_vencimiento ? new Date(row.fecha_vencimiento).toISOString() : new Date().toISOString(),
+        status: String(row.estado || 'pendiente') as any,
+        paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+        payrollRecordId: row.nomina_id ? String(row.nomina_id) : undefined
+      }));
+
+      const ownedProperties = acquisitions.filter(a => a.operation === 'compra');
+      const rentedProperties = acquisitions.filter(a => a.operation === 'alquiler');
+
+      let totalRealEstateAssetsValue = 0;
+      let totalLandValue = 0;
+      let totalBuildingValue = 0;
+      for (const prop of ownedProperties) {
+        const base = prop.basePrice;
+        const landPart = (base * prop.landPercentage) / 100;
+        const buildingPart = base - landPart;
+        totalRealEstateAssetsValue += base;
+        totalLandValue += landPart;
+        totalBuildingValue += buildingPart;
+      }
+
+      let totalMachineryAssetsValue = 0;
+      for (const m of machineryAcquisitions) {
+        totalMachineryAssetsValue += m.basePrice;
+      }
+      const annualBuildingDepreciation = Number((totalBuildingValue * 0.02).toFixed(2));
+
+      const pendingDebtObligations = obligations.filter(o => o.status === 'pendiente' && o.type !== 'cuota_alquiler');
+      const totalObligationsPendingAmount = Number(pendingDebtObligations.reduce((acc, o) => acc + o.amount, 0).toFixed(2));
+
+      let totalLoansPendingAmount = 0;
+      let totalLoansPendingPrincipal = 0;
+      for (const loan of loans) {
+        const unpaidRows = (loan.schedule || []).filter(r => !r.paid);
+        totalLoansPendingAmount += unpaidRows.reduce((acc, r) => acc + r.payment, 0);
+        totalLoansPendingPrincipal += unpaidRows.reduce((acc, r) => acc + r.principal, 0);
+      }
+      totalLoansPendingAmount = Number(totalLoansPendingAmount.toFixed(2));
+      totalLoansPendingPrincipal = Number(totalLoansPendingPrincipal.toFixed(2));
+
+      const totalPendingTaxAmount = Number(studentTaxObligations.filter(t => t.status === 'pendiente').reduce((acc, t) => acc + t.amount, 0).toFixed(2));
+      const totalPendingObligations = Number((totalObligationsPendingAmount + totalLoansPendingAmount + totalPendingTaxAmount).toFixed(2));
+      const totalMonthlyRentCommitments = Number(rentedProperties.reduce((acc, r) => acc + (r.monthlyRent || 0), 0).toFixed(2));
+
+      const mergedRentalInvoices: RentalInstallmentInvoice[] = [];
+      const seenRentalIds = new Set<string>();
+      for (const inv of rentalInvoices) {
+        if (inv && !seenRentalIds.has(inv.id)) {
+          seenRentalIds.add(inv.id);
+          mergedRentalInvoices.push(inv);
         }
       }
-    } catch (relocReconErr) {
-      console.error('[Error al reconciliar reubicaciones en PostgreSQL]:', relocReconErr);
+      const serializedObligations = obligations.map(stripEmbeddedRentalInvoice);
+
+      const companyResult = {
+        company: {
+          id: user.id,
+          name: user.name,
+          username: user.username,
+          accountNumber: user.accountNumber,
+          balance: user.balance,
+          role: user.role
+        },
+        summary: {
+          bankBalance: user.balance,
+          ownedPropertiesCount: ownedProperties.length,
+          rentedPropertiesCount: rentedProperties.length,
+          totalRealEstateAssetsValue: Number(totalRealEstateAssetsValue.toFixed(2)),
+          totalLandValue: Number(totalLandValue.toFixed(2)),
+          totalBuildingValue: Number(totalBuildingValue.toFixed(2)),
+          totalMachineryAssetsValue: Number(totalMachineryAssetsValue.toFixed(2)),
+          annualBuildingDepreciation,
+          totalObligationsPendingAmount,
+          totalLoansPendingAmount,
+          totalLoansPendingPrincipal,
+          totalPendingTaxAmount,
+          totalPendingObligations,
+          totalMonthlyRentCommitments,
+          activeLoansCount: loans.length,
+          machineryCount: machineryAcquisitions.length,
+          hiredEmployeesCount: studentHiredEmployees.filter((e: any) => e.status !== 'despedido').length,
+          purchasedVehiclesCount: purchasedVehicles.length
+        },
+        acquisitions,
+        obligations: serializedObligations,
+        rentalInvoices: mergedRentalInvoices,
+        loans: loans.map(stripLoanSchedule),
+        machineryAcquisitions,
+        naveFloorPlans,
+        hiredEmployees: studentHiredEmployees,
+        purchasedVehicles,
+        payrollRecords: studentPayrollRecords,
+        taxObligations: studentTaxObligations
+      };
+      if (sId) {
+        const session = getStudentSession(sId);
+        session.company = { data: companyResult, cachedAt: Date.now() };
+      }
+      console.log('[API COMPANY] Sending PG-authoritative response for:', sId);
+      return res.json(companyResult);
+    } catch (pgErr: any) {
+      console.error('[API COMPANY PG Error]:', pgErr);
+      return res.status(500).json({ error: 'Error al consultar los datos de la empresa en PostgreSQL' });
     }
   }
 
+  const db = readDb();
   const user = db.users.find(u => u.id === studentId);
   if (!user) {
     return res.status(404).json({ error: 'Usuario / Empresa no encontrada' });
   }
 
   const acquisitions = db.acquisitions.filter(a => a.studentId === studentId);
-  let rentalInvoices: RentalInstallmentInvoice[] = (db.rentalInvoices || []).filter(inv => inv.studentId === studentId);
-  let obligations = db.paymentObligations
+  const rentalInvoices: RentalInstallmentInvoice[] = (db.rentalInvoices || []).filter(inv => inv.studentId === studentId);
+  const obligations = db.paymentObligations
     .filter(o => o.studentId === studentId)
     .sort((a, b) => new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime());
-
-  if (dbPool) {
-    try {
-      const [pgOblRes, pgRentalInvRes] = await Promise.all([
-        safeDbQuery('SELECT * FROM obligaciones_pago WHERE alumno_id = $1 ORDER BY fecha_vencimiento ASC', [studentId]),
-        safeDbQuery('SELECT * FROM facturas_alquiler WHERE alumno_id = $1 ORDER BY fecha_emision DESC', [studentId])
-      ]);
-      if (pgRentalInvRes && pgRentalInvRes.rows) {
-        rentalInvoices = pgRentalInvRes.rows.map(mapRentalInvoiceRow);
-        if (!db.rentalInvoices) db.rentalInvoices = [];
-        for (const rInv of rentalInvoices) {
-          const idx = db.rentalInvoices.findIndex(x => x.id === rInv.id || x.obligationId === rInv.obligationId);
-          if (idx !== -1) db.rentalInvoices[idx] = rInv;
-          else db.rentalInvoices.push(rInv);
-        }
-      }
-      if (pgOblRes && pgOblRes.rows) {
-        obligations = pgOblRes.rows
-          .filter(row => !String(row.adquisicion_id || '').startsWith('promissory_'))
-          .map(row => ({
-            id: String(row.id),
-            acquisitionId: String(row.adquisicion_id),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre),
-            propertyTitle: String(row.inmueble_titulo),
-            type: String(row.tipo) as any,
-            amount: Number(row.importe),
-            dueDate: new Date(row.fecha_vencimiento).toISOString(),
-            status: String(row.estado) as ('pendiente' | 'pagado' | 'vencido'),
-            paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
-            installmentNumber: Number(row.numero_cuota || 1),
-            totalInstallments: Number(row.total_cuotas || 1),
-            penaltyInterest: row.intereses_demora !== null && row.intereses_demora !== undefined ? Number(row.intereses_demora) : 0,
-            penaltyPaid: Boolean(row.intereses_demora_pagados)
-          }));
-      }
-    } catch (pgCompErr) {
-      console.warn('[API Company] Error loading rental invoices/obligations from PG, using snapshot:', pgCompErr);
-    }
-  }
 
   const loans = (db.loans || []).filter(l => l.studentId === studentId && l.status === 'active');
   const machineryAcquisitions = (db.machineryAcquisitions || []).filter(m => m.studentId === studentId);
 
-  // Comprobar fin de montaje inicial de compra (excluyendo máquinas en reubicación)
   const currentDate = new Date();
-
   for (const m of machineryAcquisitions) {
     if (m.requiredStaff === 5 || !m.requiredStaff) {
       m.requiredStaff = 2;
@@ -15318,7 +15344,6 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
       const finishDate = finishStr ? new Date(finishStr) : null;
       if (finishDate && !isNaN(finishDate.getTime()) && currentDate >= finishDate) {
         m.status = 'operativa';
-        syncMachineryToSupabase(m).catch(e => console.error(e));
       }
     }
   }
@@ -15345,14 +15370,11 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
     totalMachineryAssetsValue += m.basePrice;
   }
 
-  const annualBuildingDepreciation = Number((totalBuildingValue * 0.02).toFixed(2)); // 2% amortización contable oficial de construcción en España
+  const annualBuildingDepreciation = Number((totalBuildingValue * 0.02).toFixed(2));
 
-  // 1. Payment Obligations (Pagarés, letras de cambio y cuotas de compra aplazada)
-  // Las cuotas de alquiler de meses posteriores son compromisos de gasto corriente, no deudas financieras acumulativas.
   const pendingDebtObligations = obligations.filter(o => o.status === 'pendiente' && o.type !== 'cuota_alquiler');
   const totalObligationsPendingAmount = Number(pendingDebtObligations.reduce((acc, o) => acc + o.amount, 0).toFixed(2));
 
-  // 2. Bank Loans (Préstamos hipotecarios activos)
   let totalLoansPendingAmount = 0;
   let totalLoansPendingPrincipal = 0;
 
@@ -15367,35 +15389,7 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
   totalLoansPendingAmount = Number(totalLoansPendingAmount.toFixed(2));
   totalLoansPendingPrincipal = Number(totalLoansPendingPrincipal.toFixed(2));
 
-  // 3. Total Combined Pending Debt (including pending tax/SS obligations)
-  let studentHiredEmployees: HiredEmployee[] = [];
-  if (dbPool) {
-    try {
-      const empRes = await safeDbQuery(
-        'SELECT * FROM empleados_contratados WHERE alumno_id = $1 ORDER BY fecha_contratacion DESC',
-        [studentId]
-      );
-      if (empRes && empRes.rows) {
-        studentHiredEmployees = empRes.rows.map(mapHiredEmployeeRow);
-        if (!db.hiredEmployees) db.hiredEmployees = [];
-        for (const emp of studentHiredEmployees) {
-          const idx = db.hiredEmployees.findIndex(e => e.id === emp.id);
-          if (idx !== -1) {
-            db.hiredEmployees[idx] = emp;
-          } else {
-            db.hiredEmployees.push(emp);
-          }
-        }
-      } else {
-        studentHiredEmployees = (db.hiredEmployees || []).filter(e => String(e.studentId) === String(studentId));
-      }
-    } catch (empErr) {
-      console.warn('[API Company] Error querying empleados_contratados from PostgreSQL:', empErr);
-      studentHiredEmployees = (db.hiredEmployees || []).filter(e => String(e.studentId) === String(studentId));
-    }
-  } else {
-    studentHiredEmployees = (db.hiredEmployees || []).filter(e => String(e.studentId) === String(studentId));
-  }
+  const studentHiredEmployees = (db.hiredEmployees || []).filter(e => String(e.studentId) === String(studentId));
   const studentPayrollRecords = (db.payrollRecords || []).filter(p => p.studentId === studentId);
   const studentTaxObligations = (db.taxObligations || []).filter(t => t.studentId === studentId);
 
@@ -15561,12 +15555,42 @@ app.post('/api/obligations/pay', requireAuth, async (req, res) => {
           await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newBalance, studentRow.id]);
           await client.query('UPDATE obligaciones_pago SET estado = $1, fecha_pago = $2 WHERE id = $3', ['pagado', nowIso, oblRow.id]);
 
-          // Update acquisition pending balance if applicable
+          // Update acquisition pending balance if applicable (inmuebles vs maquinaria mac-acq-*)
+          let isMachineryAcq = false;
+          let updatedMachPendingBalance: number | undefined;
           if (oblRow.adquisicion_id) {
-            await client.query(
-              'UPDATE adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
-              [oblAmount, oblRow.adquisicion_id]
-            );
+            const acqIdStr = String(oblRow.adquisicion_id);
+            if (acqIdStr.startsWith('mac-acq-')) {
+              isMachineryAcq = true;
+              const machLock = await client.query(
+                'SELECT id, alumno_id, saldo_pendiente FROM maquinaria_adquisiciones WHERE id = $1 FOR UPDATE',
+                [acqIdStr]
+              );
+              if (!machLock || machLock.rows.length === 0) {
+                const err: any = new Error('Adquisición de maquinaria asociada a la obligación no encontrada');
+                err.statusCode = 404;
+                throw err;
+              }
+              const machRow = machLock.rows[0];
+              if (String(machRow.alumno_id) !== String(studentRow.id)) {
+                const err: any = new Error('Acceso denegado: la maquinaria asociada no pertenece a tu empresa.');
+                err.statusCode = 403;
+                throw err;
+              }
+              updatedMachPendingBalance = Math.max(
+                0,
+                Number((Number(machRow.saldo_pendiente || 0) - oblAmount).toFixed(2))
+              );
+              await client.query(
+                'UPDATE maquinaria_adquisiciones SET saldo_pendiente = $1 WHERE id = $2',
+                [updatedMachPendingBalance, machRow.id]
+              );
+            } else {
+              await client.query(
+                'UPDATE adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
+                [oblAmount, acqIdStr]
+              );
+            }
           }
 
           const instrumentName = oblRow.tipo === 'pagare'
@@ -15688,6 +15712,8 @@ app.post('/api/obligations/pay', requireAuth, async (req, res) => {
               studentId,
               obligationId,
               acquisitionId: oblRow.adquisicion_id || null,
+              isMachineryAcq,
+              updatedMachPendingBalance,
               oblAmount,
               newBalance,
               nowIso,
@@ -15794,10 +15820,24 @@ app.post('/api/obligations/pay', requireAuth, async (req, res) => {
           }
 
           if (!alreadySyncedTransfer && pc.acquisitionId) {
-            const acq = db.acquisitions.find(a => a.id === pc.acquisitionId);
-            if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
-              acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - pc.oblAmount).toFixed(2)));
-              dbDirty = true;
+            if (pc.isMachineryAcq) {
+              if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+              const machAcq = db.machineryAcquisitions.find(m => m.id === pc.acquisitionId);
+              if (machAcq) {
+                const nextPending = pc.updatedMachPendingBalance !== undefined
+                  ? pc.updatedMachPendingBalance
+                  : Math.max(0, Number(((machAcq.pendingBalance || 0) - pc.oblAmount).toFixed(2)));
+                if (machAcq.pendingBalance !== nextPending) {
+                  machAcq.pendingBalance = nextPending;
+                  dbDirty = true;
+                }
+              }
+            } else {
+              const acq = db.acquisitions.find(a => a.id === pc.acquisitionId);
+              if (acq && acq.pendingBalance && acq.pendingBalance > 0) {
+                acq.pendingBalance = Math.max(0, Number((acq.pendingBalance - pc.oblAmount).toFixed(2)));
+                dbDirty = true;
+              }
             }
           }
 
@@ -17652,7 +17692,7 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
 
   // 1. Vencimientos de pagarés (en PG usa postCommitAction propio con readDb fresco; en modo local persiste inmediatamente antes de continuar)
   if (dbPool) {
-    if (await processDiscountedPromissoryNotesMaturity(readDb(), targetStudentId)) {
+    if (await processDiscountedPromissoryNotesMaturity({ users: [] } as any, targetStudentId)) {
       modified = true;
     }
   } else {
@@ -17669,7 +17709,6 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
   }
 
   if (dbPool) {
-    const discoveryDb = readDb();
     let canonicalTargetId = targetStudentId;
     const students: User[] = [];
 
@@ -17687,53 +17726,28 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
           level: (canon.level as any) || 1
         });
       }
+    } else {
+      try {
+        const allCuentas = await dbPool.query('SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas WHERE role = $1', ['student']);
+        for (const cr of allCuentas.rows) {
+          students.push({
+            id: cr.id,
+            name: cr.alumno,
+            username: cr.usuario,
+            role: 'student',
+            accountNumber: cr.account_number,
+            balance: Number(cr.saldo),
+            level: cr.level || 1
+          });
+        }
+      } catch (err) {
+        console.error('[processStudentAutomaticPayments] Error refreshing accounts from PG:', err);
+        throw err;
+      }
     }
 
     if (students.length === 0) {
-      if (canonicalTargetId) {
-        const existing = (discoveryDb.users || []).find(u => u.id === canonicalTargetId || u.username === canonicalTargetId);
-        if (existing) {
-          students.push({ ...existing });
-        } else {
-          try {
-            const uRes = await dbPool.query('SELECT id, alumno, usuario, role, account_number, saldo FROM cuentas WHERE id = $1 OR usuario = $1', [canonicalTargetId]);
-            if (uRes.rows.length > 0) {
-              const r = uRes.rows[0];
-              students.push({
-                id: r.id,
-                name: r.alumno || r.id,
-                username: r.usuario || r.id,
-                role: (r.role as any) || 'student',
-                accountNumber: r.account_number || '',
-                balance: Number(r.saldo || 0),
-                level: 1
-              });
-            }
-          } catch (err) {
-            console.error('[processStudentAutomaticPayments] Error loading target student from PG:', err);
-          }
-        }
-      } else {
-        try {
-          const allCuentas = await dbPool.query('SELECT id, alumno, usuario, account_number, saldo, role, level FROM cuentas WHERE role = $1', ['student']);
-          for (const cr of allCuentas.rows) {
-            students.push({
-              id: cr.id,
-              name: cr.alumno,
-              username: cr.usuario,
-              role: 'student',
-              accountNumber: cr.account_number,
-              balance: Number(cr.saldo),
-              level: cr.level || 1
-            });
-          }
-        } catch (err) {
-          console.error('[processStudentAutomaticPayments] Error refreshing accounts from PG:', err);
-          for (const u of (discoveryDb.users || []).filter(u => u.role === 'student')) {
-            students.push({ ...u });
-          }
-        }
-      }
+      return modified;
     }
 
     interface CandidateLoanPG {
@@ -17748,7 +17762,7 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
     const candidateLoansByStudent = new Map<string, CandidateLoanPG[]>();
     try {
       const q = canonicalTargetId
-        ? `SELECT id, alumno_id, plazo_meses, garantia_inmueble_titulo, tabla_amortizacion, modalidad, cuota_periodica, cuota_mensual FROM prestamos WHERE (alumno_id = $1 OR alumno_id = $2) AND estado IN ('active', 'paid_off')`
+        ? `SELECT id, alumno_id, plazo_meses, garantia_inmueble_titulo, tabla_amortizacion, modalidad, cuota_periodica, cuota_mensual FROM prestamos WHERE (alumno_id = $1 OR LOWER(alumno_id) = LOWER($2)) AND estado IN ('active', 'paid_off')`
         : `SELECT id, alumno_id, plazo_meses, garantia_inmueble_titulo, tabla_amortizacion, modalidad, cuota_periodica, cuota_mensual FROM prestamos WHERE estado IN ('active', 'paid_off')`;
       const p = canonicalTargetId ? [canonicalTargetId, targetStudentId || canonicalTargetId] : [];
       const pgLoansRes = await dbPool.query(q, p);
@@ -17773,11 +17787,56 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
       }
     } catch (err) {
       console.error('[processStudentAutomaticPayments] Error loading candidate loans from PG:', err);
+      throw err;
     }
 
-    const obligationsSnapshot = readDb().paymentObligations || [];
-    const acquisitionsSnapshot = readDb().acquisitions || [];
-    const localLoansSnapshot = readDb().loans || [];
+    const candidateObligationsByStudent = new Map<string, PaymentObligation[]>();
+    try {
+      const oblQuery = canonicalTargetId
+        ? `SELECT id, adquisicion_id, alumno_id, alumno_nombre, inmueble_titulo, tipo, importe, fecha_vencimiento, estado, fecha_pago, numero_cuota, total_cuotas, intereses_demora, intereses_demora_pagados
+           FROM obligaciones_pago
+           WHERE COALESCE(adquisicion_id, '') NOT LIKE 'promissory_%'
+             AND (alumno_id = $2 OR LOWER(alumno_id) = LOWER($3))
+             AND (
+               (estado IN ('pendiente', 'vencido') AND fecha_vencimiento <= $1)
+               OR (estado = 'pagado' AND COALESCE(intereses_demora, 0) > 0 AND COALESCE(intereses_demora_pagados, FALSE) = FALSE)
+             )
+           ORDER BY fecha_vencimiento ASC`
+        : `SELECT id, adquisicion_id, alumno_id, alumno_nombre, inmueble_titulo, tipo, importe, fecha_vencimiento, estado, fecha_pago, numero_cuota, total_cuotas, intereses_demora, intereses_demora_pagados
+           FROM obligaciones_pago
+           WHERE COALESCE(adquisicion_id, '') NOT LIKE 'promissory_%'
+             AND (
+               (estado IN ('pendiente', 'vencido') AND fecha_vencimiento <= $1)
+               OR (estado = 'pagado' AND COALESCE(intereses_demora, 0) > 0 AND COALESCE(intereses_demora_pagados, FALSE) = FALSE)
+             )
+           ORDER BY fecha_vencimiento ASC`;
+      const oblParams = canonicalTargetId ? [now, canonicalTargetId, targetStudentId || canonicalTargetId] : [now];
+      const pgOblRes = await dbPool.query(oblQuery, oblParams);
+      for (const r of pgOblRes.rows) {
+        const obObj: PaymentObligation = {
+          id: String(r.id),
+          acquisitionId: String(r.adquisicion_id || ''),
+          studentId: String(r.alumno_id),
+          studentName: String(r.alumno_nombre || ''),
+          propertyTitle: String(r.inmueble_titulo || ''),
+          type: String(r.tipo) as any,
+          amount: Number(r.importe || 0),
+          dueDate: new Date(r.fecha_vencimiento).toISOString(),
+          status: String(r.estado) as any,
+          paidDate: r.fecha_pago ? new Date(r.fecha_pago).toISOString() : undefined,
+          installmentNumber: r.numero_cuota !== null && r.numero_cuota !== undefined ? Number(r.numero_cuota) : undefined,
+          totalInstallments: r.total_cuotas !== null && r.total_cuotas !== undefined ? Number(r.total_cuotas) : undefined,
+          penaltyInterest: r.intereses_demora !== null && r.intereses_demora !== undefined ? Number(r.intereses_demora) : 0,
+          penaltyPaid: Boolean(r.intereses_demora_pagados)
+        };
+        const curList = candidateObligationsByStudent.get(obObj.studentId) || [];
+        curList.push(obObj);
+        candidateObligationsByStudent.set(obObj.studentId, curList);
+      }
+    } catch (err) {
+      console.error('[processStudentAutomaticPayments] Error loading candidate obligations from PG:', err);
+      throw err;
+    }
 
     for (const student of students) {
       interface PendingItemPG {
@@ -17797,13 +17856,21 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
 
       const pendingItems: PendingItemPG[] = [];
 
-      // 1. Obligations (exclude peer-to-peer promissory notes)
-      for (const ob of obligationsSnapshot) {
+      // 1. Obligations from PG (exclude peer-to-peer promissory notes)
+      const studentObligationsMap = new Map<string, PaymentObligation>();
+      for (const ob of (candidateObligationsByStudent.get(student.id) || [])) {
+        studentObligationsMap.set(ob.id, ob);
+      }
+      if (student.username && student.username !== student.id) {
+        for (const ob of (candidateObligationsByStudent.get(student.username) || [])) {
+          if (!studentObligationsMap.has(ob.id)) studentObligationsMap.set(ob.id, ob);
+        }
+      }
+
+      for (const ob of studentObligationsMap.values()) {
         if (ob.acquisitionId && ob.acquisitionId.startsWith('promissory_')) {
           continue;
         }
-        const isStudentMatch = (ob.studentId === student.id || ob.studentId === student.username);
-        if (!isStudentMatch) continue;
 
         const isPendingOrOverdue = (ob.status === 'pendiente' || ob.status === 'vencido');
         const hasPendingPenaltyOnly = (ob.status === 'pagado' && (ob.penaltyInterest || 0) > 0 && !ob.penaltyPaid);
@@ -17887,22 +17954,10 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
         }
       }
 
-      // 2. Loans
+      // 2. Loans from PG
       let candidateLoans = candidateLoansByStudent.get(student.id) || [];
       if (candidateLoans.length === 0 && student.username && candidateLoansByStudent.get(student.username)) {
         candidateLoans = candidateLoansByStudent.get(student.username) || [];
-      }
-      if (candidateLoans.length === 0) {
-        candidateLoans = localLoansSnapshot
-          .filter(l => (l.studentId === student.id || l.studentId === student.username) && (!l.status || l.status === 'active' || l.status === 'paid_off'))
-          .map(l => ({
-            id: l.id,
-            studentId: l.studentId,
-            termMonths: l.termMonths,
-            propertyTitle: l.collateral?.propertyTitle,
-            schedule: l.schedule || [],
-            modalidad: l.amortizationFrequency
-          }));
       }
 
       for (const loan of candidateLoans) {
@@ -18336,7 +18391,7 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
               const nowIso = new Date().toISOString();
 
               if (isPenaltyOnly) {
-                const dbPendingPenalty = Number((oblRow.intereses_demora ?? obSnapshot.penaltyInterest ?? item.penaltyInterest ?? 0).toFixed(2));
+                const dbPendingPenalty = Number(Number(oblRow.intereses_demora ?? obSnapshot.penaltyInterest ?? item.penaltyInterest ?? 0).toFixed(2));
                 const dbPenaltyPaid = Boolean(oblRow.intereses_demora_pagados) || Boolean(obSnapshot.penaltyPaid);
                 if (dbPenaltyPaid || dbPendingPenalty <= 0) {
                   return {
@@ -18428,6 +18483,10 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
                   'UPDATE adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
                   [obSnapshot.amount, acqId]
                 );
+                await client.query(
+                  'UPDATE maquinaria_adquisiciones SET saldo_pendiente = GREATEST(0, COALESCE(saldo_pendiente, 0) - $1) WHERE id = $2',
+                  [obSnapshot.amount, acqId]
+                );
               }
 
               const txId = generateId('tx');
@@ -18509,9 +18568,6 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
                       }
                     }
                   }
-                } else {
-                  const memAcq = acquisitionsSnapshot.find(a => a.id === obSnapshot.acquisitionId);
-                  if (memAcq) acqInfo = memAcq;
                 }
 
                 const invResult = await createRentalInstallmentInvoicePg(client, {
@@ -18683,13 +18739,12 @@ async function processStudentAutomaticPayments(_db?: DatabaseSchema, targetStude
               if (!item.isPrincipalPaid) {
                 const newPenalty = calculateMonthlyPenaltyInterest(item.principal, item.dueDate, now);
                 const newTotalOverdue = Number((item.principal + newPenalty).toFixed(2));
-                syncObligationToSupabase({
-                  ...obSnapshot,
-                  status: 'vencido',
-                  penaltyInterest: newPenalty,
-                  totalOverdueAmount: newTotalOverdue,
-                  penaltyPaid: false
-                }).catch(() => {});
+                await safeDbQuery(
+                  `UPDATE obligaciones_pago
+                   SET estado = 'vencido', intereses_demora = $1, intereses_demora_pagados = FALSE
+                   WHERE id = $2 AND estado != 'pagado'`,
+                  [newPenalty, obSnapshot.id]
+                );
 
                 try {
                   const freshDb = readDb();
@@ -19666,6 +19721,395 @@ function getStudentPaymentStatus(db: DatabaseSchema, studentId: string) {
   };
 }
 
+async function buildStudentPgAuditSnapshot(studentId: string): Promise<DatabaseSchema> {
+  const emptySnapshot = {
+    users: [],
+    paymentObligations: [],
+    loans: [],
+    taxObligations: [],
+    hiredEmployees: [],
+    payrollRecords: [],
+    transfers: [],
+    telecomContracts: [],
+    telecomInvoices: [],
+    electricityContracts: [],
+    electricityBills: [],
+    acquisitions: [],
+    machineryAcquisitions: [],
+    marketMessages: [],
+    rawMaterialOrders: []
+  } as unknown as DatabaseSchema;
+
+  if (!studentId || !dbPool) return emptySnapshot;
+
+  const canon = await resolveCanonicalStudentAccount(studentId);
+  if (!canon) return emptySnapshot;
+
+  const canonicalId = canon.id;
+  const studentUsername = canon.usuario || '';
+  const studentAccountNumber = canon.account_number || '';
+
+  const [
+    pgOblRes,
+    pgLoansRes,
+    pgTaxRes,
+    pgEmpRes,
+    pgPayrollRes,
+    pgMovRes,
+    pgTelConRes,
+    pgTelInvRes,
+    pgElecConRes,
+    pgElecBillRes,
+    pgAcqRes,
+    pgMachRes,
+    pgMarketMsgRes,
+    pgRawOrdersRes
+  ] = await Promise.all([
+    safeDbQuery(
+      `SELECT id, adquisicion_id, alumno_id, alumno_nombre, inmueble_titulo, tipo, importe, fecha_vencimiento, estado, fecha_pago, numero_cuota, total_cuotas, intereses_demora, intereses_demora_pagados
+       FROM obligaciones_pago
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_vencimiento ASC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM prestamos
+       WHERE (alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2)))
+         AND estado IN ('active', 'paid_off')
+       ORDER BY fecha_creacion DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT id, alumno_id, alumno_nombre, tipo, concepto, importe, fecha_vencimiento, estado, fecha_pago, nomina_id
+       FROM obligaciones_fiscales
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_vencimiento ASC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM empleados_contratados
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_contratacion DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM registros_nomina
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_nomina DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account
+       FROM movimientos
+       WHERE cuenta_id = $1
+          OR sender_id = $1
+          OR ($2 != '' AND (LOWER(sender_id) = LOWER($2) OR LOWER(cuenta_id) = LOWER($2)))
+          OR ($3 != '' AND sender_account = $3)
+       ORDER BY fecha DESC`,
+      [canonicalId, studentUsername, studentAccountNumber]
+    ),
+    safeDbQuery(
+      `SELECT * FROM contratos_telecom
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_contrato DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM facturas_telecom
+       WHERE (alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2)))
+         AND COALESCE(estado, '') != 'anulada'
+       ORDER BY fecha_emision DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM contratos_electricos
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_contrato DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM facturas_electricidad
+       WHERE (alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2)))
+         AND COALESCE(estado, '') != 'anulada'
+       ORDER BY fecha_vencimiento ASC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM adquisiciones
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_compra DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM maquinaria_adquisiciones
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_compra DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT id, chat_id, sender_id, sender_name, recipient_id, recipient_name, content, timestamp, read, type, invoice_data
+       FROM market_messages
+       WHERE type = 'promissory_note'
+         AND (
+           sender_id = $1
+           OR recipient_id = $1
+           OR invoice_data->>'issuerId' = $1
+           OR invoice_data->>'beneficiaryId' = $1
+           OR ($2 != '' AND (
+             LOWER(sender_id) = LOWER($2)
+             OR LOWER(recipient_id) = LOWER($2)
+             OR LOWER(invoice_data->>'issuerId') = LOWER($2)
+             OR LOWER(invoice_data->>'beneficiaryId') = LOWER($2)
+           ))
+         )
+       ORDER BY timestamp DESC`,
+      [canonicalId, studentUsername]
+    ),
+    safeDbQuery(
+      `SELECT * FROM materias_primas_pedidos
+       WHERE alumno_id = $1 OR ($2 != '' AND LOWER(alumno_id) = LOWER($2))
+       ORDER BY fecha_pedido DESC`,
+      [canonicalId, studentUsername]
+    )
+  ]);
+
+  const isAliasMatch = (val?: string | null) => {
+    if (!val) return false;
+    return val === canonicalId || (studentUsername !== '' && val.toLowerCase() === studentUsername.toLowerCase());
+  };
+
+  const studentUser: User = {
+    id: canonicalId,
+    name: canon.alumno,
+    username: canon.usuario || canonicalId,
+    accountNumber: studentAccountNumber,
+    balance: Number(canon.saldo || 0),
+    role: (canon.role as any) || 'student',
+    level: (canon.level as any) || 1
+  };
+
+  const paymentObligations: PaymentObligation[] = (pgOblRes?.rows || []).map((row: any) => ({
+    id: String(row.id),
+    acquisitionId: String(row.adquisicion_id || ''),
+    studentId: canonicalId,
+    studentName: String(row.alumno_nombre || canon.alumno),
+    propertyTitle: String(row.inmueble_titulo || ''),
+    type: String(row.tipo) as any,
+    amount: Number(row.importe || 0),
+    dueDate: new Date(row.fecha_vencimiento).toISOString(),
+    status: String(row.estado) as any,
+    paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+    installmentNumber: row.numero_cuota !== null && row.numero_cuota !== undefined ? Number(row.numero_cuota) : undefined,
+    totalInstallments: row.total_cuotas !== null && row.total_cuotas !== undefined ? Number(row.total_cuotas) : undefined,
+    penaltyInterest: row.intereses_demora !== null && row.intereses_demora !== undefined ? Number(row.intereses_demora) : 0,
+    penaltyPaid: Boolean(row.intereses_demora_pagados)
+  }));
+
+  const loans: BankLoan[] = (pgLoansRes?.rows || []).map((row: any) => {
+    const parsedSchedule = safeParseJsonField<AmortizationRow[]>(row.tabla_amortizacion, []);
+    return {
+      id: String(row.id),
+      studentId: canonicalId,
+      studentName: String(row.alumno_nombre || canon.alumno),
+      studentAccount: String(row.alumno_cuenta || studentAccountNumber),
+      requestedAmount: Number(row.importe_solicitado || 0),
+      offeredAmount: Number(row.importe_ofrecido || 0),
+      approvedAmount: row.importe_concedido ? Number(row.importe_concedido) : undefined,
+      termMonths: Number(row.plazo_meses || 12),
+      annualInterestRate: Number(row.tipo_interes || 4.5),
+      euriborRate: Number(row.euribor || 3.5),
+      spread: Number(row.diferencial || 1.0),
+      openingFee: Number(row.comision_apertura || 0),
+      monthlyPayment: Number(row.cuota_mensual || 0),
+      amortizationFrequency: (row.modalidad as 'monthly' | 'annual') || 'monthly',
+      installmentPayment: row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0),
+      collateral: {
+        type: String(row.garantia_tipo || 'property') as ('property' | 'private_residence'),
+        propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
+        propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
+        surfaceM2: Number(row.garantia_superficie_m2 || 0),
+        appraisalValue: Number(row.garantia_valor_tasacion || 0)
+      },
+      status: String(row.estado) as any,
+      requiresTeacherApproval: Boolean(row.requiere_profesor),
+      teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
+      createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
+      acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
+      schedule: Array.isArray(parsedSchedule) ? parsedSchedule : []
+    };
+  });
+
+  const taxObligations: TaxObligation[] = (pgTaxRes?.rows || []).map((row: any) => ({
+    id: String(row.id),
+    studentId: canonicalId,
+    studentName: String(row.alumno_nombre || canon.alumno),
+    type: String(row.tipo) as any,
+    concept: String(row.concepto || ''),
+    amount: Number(row.importe || 0),
+    dueDate: row.fecha_vencimiento ? new Date(row.fecha_vencimiento).toISOString() : new Date().toISOString(),
+    status: String(row.estado || 'pendiente') as any,
+    paidDate: row.fecha_pago ? new Date(row.fecha_pago).toISOString() : undefined,
+    payrollRecordId: row.nomina_id ? String(row.nomina_id) : undefined
+  }));
+
+  const hiredEmployees: HiredEmployee[] = (pgEmpRes?.rows || []).map(row => ({
+    ...mapHiredEmployeeRow(row),
+    studentId: canonicalId
+  }));
+
+  const payrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) => ({
+    id: String(row.id),
+    studentId: canonicalId,
+    studentName: String(row.alumno_nombre || canon.alumno),
+    payrollDate: row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString(),
+    periodMonth: Number(row.mes || 1),
+    periodYear: Number(row.anio || new Date().getFullYear()),
+    employeeCount: Number(row.num_empleados || 0),
+    totalGrossSalary: Number(row.total_bruto || 0),
+    totalEmployeeSS: Number(row.total_ss_empleado || 0),
+    totalEmployeeIRPF: Number(row.total_irpf || 0),
+    totalNetSalaryPaid: Number(row.total_liquido || 0),
+    totalCompanySS: Number(row.total_ss_empresa || 0),
+    isProportional: Boolean(row.es_proporcional),
+    status: 'paid',
+    createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : (row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString()),
+    employeeBreakdown: row.detalles_empleados ? safeParseJsonField<any[]>(row.detalles_empleados, undefined as any) : undefined,
+    paidEmployeeIds: row.paid_employee_ids ? safeParseJsonField<string[]>(row.paid_employee_ids, undefined as any) : undefined
+  }));
+
+  const transfers: Transfer[] = (pgMovRes?.rows || []).map((r: any) => {
+    const rawSender = r.sender_id ? String(r.sender_id) : (r.cuenta_id ? String(r.cuenta_id) : '');
+    const normalizedSender = (isAliasMatch(rawSender) || (String(r.tipo || '') === 'TRANSFER_OUT' && isAliasMatch(r.cuenta_id)))
+      ? canonicalId
+      : rawSender;
+    return {
+      id: String(r.id),
+      senderId: normalizedSender,
+      senderName: String(r.sender_name || ''),
+      senderAccount: String(r.sender_account || ''),
+      receiverId: String(r.receiver_id || ''),
+      receiverName: String(r.receiver_name || ''),
+      receiverAccount: String(r.receiver_account || ''),
+      amount: Number(r.importe || 0),
+      concept: String(r.concepto || ''),
+      timestamp: r.fecha ? new Date(r.fecha).toISOString() : new Date().toISOString()
+    };
+  });
+
+  const telecomContracts: TelecomContract[] = (pgTelConRes?.rows || []).map((row: any) => ({
+    ...mapTelecomContractRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const telecomInvoices: TelecomInvoice[] = (pgTelInvRes?.rows || []).map((row: any) => ({
+    ...mapTelecomInvoiceRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const electricityContracts: ElectricityContract[] = (pgElecConRes?.rows || []).map((row: any) => ({
+    ...mapElectricityContractRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const electricityBills: ElectricityBill[] = (pgElecBillRes?.rows || []).map((row: any) => ({
+    ...mapElectricityBillRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const acquisitions: PropertyAcquisition[] = (pgAcqRes?.rows || []).map((row: any) => ({
+    ...mapAcquisitionRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const machineryAcquisitions: MachineryAcquisition[] = (pgMachRes?.rows || []).map((row: any) => ({
+    ...mapMachineryRowFromPg(row),
+    studentId: canonicalId
+  }));
+
+  const marketMessages = (pgMarketMsgRes?.rows || []).map((row: any) => {
+    const rawPn = row.invoice_data ? safeParseJsonField<any>(row.invoice_data, undefined) : undefined;
+    const normalizedPn = rawPn
+      ? {
+          ...rawPn,
+          issuerId: isAliasMatch(rawPn.issuerId) ? canonicalId : rawPn.issuerId,
+          beneficiaryId: isAliasMatch(rawPn.beneficiaryId) ? canonicalId : rawPn.beneficiaryId
+        }
+      : undefined;
+    return {
+      id: String(row.id),
+      chatId: String(row.chat_id || ''),
+      senderId: isAliasMatch(row.sender_id) ? canonicalId : String(row.sender_id || ''),
+      senderName: String(row.sender_name || ''),
+      recipientId: isAliasMatch(row.recipient_id) ? canonicalId : String(row.recipient_id || ''),
+      recipientName: String(row.recipient_name || ''),
+      content: String(row.content || ''),
+      timestamp: row.timestamp ? new Date(row.timestamp).toISOString() : new Date().toISOString(),
+      read: Boolean(row.read),
+      type: 'promissory_note',
+      promissoryNoteData: normalizedPn
+    };
+  });
+
+  const rawMaterialOrders: RawMaterialOrder[] = (pgRawOrdersRes?.rows || []).map((row: any) => ({
+    id: String(row.id),
+    studentId: canonicalId,
+    studentName: String(row.alumno_nombre || canon.alumno),
+    announcementId: String(row.announcement_id || ''),
+    materialType: String(row.materia_tipo || 'hierro') as any,
+    materialTitle: String(row.materia_titulo || ''),
+    quantity: Number(row.cantidad || 0),
+    unitWeightKg: Number(row.peso_unitario_kg || 0),
+    totalKg: Number(row.peso_total_kg || 0),
+    basePrice: Number(row.precio_base || 0),
+    ivaAmount: Number(row.importe_iva || 0),
+    transportCost: Number(row.coste_transporte || 0),
+    totalAmount: Number(row.importe_total || 0),
+    needsTransport: Boolean(row.necesita_transporte),
+    deliveryAddress: String(row.direccion_entrega || ''),
+    pickupVehicleId: row.vehiculo_recogida_id ? String(row.vehiculo_recogida_id) : undefined,
+    status: String(row.estado) as any,
+    requestedAt: row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : '2026-09-01T00:00:00.000Z',
+    deliveredAt: row.fecha_entrega ? new Date(row.fecha_entrega).toISOString() : undefined,
+    paymentMethod: row.metodo_pago ? String(row.metodo_pago) : undefined
+  }));
+
+  return {
+    users: [studentUser],
+    paymentObligations,
+    loans,
+    taxObligations,
+    hiredEmployees,
+    payrollRecords,
+    transfers,
+    telecomContracts,
+    telecomInvoices,
+    electricityContracts,
+    electricityBills,
+    acquisitions,
+    machineryAcquisitions,
+    marketMessages,
+    rawMaterialOrders
+  } as unknown as DatabaseSchema;
+}
+
+async function getStudentPaymentStatusAsync(dbOpt: DatabaseSchema | undefined, studentId: string) {
+  if (dbPool) {
+    const snapshot = await buildStudentPgAuditSnapshot(studentId);
+    const effectiveId = snapshot.users[0]?.id || studentId;
+    return getStudentPaymentStatus(snapshot, effectiveId);
+  }
+  return getStudentPaymentStatus(dbOpt || readDb(), studentId);
+}
+
+async function buildDeferredPaymentsAuditReportAsync(dbOpt: DatabaseSchema | undefined, studentId: string): Promise<DeferredPaymentsAuditReport> {
+  if (dbPool) {
+    const snapshot = await buildStudentPgAuditSnapshot(studentId);
+    const effectiveId = snapshot.users[0]?.id || studentId;
+    return buildDeferredPaymentsAuditReport(snapshot, effectiveId);
+  }
+  return buildDeferredPaymentsAuditReport(dbOpt || readDb(), studentId);
+}
+
 // ---------------------------------------------------------------------------
 // SISTEMA DE VERIFICACIÓN Y AUDITORÍA INTEGRAL DE PAGOS APLAZADOS
 // ---------------------------------------------------------------------------
@@ -20371,15 +20815,29 @@ app.get('/api/student/deferred-payments-audit', requireAuth, async (req, res) =>
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
-  const db = readDb();
-  await processStudentAutomaticPayments(db, studentId);
-  const updatedDb = readDb();
-  const audit = buildDeferredPaymentsAuditReport(updatedDb, studentId);
+  try {
+    if (dbPool) {
+      await processStudentAutomaticPayments(undefined, studentId);
+      const audit = await buildDeferredPaymentsAuditReportAsync(undefined, studentId);
+      return res.json({
+        success: true,
+        audit
+      });
+    }
 
-  res.json({
-    success: true,
-    audit
-  });
+    const db = readDb();
+    await processStudentAutomaticPayments(db, studentId);
+    const updatedDb = readDb();
+    const audit = buildDeferredPaymentsAuditReport(updatedDb, studentId);
+
+    res.json({
+      success: true,
+      audit
+    });
+  } catch (err: any) {
+    console.error('[Student Deferred Payments Audit Error]:', err);
+    return res.status(500).json({ error: 'Error al consultar la auditoría de pagos en la base de datos' });
+  }
 });
 
 // POST verify and reconcile payments live
@@ -20405,53 +20863,107 @@ app.post('/api/student/verify-payments', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
-  const db = readDb();
-  await processStudentAutomaticPayments(db, studentId);
-  const updatedDb = readDb();
-  const audit = buildDeferredPaymentsAuditReport(updatedDb, studentId);
+  try {
+    if (dbPool) {
+      await processStudentAutomaticPayments(undefined, studentId);
+      const audit = await buildDeferredPaymentsAuditReportAsync(undefined, studentId);
+      return res.json({
+        success: true,
+        message: 'Verificación y conciliación integral de pagos aplazados completada con éxito.',
+        audit
+      });
+    }
 
-  res.json({
-    success: true,
-    message: 'Verificación y conciliación integral de pagos aplazados completada con éxito.',
-    audit
-  });
+    const db = readDb();
+    await processStudentAutomaticPayments(db, studentId);
+    const updatedDb = readDb();
+    const audit = buildDeferredPaymentsAuditReport(updatedDb, studentId);
+
+    res.json({
+      success: true,
+      message: 'Verificación y conciliación integral de pagos aplazados completada con éxito.',
+      audit
+    });
+  } catch (err: any) {
+    console.error('[Student Verify Payments Error]:', err);
+    return res.status(500).json({ error: 'Error al conciliar y verificar los pagos en la base de datos' });
+  }
 });
 
 // GET global audit for teacher across all students
-app.get('/api/teacher/deferred-payments-audit', requireTeacher, (req, res) => {
-  const db = readDb();
+app.get('/api/teacher/deferred-payments-audit', requireTeacher, async (req, res) => {
+  try {
+    if (dbPool) {
+      const pgStudents = await safeDbQuery(`SELECT id FROM cuentas WHERE role = 'student' ORDER BY id ASC`);
+      const studentIds = (pgStudents?.rows || []).map((r: any) => String(r.id));
+      const studentReports: DeferredPaymentsAuditReport[] = [];
 
-  const students = (db.users || []).filter(u => u.role === 'student');
-  const studentReports: DeferredPaymentsAuditReport[] = [];
+      let globalPending = 0;
+      let globalScheduled30Days = 0;
+      let globalOverdue = 0;
+      let globalPaid = 0;
+      let totalRecords = 0;
 
-  let globalPending = 0;
-  let globalScheduled30Days = 0;
-  let globalOverdue = 0;
-  let globalPaid = 0;
-  let totalRecords = 0;
+      for (const sid of studentIds) {
+        const rep = await buildDeferredPaymentsAuditReportAsync(undefined, sid);
+        studentReports.push(rep);
+        globalPending += rep.totalPendingAmount;
+        globalScheduled30Days += rep.totalScheduled30Days;
+        globalOverdue += rep.totalOverdueAmount;
+        globalPaid += rep.totalPaidHistorical;
+        totalRecords += rep.recordsCount;
+      }
 
-  for (const s of students) {
-    const rep = buildDeferredPaymentsAuditReport(db, s.id);
-    studentReports.push(rep);
-    globalPending += rep.totalPendingAmount;
-    globalScheduled30Days += rep.totalScheduled30Days;
-    globalOverdue += rep.totalOverdueAmount;
-    globalPaid += rep.totalPaidHistorical;
-    totalRecords += rep.recordsCount;
+      return res.json({
+        success: true,
+        totalStudents: studentIds.length,
+        globalSummary: {
+          globalPending: Number(globalPending.toFixed(2)),
+          globalScheduled30Days: Number(globalScheduled30Days.toFixed(2)),
+          globalOverdue: Number(globalOverdue.toFixed(2)),
+          globalPaid: Number(globalPaid.toFixed(2)),
+          totalRecords
+        },
+        studentReports
+      });
+    }
+
+    const db = readDb();
+    const students = (db.users || []).filter(u => u.role === 'student');
+    const studentReports: DeferredPaymentsAuditReport[] = [];
+
+    let globalPending = 0;
+    let globalScheduled30Days = 0;
+    let globalOverdue = 0;
+    let globalPaid = 0;
+    let totalRecords = 0;
+
+    for (const s of students) {
+      const rep = buildDeferredPaymentsAuditReport(db, s.id);
+      studentReports.push(rep);
+      globalPending += rep.totalPendingAmount;
+      globalScheduled30Days += rep.totalScheduled30Days;
+      globalOverdue += rep.totalOverdueAmount;
+      globalPaid += rep.totalPaidHistorical;
+      totalRecords += rep.recordsCount;
+    }
+
+    res.json({
+      success: true,
+      totalStudents: students.length,
+      globalSummary: {
+        globalPending: Number(globalPending.toFixed(2)),
+        globalScheduled30Days: Number(globalScheduled30Days.toFixed(2)),
+        globalOverdue: Number(globalOverdue.toFixed(2)),
+        globalPaid: Number(globalPaid.toFixed(2)),
+        totalRecords
+      },
+      studentReports
+    });
+  } catch (err: any) {
+    console.error('[Teacher Deferred Payments Audit Error]:', err);
+    return res.status(500).json({ error: 'Error al consultar la auditoría global de pagos en la base de datos' });
   }
-
-  res.json({
-    success: true,
-    totalStudents: students.length,
-    globalSummary: {
-      globalPending: Number(globalPending.toFixed(2)),
-      globalScheduled30Days: Number(globalScheduled30Days.toFixed(2)),
-      globalOverdue: Number(globalOverdue.toFixed(2)),
-      globalPaid: Number(globalPaid.toFixed(2)),
-      totalRecords
-    },
-    studentReports
-  });
 });
 
 // ============================================================================
@@ -21820,7 +22332,7 @@ app.get('/api/student/session-init', async (req, res) => {
 
   const cleanId = authenticatedStudentId;
 
-  let db = readDb();
+  let db: DatabaseSchema | undefined;
   let canonicalUser: User | null = null;
 
   // 3. Obtain fresh student account details from PostgreSQL/Supabase as source of truth
@@ -21847,12 +22359,13 @@ app.get('/api/student/session-init', async (req, res) => {
         };
       }
     } catch (dbErr) {
-      console.warn('[Session Init] Error validando alumno en PostgreSQL:', dbErr);
+      console.error('[Session Init] Error validando alumno en PostgreSQL:', dbErr);
+      return res.status(500).json({ error: 'Error al validar la sesión del alumno en la base de datos.' });
     }
-  }
-
-  // Fallback to in-memory if dbPool not available or transient query issue
-  if (!canonicalUser) {
+    if (!canonicalUser) {
+      return res.status(404).json({ error: 'Alumno no encontrado en el sistema. Inicie sesión nuevamente.' });
+    }
+  } else {
     db = readDb();
     const memUser = (db.users || []).find(u => 
       (u.id === cleanId || u.username?.toLowerCase() === cleanId.toLowerCase()) && u.role === 'student'
@@ -21950,11 +22463,7 @@ app.get('/api/student/session-init', async (req, res) => {
         safeDbQuery(`SELECT * FROM facturas_alquiler WHERE alumno_id = $1 ORDER BY fecha_emision DESC`, [sId])
       ]);
 
-      if (rentalInvRes && rentalInvRes.rows) {
-        studentRentalInvoices = rentalInvRes.rows.map(mapRentalInvoiceRow);
-      } else {
-        studentRentalInvoices = (db.rentalInvoices || []).filter(i => i.studentId === sId);
-      }
+      studentRentalInvoices = (rentalInvRes?.rows || []).map(mapRentalInvoiceRow);
 
       if (movsRes && movsRes.rows) {
         studentTransfers = movsRes.rows.map(r => ({
@@ -22069,7 +22578,7 @@ app.get('/api/student/session-init', async (req, res) => {
       }
 
       if (invRes && invRes.rows.length > 0) {
-        studentInventory = parseInventoryRow(invRes.rows[0]);
+        studentInventory = parseInventoryRow(invRes.rows[0], studentAcquisitions.filter(isWarehouseAcquisitionLike));
       }
 
       if (ordRes && ordRes.rows) {
@@ -22217,8 +22726,8 @@ app.get('/api/student/session-init', async (req, res) => {
             cupsCode: String(row.cups_code || ''),
             periodMonth: Number(row.mes || row.mes_periodo || 1),
             periodYear: Number(row.anio || row.ano_periodo || new Date().getFullYear()),
-            startDate: String(row.fecha_inicio || ''),
-            endDate: String(row.fecha_fin || ''),
+            startDate: row.fecha_inicio instanceof Date ? row.fecha_inicio.toISOString().slice(0, 10) : String(row.fecha_inicio || ''),
+            endDate: row.fecha_fin instanceof Date ? row.fecha_fin.toISOString().slice(0, 10) : String(row.fecha_fin || ''),
             daysCount: Number(row.dias_facturados || 30),
             contractedPowerKw: Number(row.potencia_contratada_kw || 15),
             pricePerKwDay: Number(row.precio_kw_dia || 0.11),
@@ -22344,11 +22853,6 @@ app.get('/api/student/session-init', async (req, res) => {
         }));
       }
 
-      try {
-        db = readDb();
-      } catch (freshReadErr) {
-        console.warn('[Session Init] Error refreshing local snapshot after PG queries:', freshReadErr);
-      }
     } else {
       // In-memory fallback (lectura fresca dentro del mutex sin conservar snapshot previo)
       if (canonicalUser.level === 1) {
@@ -22406,7 +22910,7 @@ app.get('/api/student/session-init', async (req, res) => {
     const serializedStudentObligations = studentObligations.map(stripEmbeddedRentalInvoice);
 
     // 4. Calculate read-only student payment status without mutations
-    const rawPaymentStatus = getStudentPaymentStatus(db, sId);
+    const rawPaymentStatus = await getStudentPaymentStatusAsync(dbPool ? undefined : db, sId);
     const paymentStatus: StudentPaymentStatusData = {
       isBlocked: Boolean(rawPaymentStatus.isBlocked),
       totalOverdueAmount: Number(rawPaymentStatus.totalOverdueAmount || 0),
@@ -22481,13 +22985,19 @@ app.get('/api/student/upcoming-payments', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
-  const db = readDb();
-  const status = getStudentPaymentStatus(db, studentId);
+  try {
+    const status = dbPool
+      ? await getStudentPaymentStatusAsync(undefined, studentId)
+      : getStudentPaymentStatus(readDb(), studentId);
 
-  res.json({
-    success: true,
-    ...status
-  });
+    res.json({
+      success: true,
+      ...status
+    });
+  } catch (err: any) {
+    console.error('[Upcoming Payments Error]:', err);
+    res.status(500).json({ error: 'Error al consultar los próximos pagos en la base de datos' });
+  }
 });
 
 // GET all loans or student's loans (PostgreSQL as source of truth)
@@ -22541,86 +23051,64 @@ app.get('/api/loans', requireAuth, async (req, res) => {
       }
 
       const resLoans = await safeDbQuery(query, params);
-      if (resLoans && resLoans.rows) {
-        const mappedLoans: BankLoan[] = resLoans.rows.map(row => {
-          let schedule: any[] = [];
-          if (typeof row.tabla_amortizacion === 'string') {
-            try {
-              schedule = JSON.parse(row.tabla_amortizacion);
-            } catch (e) {
-              schedule = [];
-            }
-          } else if (Array.isArray(row.tabla_amortizacion)) {
-            schedule = row.tabla_amortizacion;
+      if (!resLoans || !Array.isArray(resLoans.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los préstamos en la base de datos.' });
+      }
+      const mappedLoans: BankLoan[] = resLoans.rows.map(row => {
+        let schedule: any[] = [];
+        if (typeof row.tabla_amortizacion === 'string') {
+          try {
+            schedule = JSON.parse(row.tabla_amortizacion);
+          } catch (e) {
+            schedule = [];
           }
-
-          const approvedAmt = row.importe_concedido 
-            ? Number(row.importe_concedido) 
-            : ((row.estado === 'offered' || row.estado === 'active' || row.estado === 'teacher_offered') ? Number(row.importe_ofrecido || 0) : undefined);
-
-          const freq: 'monthly' | 'annual' = (row.modalidad as any) === 'annual' ? 'annual' : 'monthly';
-          const instPayment = row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0);
-
-          return {
-            id: String(row.id),
-            studentId: String(row.alumno_id),
-            studentName: String(row.alumno_nombre || ''),
-            studentAccount: String(row.alumno_cuenta || ''),
-            requestedAmount: Number(row.importe_solicitado || 0),
-            offeredAmount: Number(row.importe_ofrecido || 0),
-            approvedAmount: approvedAmt,
-            termMonths: Number(row.plazo_meses || 12),
-            annualInterestRate: Number(row.tipo_interes || 4.5),
-            euriborRate: Number(row.euribor || 3.5),
-            spread: Number(row.diferencial || 1.0),
-            openingFee: Number(row.comision_apertura || 0),
-            monthlyPayment: Number(row.cuota_mensual || 0),
-            amortizationFrequency: freq,
-            installmentPayment: instPayment,
-            collateral: {
-              type: (row.garantia_tipo as 'property' | 'private_residence') || 'property',
-              propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
-              propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
-              surfaceM2: Number(row.garantia_superficie_m2 || 0),
-              appraisalValue: Number(row.garantia_valor_tasacion || 0)
-            },
-            status: (row.estado as LoanStatus) || 'offered',
-            requiresTeacherApproval: Boolean(row.requiere_profesor),
-            teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
-            createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-            acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
-            schedule
-          };
-        });
-
-        // Sync in-memory cache/db.json with PostgreSQL state only if modified
-        try {
-          const db = readDb();
-          if (!db.loans) db.loans = [];
-          let dbDirty = false;
-          for (const ml of mappedLoans) {
-            const idx = db.loans.findIndex(l => l.id === ml.id);
-            if (idx !== -1) {
-              if (JSON.stringify(db.loans[idx]) !== JSON.stringify(ml)) {
-                db.loans[idx] = ml;
-                dbDirty = true;
-              }
-            } else {
-              db.loans.unshift(ml);
-              dbDirty = true;
-            }
-          }
-          if (dbDirty) {
-            writeDb(db);
-          }
-        } catch (cacheErr) {
-          console.warn('[GET /api/loans Cache Sync Warning]:', cacheErr);
+        } else if (Array.isArray(row.tabla_amortizacion)) {
+          schedule = row.tabla_amortizacion;
         }
 
-        return res.json({ success: true, loans: mappedLoans.map(stripLoanSchedule) });
-      }
+        const approvedAmt = row.importe_concedido
+          ? Number(row.importe_concedido)
+          : ((row.estado === 'offered' || row.estado === 'active' || row.estado === 'teacher_offered') ? Number(row.importe_ofrecido || 0) : undefined);
+
+        const freq: 'monthly' | 'annual' = (row.modalidad as any) === 'annual' ? 'annual' : 'monthly';
+        const instPayment = row.cuota_periodica ? Number(row.cuota_periodica) : Number(row.cuota_mensual || 0);
+
+        return {
+          id: String(row.id),
+          studentId: String(row.alumno_id),
+          studentName: String(row.alumno_nombre || ''),
+          studentAccount: String(row.alumno_cuenta || ''),
+          requestedAmount: Number(row.importe_solicitado || 0),
+          offeredAmount: Number(row.importe_ofrecido || 0),
+          approvedAmount: approvedAmt,
+          termMonths: Number(row.plazo_meses || 12),
+          annualInterestRate: Number(row.tipo_interes || 4.5),
+          euriborRate: Number(row.euribor || 3.5),
+          spread: Number(row.diferencial || 1.0),
+          openingFee: Number(row.comision_apertura || 0),
+          monthlyPayment: Number(row.cuota_mensual || 0),
+          amortizationFrequency: freq,
+          installmentPayment: instPayment,
+          collateral: {
+            type: (row.garantia_tipo as 'property' | 'private_residence') || 'property',
+            propertyId: row.garantia_inmueble_id ? String(row.garantia_inmueble_id) : undefined,
+            propertyTitle: row.garantia_inmueble_titulo ? String(row.garantia_inmueble_titulo) : undefined,
+            surfaceM2: Number(row.garantia_superficie_m2 || 0),
+            appraisalValue: Number(row.garantia_valor_tasacion || 0)
+          },
+          status: (row.estado as LoanStatus) || 'offered',
+          requiresTeacherApproval: Boolean(row.requiere_profesor),
+          teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
+          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
+          acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
+          schedule
+        };
+      });
+
+      return res.json({ success: true, loans: mappedLoans.map(stripLoanSchedule) });
     } catch (pgErr) {
       console.error('[GET /api/loans PostgreSQL Error]:', pgErr);
+      return res.status(503).json({ error: 'Error al consultar los préstamos en la base de datos.' });
     }
   }
 
@@ -23118,14 +23606,18 @@ app.post('/api/loans/request', requireAuth, async (req, res) => {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        if (!db.loans) db.loans = [];
-        const existingIdx = db.loans.findIndex(l => l.id === pc.newLoan.id);
-        if (existingIdx !== -1) {
-          db.loans[existingIdx] = pc.newLoan;
+        if (isMinimalEmergencyDbState(db, [pc.newLoan?.studentId])) {
+          console.warn('[Loan Request Post-Commit Cache Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
         } else {
-          db.loans.unshift(pc.newLoan);
+          if (!db.loans) db.loans = [];
+          const existingIdx = db.loans.findIndex(l => l.id === pc.newLoan.id);
+          if (existingIdx !== -1) {
+            db.loans[existingIdx] = pc.newLoan;
+          } else {
+            db.loans.unshift(pc.newLoan);
+          }
+          writeDb(db);
         }
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Loan Request Post-Commit Cache Warning]:', cacheErr);
       }
@@ -23431,25 +23923,29 @@ app.post('/api/loans/:id/accept', requireAuth, async (req, res) => {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        const sIdx = db.users.findIndex(u => u.id === pc.studentId);
-        if (sIdx !== -1) db.users[sIdx].balance = pc.newBalance;
-        const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
-        if (lIdx !== -1) {
-          db.loans[lIdx].status = 'active';
-          db.loans[lIdx].approvedAmount = pc.offeredAmount;
-          db.loans[lIdx].acceptedAt = pc.nowIso;
-          db.loans[lIdx].schedule = pc.updatedLoanData.schedule;
-          db.loans[lIdx].monthlyPayment = pc.updatedLoanData.monthlyPayment;
-          db.loans[lIdx].installmentPayment = pc.updatedLoanData.installmentPayment;
-          db.loans[lIdx].amortizationFrequency = pc.updatedLoanData.amortizationFrequency;
+        if (isMinimalEmergencyDbState(db, [pc.studentId])) {
+          console.warn('[Loan Accept Post-Commit Cache Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
         } else {
-          if (!db.loans) db.loans = [];
-          db.loans.push(pc.updatedLoanData);
+          const sIdx = db.users.findIndex(u => u.id === pc.studentId);
+          if (sIdx !== -1) db.users[sIdx].balance = pc.newBalance;
+          const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
+          if (lIdx !== -1) {
+            db.loans[lIdx].status = 'active';
+            db.loans[lIdx].approvedAmount = pc.offeredAmount;
+            db.loans[lIdx].acceptedAt = pc.nowIso;
+            db.loans[lIdx].schedule = pc.updatedLoanData.schedule;
+            db.loans[lIdx].monthlyPayment = pc.updatedLoanData.monthlyPayment;
+            db.loans[lIdx].installmentPayment = pc.updatedLoanData.installmentPayment;
+            db.loans[lIdx].amortizationFrequency = pc.updatedLoanData.amortizationFrequency;
+          } else {
+            if (!db.loans) db.loans = [];
+            db.loans.push(pc.updatedLoanData);
+          }
+          if (!db.transfers) db.transfers = [];
+          db.transfers.unshift(pc.feeTransfer);
+          db.transfers.unshift(pc.loanDisbursementTransfer);
+          writeDb(db);
         }
-        if (!db.transfers) db.transfers = [];
-        db.transfers.unshift(pc.feeTransfer);
-        db.transfers.unshift(pc.loanDisbursementTransfer);
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Loan Accept Post-Commit Cache Warning]:', cacheErr);
       }
@@ -23674,11 +24170,15 @@ app.post('/api/loans/:id/reject', requireAuth, async (req, res) => {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
-        if (lIdx !== -1) {
-          db.loans[lIdx].status = pc.status;
+        if (isMinimalEmergencyDbState(db, [pc.studentId])) {
+          console.warn('[Loan Reject Post-Commit Cache Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
+        } else {
+          const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
+          if (lIdx !== -1) {
+            db.loans[lIdx].status = pc.status;
+          }
+          writeDb(db);
         }
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Loan Reject Post-Commit Cache Warning]:', cacheErr);
       }
@@ -23695,10 +24195,30 @@ app.post('/api/loans/:id/reject', requireAuth, async (req, res) => {
 // Teacher reviews / modifies / approves loan request
 app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const { action, offeredAmount, annualInterestRate, termMonths, teacherNotes } = req.body;
+  const { action, offeredAmount, annualInterestRate, termMonths, teacherNotes } = req.body || {};
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `loan_review_${id}_${action || 'approve'}`;
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem
+    ? `loan_review_${id}_${cleanRawIdem}`
+    : `loan_review_${id}_${action || 'approve'}_${Math.floor(Date.now() / 4000)}`;
+  const requestFingerprint = cleanRawIdem
+    ? crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            id: String(id),
+            action: action || 'approve',
+            offeredAmount: offeredAmount ?? null,
+            annualInterestRate: annualInterestRate ?? null,
+            termMonths: termMonths ?? null,
+            teacherNotes: teacherNotes ?? null,
+            amortizationFrequency: req.body?.amortizationFrequency || req.body?.modalidad || ''
+          }),
+          'utf8'
+        )
+        .digest('hex')
+    : '';
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
@@ -23890,6 +24410,7 @@ app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
             success: true,
             message: responseMessage,
             loan: updatedLoanData,
+            ...(requestFingerprint ? { __requestFingerprint: requestFingerprint } : {}),
             _postCommitData: {
               loanId: loanRow.id,
               updatedLoanData
@@ -23905,8 +24426,8 @@ app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
-        if (loan.status === 'active' || loan.status === 'paid_off') {
-          const err: any = new Error('No se puede revisar un préstamo formalizado o amortizado');
+        if (loan.status === 'active' || loan.status === 'paid_off' || loan.status === 'rejected' || loan.status === 'denied_teacher') {
+          const err: any = new Error('No se puede revisar un préstamo formalizado, amortizado, rechazado o ya denegado');
           err.statusCode = 400;
           throw err;
         }
@@ -23927,10 +24448,10 @@ app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
 
           const loanFreq: 'monthly' | 'annual' = (req.body.amortizationFrequency === 'annual' || req.body.modalidad === 'annual' || loan.amortizationFrequency === 'annual') ? 'annual' : 'monthly';
           const { monthlyPayment, installmentPayment, schedule } = calculateFrenchAmortization(
-            finalAmount, 
-            finalRate, 
-            finalTerm, 
-            loan.createdAt || new Date().toISOString(), 
+            finalAmount,
+            finalRate,
+            finalTerm,
+            loan.createdAt || new Date().toISOString(),
             loanFreq
           );
           loan.amortizationFrequency = loanFreq;
@@ -23944,31 +24465,42 @@ app.post('/api/teacher/loans/:id/review', requireTeacher, async (req, res) => {
         return {
           success: true,
           message: action === 'deny' ? 'Préstamo denegado.' : 'Préstamo aprobado con condiciones notificadas al alumno.',
-          loan
+          loan,
+          ...(requestFingerprint ? { __requestFingerprint: requestFingerprint } : {})
         };
       }
     });
+
+    if (cleanRawIdem && result && (result as any).__requestFingerprint && (result as any).__requestFingerprint !== requestFingerprint) {
+      return res.status(409).json({
+        error: 'La clave de idempotencia ya fue utilizada para una revisión de préstamo distinta.'
+      });
+    }
 
     // POST-COMMIT: synchronize in-memory cache and db.json ONLY after PostgreSQL transaction has committed
     if (result && (result as any)._postCommitData) {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
-        if (lIdx !== -1) {
-          Object.assign(db.loans[lIdx], pc.updatedLoanData);
+        if (isMinimalEmergencyDbState(db, [pc.updatedLoanData?.studentId])) {
+          console.warn('[Teacher Loan Review Post-Commit Cache Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
         } else {
-          if (!db.loans) db.loans = [];
-          db.loans.push(pc.updatedLoanData);
+          const lIdx = (db.loans || []).findIndex(l => l.id === pc.loanId);
+          if (lIdx !== -1) {
+            Object.assign(db.loans[lIdx], pc.updatedLoanData);
+          } else {
+            if (!db.loans) db.loans = [];
+            db.loans.push(pc.updatedLoanData);
+          }
+          writeDb(db);
         }
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Teacher Loan Review Post-Commit Cache Warning]:', cacheErr);
       }
-      delete (result as any)._postCommitData;
     }
 
-    res.json(result);
+    const { _postCommitData: _ignoredLoanReviewPc, __requestFingerprint: _ignoredLoanReviewFp, ...publicReviewResult } = (result || {}) as any;
+    res.json(publicReviewResult);
   } catch (err: any) {
     console.error('[Teacher Loan Review Concurrency Error]:', err);
     return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar la revisión del préstamo' });
@@ -24343,24 +24875,45 @@ app.put(['/api/student/change-password', '/api/teacher/change-password', '/api/c
 
 // ================= JOB FORUM (FORO DE EMPLEO) ENDPOINTS =================
 app.get('/api/job-listings', requireAuth, async (req, res) => {
-  const db = readDb();
-  await syncEmployeesFromSupabase(db);
-  await syncJobListingsFromSupabase(db);
+  if (dbPool) {
+    try {
+      const resJobs = await safeDbQuery(
+        `SELECT o.*
+         FROM ofertas_empleo o
+         WHERE o.estado = 'disponible'
+           AND NOT EXISTS (
+             SELECT 1 FROM empleados_contratados e
+             WHERE e.oferta_id = o.id
+                OR (e.nombre_empleado IS NOT NULL AND o.nombre_empleado IS NOT NULL AND LOWER(TRIM(e.nombre_empleado)) = LOWER(TRIM(o.nombre_empleado)))
+           )
+         ORDER BY o.fecha_creacion DESC`
+      );
+      if (!resJobs || !Array.isArray(resJobs.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las ofertas de empleo en la base de datos.' });
+      }
+      const activeJobs = resJobs.rows.map(mapJobListingRow).filter(j => j.status === 'disponible');
+      return res.json({ success: true, jobListings: activeJobs });
+    } catch (err) {
+      console.error('[GET /api/job-listings PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar las ofertas de empleo en la base de datos.' });
+    }
+  }
 
+  const db = readDb();
   const hiredIds = new Set((db.hiredEmployees || []).map(e => e.jobListingId));
   const hiredNames = new Set((db.hiredEmployees || []).map(e => (e.employeeName || '').toLowerCase().trim()));
 
-  const activeJobs = (db.jobListings || []).filter(j => 
-    j.status === 'disponible' && 
-    !hiredIds.has(j.id) && 
+  const activeJobs = (db.jobListings || []).filter(j =>
+    j.status === 'disponible' &&
+    !hiredIds.has(j.id) &&
     !hiredNames.has((j.employeeName || '').toLowerCase().trim())
   );
 
-  res.json({ success: true, jobListings: activeJobs });
+  return res.json({ success: true, jobListings: activeJobs });
 });
 
-app.post('/api/teacher/job-listings/batch', requireTeacher, (req, res) => {
-  const { count, gender, minSalary, maxSalary, minAge, maxAge, role } = req.body;
+app.post('/api/teacher/job-listings/batch', requireTeacher, async (req, res) => {
+  const { count, gender, minSalary, maxSalary, minAge, maxAge, role } = req.body || {};
 
   const numCount = Math.max(1, Math.min(Number(count) || 5, 50));
   const numMinSalary = Math.max(800, Number(minSalary) || 1200);
@@ -24374,9 +24927,6 @@ app.post('/api/teacher/job-listings/batch', requireTeacher, (req, res) => {
 
   const maleAvatar = 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop';
   const femaleAvatar = 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop';
-
-  const db = readDb();
-  if (!db.jobListings) db.jobListings = [];
 
   const createdJobs: JobListing[] = [];
 
@@ -24427,42 +24977,150 @@ app.post('/api/teacher/job-listings/batch', requireTeacher, (req, res) => {
       avatarUrl: chosenGender === 'hombre' ? maleAvatar : femaleAvatar,
       createdAt: new Date().toISOString()
     };
-
-    db.jobListings.unshift(newJob);
     createdJobs.push(newJob);
-    syncJobListingToSupabase(newJob).catch(e => console.error(e));
   }
 
-  db.systemLogs.unshift({
+  const batchLog: SystemLog = {
     id: generateId('log'),
     action: 'CREATE_JOB_LISTINGS_BATCH',
     details: `Publicadas ${createdJobs.length} ofertas de empleo en Foro de Empleo (Sueldos: ${numMinSalary}-${numMaxSalary}€, Edades: ${numMinAge}-${numMaxAge})`,
     timestamp: new Date().toISOString()
-  });
+  };
 
+  if (dbPool) {
+    try {
+      await withPostgresTransaction(async (client) => {
+        for (const job of createdJobs) {
+          await syncJobListingToSupabase(job, client);
+        }
+      });
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[POST /api/teacher/job-listings/batch Post-COMMIT db.json Sync Warning]: readDb() devolvió estado mínimo semilla; se omite writeDb.');
+        } else {
+          if (!Array.isArray(db.jobListings)) db.jobListings = [];
+          if (!Array.isArray(db.systemLogs)) db.systemLogs = [];
+          for (let i = createdJobs.length - 1; i >= 0; i--) {
+            const j = createdJobs[i];
+            if (!db.jobListings.some(existing => existing.id === j.id)) {
+              db.jobListings.unshift(j);
+            }
+          }
+          if (!db.systemLogs.some(l => l.id === batchLog.id)) {
+            db.systemLogs.unshift(batchLog);
+          }
+          writeDb(db);
+        }
+      } catch (cacheErr) {
+        console.warn('[POST /api/teacher/job-listings/batch Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, count: createdJobs.length, createdJobs });
+    } catch (err: any) {
+      console.error('[POST /api/teacher/job-listings/batch PG Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al publicar las ofertas de empleo en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  if (!db.jobListings) db.jobListings = [];
+  if (!db.systemLogs) db.systemLogs = [];
+  for (let i = createdJobs.length - 1; i >= 0; i--) {
+    db.jobListings.unshift(createdJobs[i]);
+  }
+  db.systemLogs.unshift(batchLog);
   writeDb(db);
-  res.json({ success: true, count: createdJobs.length, createdJobs });
+  return res.json({ success: true, count: createdJobs.length, createdJobs });
 });
 
-app.delete('/api/teacher/job-listings/:id', requireTeacher, (req, res) => {
+app.delete('/api/teacher/job-listings/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const db = readDb();
-  db.jobListings = (db.jobListings || []).filter(j => j.id !== id);
+  if (!id) {
+    return res.status(400).json({ error: 'ID de oferta de empleo requerido' });
+  }
+
   if (dbPool) {
-    dbPool.query('DELETE FROM ofertas_empleo WHERE id = $1', [id]).catch(e => console.error(e));
+    try {
+      await withPostgresTransaction(async (client) => {
+        const checkHired = await client.query('SELECT id FROM empleados_contratados WHERE oferta_id = $1 LIMIT 1', [id]);
+        if (checkHired && checkHired.rows.length > 0) {
+          const err: any = new Error('No se puede eliminar una oferta de empleo ya contratada');
+          err.statusCode = 409;
+          throw err;
+        }
+        const delRes = await client.query('DELETE FROM ofertas_empleo WHERE id = $1 RETURNING id', [id]);
+        if (!delRes || delRes.rows.length === 0) {
+          const err: any = new Error('Oferta de empleo no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
+      });
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[DELETE /api/teacher/job-listings/:id Post-COMMIT db.json Sync Warning]: readDb() devolvió estado mínimo semilla; se omite writeDb.');
+        } else if (Array.isArray(db.jobListings)) {
+          const beforeLen = db.jobListings.length;
+          db.jobListings = db.jobListings.filter(j => j.id !== id);
+          if (db.jobListings.length !== beforeLen) {
+            writeDb(db);
+          }
+        }
+      } catch (cacheErr) {
+        console.warn('[DELETE /api/teacher/job-listings/:id Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, message: 'Oferta de empleo eliminada' });
+    } catch (err: any) {
+      console.error('[DELETE /api/teacher/job-listings/:id PG Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar la oferta de empleo en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  const prevLen = (db.jobListings || []).length;
+  db.jobListings = (db.jobListings || []).filter(j => j.id !== id);
+  if (db.jobListings.length === prevLen) {
+    return res.status(404).json({ error: 'Oferta de empleo no encontrada' });
   }
   writeDb(db);
-  res.json({ success: true, message: 'Oferta de empleo eliminada' });
+  return res.json({ success: true, message: 'Oferta de empleo eliminada' });
 });
 
-app.delete('/api/teacher/job-listings', requireTeacher, (req, res) => {
+app.delete('/api/teacher/job-listings', requireTeacher, async (req, res) => {
+  if (dbPool) {
+    try {
+      const deletedIds = await withPostgresTransaction(async (client) => {
+        const delRes = await client.query("DELETE FROM ofertas_empleo WHERE estado = 'disponible' RETURNING id");
+        return (delRes?.rows || []).map((r: any) => String(r.id));
+      });
+
+      try {
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db)) {
+          console.warn('[DELETE /api/teacher/job-listings Post-COMMIT db.json Sync Warning]: readDb() devolvió estado mínimo semilla; se omite writeDb.');
+        } else if (Array.isArray(db.jobListings) && db.jobListings.length > 0) {
+          db.jobListings = [];
+          writeDb(db);
+        }
+      } catch (cacheErr) {
+        console.warn('[DELETE /api/teacher/job-listings Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, deletedCount: deletedIds.length, message: 'Todas las ofertas disponibles han sido eliminadas' });
+    } catch (err: any) {
+      console.error('[DELETE /api/teacher/job-listings PG Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar las ofertas disponibles en la base de datos.' });
+    }
+  }
+
   const db = readDb();
   db.jobListings = [];
-  if (dbPool) {
-    dbPool.query("DELETE FROM ofertas_empleo WHERE estado = 'disponible'").catch(e => console.error(e));
-  }
   writeDb(db);
-  res.json({ success: true, message: 'Todas las ofertas disponibles han sido eliminadas' });
+  return res.json({ success: true, message: 'Todas las ofertas disponibles han sido eliminadas' });
 });
 
 app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
@@ -24537,21 +25195,20 @@ app.post('/api/jobs/:id/hire', requireAuth, async (req, res) => {
             throw err;
           }
 
-          // 3. Comprobar alumno en PostgreSQL (con fallback a db.users si fuera necesario)
+          // 3. Comprobar alumno exclusivamente en PostgreSQL
           const studentRes = await client.query(
             'SELECT id, alumno, role FROM cuentas WHERE id = $1',
             [studentId]
           );
           const studentRow = studentRes.rows[0];
-          const dbStudent = !studentRow ? readDb().users?.find(u => u.id === studentId && u.role === 'student') : undefined;
-          if (!studentRow && !dbStudent) {
+          if (!studentRow || (studentRow.role && String(studentRow.role) !== 'student')) {
             const err: any = new Error('Alumno no encontrado');
             err.statusCode = 404;
             throw err;
           }
           const student = {
-            id: studentRow ? studentRow.id : dbStudent!.id,
-            name: studentRow ? studentRow.alumno : dbStudent!.name
+            id: String(studentRow.id),
+            name: String(studentRow.alumno)
           };
 
           const now = new Date().toISOString();
@@ -24724,12 +25381,35 @@ app.get('/api/student/employees', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los empleados de otra empresa.' });
   }
   const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  if (dbPool) {
+    try {
+      let resEmp;
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        resEmp = await safeDbQuery(
+          'SELECT * FROM empleados_contratados WHERE alumno_id = $1 ORDER BY fecha_contratacion DESC',
+          [canonicalId]
+        );
+      } else {
+        resEmp = await safeDbQuery('SELECT * FROM empleados_contratados ORDER BY fecha_contratacion DESC');
+      }
+      if (!resEmp || !Array.isArray(resEmp.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los empleados en la base de datos.' });
+      }
+      const employees = resEmp.rows.map(mapHiredEmployeeRow);
+      return res.json({ success: true, employees });
+    } catch (err) {
+      console.error('[GET /api/student/employees PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar los empleados en la base de datos.' });
+    }
+  }
+
   const db = readDb();
-  await syncEmployeesFromSupabase(db);
   const list = (db.hiredEmployees || []).filter(e =>
     effectiveStudentId ? String(e.studentId) === effectiveStudentId : authUser.role === 'teacher'
   );
-  res.json({ success: true, employees: list });
+  return res.json({ success: true, employees: list });
 });
 
 app.put('/api/student/employees/:id/assign-machinery', requireAuth, async (req, res) => {
@@ -25276,19 +25956,20 @@ app.post('/api/student/employees/unassign-all', requireAuth, async (req, res) =>
 
 // ================= EMPLOYEE DISMISSAL & FINIQUITO CALCULATION =================
 
-function calculateEmployeeFiniquito(
-  emp: {
-    id: string;
-    employeeName: string;
-    studentId: string;
-    hireDate?: string | null;
-    grossSalaryMonthly: number;
-    vacationDaysTaken?: number;
-    status?: string;
-  },
-  db: DatabaseSchema,
+type FiniquitoEmployeeInput = {
+  id: string;
+  employeeName: string;
+  studentId: string;
+  hireDate?: string | null;
+  grossSalaryMonthly: number;
+  vacationDaysTaken?: number;
+  status?: string;
+};
+
+function validateAndPrepareFiniquitoInputs(
+  emp: FiniquitoEmployeeInput,
   dismissalDateInput?: string | Date
-): { error?: string; finiquitoData?: FiniquitoData } {
+): { error?: string; dismissalDateObj?: Date; hireDateObj?: Date } {
   if (emp.status === 'despedido') {
     return { error: 'El empleado ya se encuentra despedido y su finiquito fue liquidado previamente.' };
   }
@@ -25315,6 +25996,15 @@ function calculateEmployeeFiniquito(
     return { error: 'La fecha de despido no puede ser anterior a la fecha de contratación.' };
   }
 
+  return { dismissalDateObj, hireDateObj };
+}
+
+function buildFiniquitoCalculation(
+  emp: FiniquitoEmployeeInput,
+  dismissalDateObj: Date,
+  hireDateObj: Date,
+  alreadyPaidInPayroll: boolean
+): FiniquitoData {
   const dismissalYear = dismissalDateObj.getFullYear();
   const dismissalMonth = dismissalDateObj.getMonth() + 1; // 1-12
   const dismissalDay = dismissalDateObj.getDate();
@@ -25326,7 +26016,6 @@ function calculateEmployeeFiniquito(
   const grossMonthly = Number(emp.grossSalaryMonthly);
 
   // 1. Salario proporcional pendiente (desde el día 1 del mes del despido o fecha de contratación hasta fecha de despido, ambas inclusive)
-  const alreadyPaidInPayroll = isEmployeePayrollPaid(db, emp.studentId, emp.id, emp.employeeName, dismissalMonth, dismissalYear);
   const daysInMonth = new Date(dismissalYear, dismissalMonth, 0).getDate();
 
   let startYear = dismissalYear;
@@ -25382,7 +26071,7 @@ function calculateEmployeeFiniquito(
 
   const totalFiniquito = Math.round((salaryAmount + vacationAmount + otherConcepts.amount + severancePay.amount) * 100) / 100;
 
-  const finiquitoData: FiniquitoData = {
+  return {
     employeeId: emp.id,
     employeeName: emp.employeeName,
     hireDate: emp.hireDate ? new Date(emp.hireDate).toISOString() : '',
@@ -25412,8 +26101,86 @@ function calculateEmployeeFiniquito(
     severancePay,
     totalFiniquito
   };
+}
 
-  return { finiquitoData };
+function calculateEmployeeFiniquito(
+  emp: FiniquitoEmployeeInput,
+  db: DatabaseSchema,
+  dismissalDateInput?: string | Date
+): { error?: string; finiquitoData?: FiniquitoData } {
+  const validation = validateAndPrepareFiniquitoInputs(emp, dismissalDateInput);
+  if (validation.error || !validation.dismissalDateObj || !validation.hireDateObj) {
+    return { error: validation.error };
+  }
+
+  const dismissalYear = validation.dismissalDateObj.getFullYear();
+  const dismissalMonth = validation.dismissalDateObj.getMonth() + 1;
+  const alreadyPaidInPayroll = isEmployeePayrollPaid(
+    db,
+    emp.studentId,
+    emp.id,
+    emp.employeeName,
+    dismissalMonth,
+    dismissalYear
+  );
+
+  return {
+    finiquitoData: buildFiniquitoCalculation(
+      emp,
+      validation.dismissalDateObj,
+      validation.hireDateObj,
+      alreadyPaidInPayroll
+    )
+  };
+}
+
+async function calculateEmployeeFiniquitoAsync(
+  emp: FiniquitoEmployeeInput,
+  dbOrNull: DatabaseSchema | null,
+  dismissalDateInput?: string | Date,
+  options?: { pgRunner?: { query: (text: string, params?: any[]) => Promise<any> }; studentAccount?: string }
+): Promise<{ error?: string; finiquitoData?: FiniquitoData }> {
+  const validation = validateAndPrepareFiniquitoInputs(emp, dismissalDateInput);
+  if (validation.error || !validation.dismissalDateObj || !validation.hireDateObj) {
+    return { error: validation.error };
+  }
+
+  const dismissalYear = validation.dismissalDateObj.getFullYear();
+  const dismissalMonth = validation.dismissalDateObj.getMonth() + 1;
+
+  const pgRunner = options?.pgRunner || dbPool;
+  let alreadyPaidInPayroll = false;
+
+  if (pgRunner) {
+    alreadyPaidInPayroll = await isEmployeePayrollPaidPg(
+      pgRunner,
+      emp.studentId,
+      emp.id,
+      emp.employeeName,
+      dismissalMonth,
+      dismissalYear,
+      options?.studentAccount
+    );
+  } else {
+    const fallbackDb = dbOrNull || readDb();
+    alreadyPaidInPayroll = isEmployeePayrollPaid(
+      fallbackDb,
+      emp.studentId,
+      emp.id,
+      emp.employeeName,
+      dismissalMonth,
+      dismissalYear
+    );
+  }
+
+  return {
+    finiquitoData: buildFiniquitoCalculation(
+      emp,
+      validation.dismissalDateObj,
+      validation.hireDateObj,
+      alreadyPaidInPayroll
+    )
+  };
 }
 
 app.post('/api/student/employees/:id/calculate-finiquito', requireAuth, async (req, res) => {
@@ -25431,26 +26198,54 @@ app.post('/api/student/employees/:id/calculate-finiquito', requireAuth, async (r
   }
 
   try {
-    const db = readDb();
+    let emp: HiredEmployee | undefined;
+    let calcResult: { error?: string; finiquitoData?: FiniquitoData };
+
     if (dbPool) {
-      await syncEmployeesFromSupabase(db);
+      const empRes = await safeDbQuery(
+        `SELECT * FROM empleados_contratados WHERE id = $1 LIMIT 1`,
+        [id]
+      );
+      if (!empRes || !Array.isArray(empRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar el empleado en la base de datos.' });
+      }
+      if (empRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Empleado no encontrado' });
+      }
+
+      emp = mapHiredEmployeeRow(empRes.rows[0]);
+
+      if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+        console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó acceder al finiquito de empleado ajeno ${id} (titular: ${emp.studentId})`);
+        return res.status(403).json({ error: 'Acceso denegado: el empleado no pertenece a tu empresa.' });
+      }
+
+      if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
+        return res.status(403).json({ error: 'El empleado no pertenece al alumno especificado' });
+      }
+
+      calcResult = await calculateEmployeeFiniquitoAsync(emp, null, req.body?.dismissalDate, {
+        pgRunner: dbPool
+      });
+    } else {
+      const db = readDb();
+      emp = (db.hiredEmployees || []).find(e => e.id === id);
+      if (!emp) {
+        return res.status(404).json({ error: 'Empleado no encontrado' });
+      }
+
+      if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
+        console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó acceder al finiquito de empleado ajeno ${id} (titular: ${emp.studentId})`);
+        return res.status(403).json({ error: 'Acceso denegado: el empleado no pertenece a tu empresa.' });
+      }
+
+      if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
+        return res.status(403).json({ error: 'El empleado no pertenece al alumno especificado' });
+      }
+
+      calcResult = calculateEmployeeFiniquito(emp, db, req.body?.dismissalDate);
     }
 
-    let emp = (db.hiredEmployees || []).find(e => e.id === id);
-    if (!emp) {
-      return res.status(404).json({ error: 'Empleado no encontrado' });
-    }
-
-    if (authUser.role !== 'teacher' && String(emp.studentId) !== authUser.id) {
-      console.warn(`[Security Alert B3.3] Usuario ${authUser.id} intentó acceder al finiquito de empleado ajeno ${id} (titular: ${emp.studentId})`);
-      return res.status(403).json({ error: 'Acceso denegado: el empleado no pertenece a tu empresa.' });
-    }
-
-    if (reqStudentId && String(emp.studentId) !== String(reqStudentId)) {
-      return res.status(403).json({ error: 'El empleado no pertenece al alumno especificado' });
-    }
-
-    const calcResult = calculateEmployeeFiniquito(emp, db, req.body?.dismissalDate);
     if (calcResult.error || !calcResult.finiquitoData) {
       return res.status(400).json({ error: calcResult.error || 'Error al calcular finiquito' });
     }
@@ -25535,8 +26330,10 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
           const cuentaRow = cuentaRes.rows[0];
 
           const mappedEmp = mapHiredEmployeeRow(empRow);
-          const currentDb = readDb();
-          const calcResult = calculateEmployeeFiniquito(mappedEmp, currentDb, now);
+          const calcResult = await calculateEmployeeFiniquitoAsync(mappedEmp, null, now, {
+            pgRunner: client,
+            studentAccount: cuentaRow.account_number ? String(cuentaRow.account_number) : undefined
+          });
           if (calcResult.error || !calcResult.finiquitoData) {
             const err: any = new Error(calcResult.error || 'Error al calcular finiquito');
             err.statusCode = 400;
@@ -25844,28 +26641,64 @@ app.post('/api/student/employees/:id/dismiss', requireAuth, async (req, res) => 
 // ================= TEACHER ASSET ADMINISTRATION & DELETES =================
 app.delete('/api/obligations/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const db = readDb();
-  if (!db.paymentObligations) db.paymentObligations = [];
-  const ob = db.paymentObligations.find(o => o.id === id);
-  if (!ob) return res.status(404).json({ error: 'Obligación no encontrada' });
 
   if (dbPool) {
     try {
-      await withPostgresTransaction(async (client) => {
-        const lockRes = await client.query('SELECT id, alumno_id, estado, importe FROM obligaciones_pago WHERE id = $1 FOR UPDATE', [id]);
+      const deleted = await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query(
+          'SELECT id, alumno_id, alumno_nombre, estado, importe FROM obligaciones_pago WHERE id = $1 FOR UPDATE',
+          [id]
+        );
         if (lockRes.rows.length === 0) {
           const err: any = new Error('Obligación no encontrada en la base de datos');
           err.statusCode = 404;
           throw err;
         }
+        const row = lockRes.rows[0];
         await client.query('DELETE FROM facturas_alquiler WHERE obligacion_id = $1', [id]);
         await client.query('DELETE FROM obligaciones_pago WHERE id = $1', [id]);
+        return {
+          id: String(row.id),
+          studentName: String(row.alumno_nombre || row.alumno_id || '')
+        };
       });
+
+      try {
+        const db = readDb();
+        let dbDirty = false;
+        if (Array.isArray(db.paymentObligations)) {
+          const prevLen = db.paymentObligations.length;
+          db.paymentObligations = db.paymentObligations.filter(o => o.id !== id);
+          if (db.paymentObligations.length !== prevLen) dbDirty = true;
+        }
+        if (Array.isArray(db.rentalInvoices)) {
+          const prevInvLen = db.rentalInvoices.length;
+          db.rentalInvoices = db.rentalInvoices.filter(inv => inv.obligationId !== id);
+          if (db.rentalInvoices.length !== prevInvLen) dbDirty = true;
+        }
+        if (!db.systemLogs) db.systemLogs = [];
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'DELETE_OBLIGATION',
+          details: `Profesor ha eliminado la deuda / obligación ${deleted.id} de ${deleted.studentName}`,
+          timestamp: new Date().toISOString()
+        });
+        writeDb(db);
+      } catch (cacheErr) {
+        console.warn('[Delete Obligation Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, message: 'Deuda eliminada' });
     } catch (err: any) {
       console.error('[Delete Obligation Error]:', err);
       return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar obligación' });
     }
   }
+
+  const db = readDb();
+  if (!db.paymentObligations) db.paymentObligations = [];
+  const ob = db.paymentObligations.find(o => o.id === id);
+  if (!ob) return res.status(404).json({ error: 'Obligación no encontrada' });
 
   db.paymentObligations = db.paymentObligations.filter(o => o.id !== id);
   if (db.rentalInvoices) {
@@ -25885,20 +26718,20 @@ app.delete('/api/obligations/:id', requireTeacher, async (req, res) => {
 
 app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const db = readDb();
-  if (!db.acquisitions) db.acquisitions = [];
-  const acq = db.acquisitions.find(a => a.id === id);
-  if (!acq) return res.status(404).json({ error: 'Inmueble no encontrado' });
 
   if (dbPool) {
     try {
-      await withPostgresTransaction(async (client) => {
-        const lockRes = await client.query('SELECT id, inmueble_id, alumno_id FROM adquisiciones WHERE id = $1 FOR UPDATE', [id]);
+      const deleted = await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query(
+          'SELECT id, inmueble_id, inmueble_titulo, alumno_id, alumno_nombre FROM adquisiciones WHERE id = $1 FOR UPDATE',
+          [id]
+        );
         if (lockRes.rows.length === 0) {
           const err: any = new Error('Inmueble no encontrado en la base de datos');
           err.statusCode = 404;
           throw err;
         }
+        const row = lockRes.rows[0];
 
         const machCheck = await client.query(
           'SELECT id, linea_titulo FROM maquinaria_adquisiciones WHERE nave_instalada_id = $1 LIMIT 1',
@@ -25915,12 +26748,50 @@ app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
         await client.query('DELETE FROM facturas_alquiler WHERE adquisicion_id = $1', [id]);
         await client.query('DELETE FROM obligaciones_pago WHERE adquisicion_id = $1', [id]);
         await client.query('DELETE FROM adquisiciones WHERE id = $1', [id]);
+
+        return {
+          id: String(row.id),
+          studentId: String(row.alumno_id),
+          studentName: String(row.alumno_nombre || row.alumno_id || ''),
+          propertyTitle: String(row.inmueble_titulo || '')
+        };
       });
+
+      try {
+        const db = readDb();
+        if (Array.isArray(db.acquisitions)) {
+          db.acquisitions = db.acquisitions.filter(a => a.id !== id);
+        }
+        if (Array.isArray(db.paymentObligations)) {
+          db.paymentObligations = db.paymentObligations.filter(o => o.acquisitionId !== id);
+        }
+        if (Array.isArray(db.rentalInvoices)) {
+          db.rentalInvoices = db.rentalInvoices.filter(inv => inv.acquisitionId !== id);
+        }
+        if (!db.systemLogs) db.systemLogs = [];
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'DELETE_ACQUISITION',
+          details: `Profesor ha eliminado la adquisición ${deleted.propertyTitle} de ${deleted.studentName}`,
+          timestamp: new Date().toISOString()
+        });
+        writeDb(db);
+      } catch (cacheErr) {
+        console.warn('[Delete Acquisition Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      bumpStudentMarketGateRevision(deleted.studentId);
+      return res.json({ success: true, message: 'Inmueble eliminado' });
     } catch (err: any) {
       console.error('[Delete Acquisition Error]:', err);
       return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar adquisición' });
     }
   }
+
+  const db = readDb();
+  if (!db.acquisitions) db.acquisitions = [];
+  const acq = db.acquisitions.find(a => a.id === id);
+  if (!acq) return res.status(404).json({ error: 'Inmueble no encontrado' });
 
   db.acquisitions = db.acquisitions.filter(a => a.id !== id);
   if (db.paymentObligations) {
@@ -25946,6 +26817,59 @@ app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
 app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { basePrice, propertyTitle, location, landPercentage, monthlyRent } = req.body;
+
+  if (dbPool) {
+    try {
+      const updatedAcq = await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query('SELECT id FROM adquisiciones WHERE id = $1 FOR UPDATE', [id]);
+        if (lockRes.rows.length === 0) {
+          const err: any = new Error('Inmueble no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
+        const updRes = await client.query(
+          `UPDATE adquisiciones
+           SET precio_base = COALESCE($1, precio_base),
+               inmueble_titulo = COALESCE($2, inmueble_titulo),
+               ubicacion = COALESCE($3, ubicacion),
+               porcentaje_suelo = COALESCE($4, porcentaje_suelo),
+               alquiler_mensual = COALESCE($5, alquiler_mensual)
+           WHERE id = $6
+           RETURNING *`,
+          [
+            basePrice !== undefined ? Number(basePrice) : null,
+            propertyTitle ? String(propertyTitle) : null,
+            location ? String(location) : null,
+            landPercentage !== undefined ? Number(landPercentage) : null,
+            monthlyRent !== undefined ? Number(monthlyRent) : null,
+            id
+          ]
+        );
+        return mapAcquisitionRowFromPg(updRes.rows[0]);
+      });
+
+      try {
+        const freshDb = readDb();
+        if (!freshDb.acquisitions) freshDb.acquisitions = [];
+        const idx = freshDb.acquisitions.findIndex(a => a.id === id);
+        if (idx >= 0) {
+          freshDb.acquisitions[idx] = { ...freshDb.acquisitions[idx], ...updatedAcq };
+        } else {
+          freshDb.acquisitions.push(updatedAcq);
+        }
+        writeDb(freshDb);
+      } catch (cacheErr) {
+        console.warn('[Update Acquisition Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      bumpStudentMarketGateRevision(updatedAcq.studentId);
+      return res.json({ success: true, acquisition: updatedAcq });
+    } catch (err: any) {
+      console.error('[Update Acquisition Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al actualizar inmueble en base de datos' });
+    }
+  }
+
   const db = readDb();
   if (!db.acquisitions) db.acquisitions = [];
   const acq = db.acquisitions.find(a => a.id === id);
@@ -25957,17 +26881,6 @@ app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   if (landPercentage !== undefined) acq.landPercentage = Number(landPercentage);
   if (monthlyRent !== undefined) acq.monthlyRent = Number(monthlyRent);
 
-  if (dbPool) {
-    try {
-      await withPostgresTransaction(async (client) => {
-        await syncAcquisitionToSupabase(acq, client);
-      });
-    } catch (err: any) {
-      console.error('[Update Acquisition Error]:', err);
-      return res.status(500).json({ error: 'Error al actualizar inmueble en base de datos' });
-    }
-  }
-
   writeDb(db);
   bumpStudentMarketGateRevision(acq.studentId);
   res.json({ success: true, acquisition: acq });
@@ -25975,32 +26888,70 @@ app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
 
 app.delete('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const db = readDb();
-  if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
-  const mac = db.machineryAcquisitions.find(m => m.id === id);
-  if (!mac) return res.status(404).json({ error: 'Maquinaria no encontrada' });
 
   if (dbPool) {
     try {
-      await withPostgresTransaction(async (client) => {
-        const lockRes = await client.query('SELECT id, alumno_id, linea_titulo FROM maquinaria_adquisiciones WHERE id = $1 FOR UPDATE', [id]);
+      const deleted = await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query(
+          'SELECT id, alumno_id, alumno_nombre, linea_titulo FROM maquinaria_adquisiciones WHERE id = $1 FOR UPDATE',
+          [id]
+        );
         if (lockRes.rows.length === 0) {
           const err: any = new Error('Maquinaria no encontrada en la base de datos');
           err.statusCode = 404;
           throw err;
         }
+        const row = lockRes.rows[0];
 
         await client.query(
           'UPDATE empleados_contratados SET maquinaria_asignada_id = NULL, maquinaria_asignada_titulo = NULL WHERE maquinaria_asignada_id = $1',
           [id]
         );
         await client.query('DELETE FROM maquinaria_adquisiciones WHERE id = $1', [id]);
+
+        return {
+          id: String(row.id),
+          studentName: String(row.alumno_nombre || row.alumno_id || ''),
+          lineTitle: String(row.linea_titulo || '')
+        };
       });
+
+      try {
+        const db = readDb();
+        if (Array.isArray(db.hiredEmployees)) {
+          db.hiredEmployees.forEach(e => {
+            if (e.assignedMachineryId === id) {
+              e.assignedMachineryId = undefined;
+              e.assignedMachineryTitle = undefined;
+            }
+          });
+        }
+        if (Array.isArray(db.machineryAcquisitions)) {
+          db.machineryAcquisitions = db.machineryAcquisitions.filter(m => m.id !== id);
+        }
+        if (!db.systemLogs) db.systemLogs = [];
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'DELETE_MACHINERY',
+          details: `Profesor ha eliminado la adquisición de maquinaria ${deleted.lineTitle} de ${deleted.studentName}`,
+          timestamp: new Date().toISOString()
+        });
+        writeDb(db);
+      } catch (cacheErr) {
+        console.warn('[Delete Machinery Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, message: 'Maquinaria eliminada' });
     } catch (err: any) {
       console.error('[Delete Machinery Error]:', err);
       return res.status(err.statusCode || 500).json({ error: err.message || 'Error al eliminar maquinaria' });
     }
   }
+
+  const db = readDb();
+  if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+  const mac = db.machineryAcquisitions.find(m => m.id === id);
+  if (!mac) return res.status(404).json({ error: 'Maquinaria no encontrada' });
 
   if (db.hiredEmployees) {
     db.hiredEmployees.forEach(e => {
@@ -26027,6 +26978,54 @@ app.delete('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) =
 app.put('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   const { id } = req.params;
   const { basePrice, status, requiredStaff } = req.body;
+
+  if (dbPool) {
+    try {
+      const updatedMach = await withPostgresTransaction(async (client) => {
+        const lockRes = await client.query('SELECT id FROM maquinaria_adquisiciones WHERE id = $1 FOR UPDATE', [id]);
+        if (lockRes.rows.length === 0) {
+          const err: any = new Error('Maquinaria no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
+        const updRes = await client.query(
+          `UPDATE maquinaria_adquisiciones
+           SET precio_base = COALESCE($1, precio_base),
+               estado = COALESCE($2, estado),
+               personal_requerido = COALESCE($3, personal_requerido)
+           WHERE id = $4
+           RETURNING *`,
+          [
+            basePrice !== undefined ? Number(basePrice) : null,
+            status ? String(status) : null,
+            requiredStaff !== undefined ? Number(requiredStaff) : null,
+            id
+          ]
+        );
+        return mapMachineryRowFromPg(updRes.rows[0]);
+      });
+
+      try {
+        const freshDb = readDb();
+        if (!freshDb.machineryAcquisitions) freshDb.machineryAcquisitions = [];
+        const idx = freshDb.machineryAcquisitions.findIndex(m => m.id === id);
+        if (idx >= 0) {
+          freshDb.machineryAcquisitions[idx] = { ...freshDb.machineryAcquisitions[idx], ...updatedMach };
+        } else {
+          freshDb.machineryAcquisitions.push(updatedMach);
+        }
+        writeDb(freshDb);
+      } catch (cacheErr) {
+        console.warn('[Update Machinery Post-COMMIT db.json Sync Warning]:', cacheErr);
+      }
+
+      return res.json({ success: true, machinery: updatedMach });
+    } catch (err: any) {
+      console.error('[Update Machinery Error]:', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Error al actualizar maquinaria en base de datos' });
+    }
+  }
+
   const db = readDb();
   if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
   const mac = db.machineryAcquisitions.find(m => m.id === id);
@@ -26035,17 +27034,6 @@ app.put('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   if (basePrice !== undefined) mac.basePrice = Number(basePrice);
   if (status) mac.status = status;
   if (requiredStaff !== undefined) mac.requiredStaff = Number(requiredStaff);
-
-  if (dbPool) {
-    try {
-      await withPostgresTransaction(async (client) => {
-        await syncMachineryToSupabase(mac, client);
-      });
-    } catch (err: any) {
-      console.error('[Update Machinery Error]:', err);
-      return res.status(500).json({ error: 'Error al actualizar maquinaria en base de datos' });
-    }
-  }
 
   writeDb(db);
   res.json({ success: true, machinery: mac });
@@ -26106,6 +27094,7 @@ app.delete('/api/loans/:id', requireTeacher, async (req, res) => {
             message: 'Préstamo eliminado',
             _postCommitData: {
               loanId: loanRow.id,
+              studentId: loanRow.alumno_id,
               studentName: loanRow.alumno_nombre || 'estudiante'
             }
           };
@@ -26153,17 +27142,21 @@ app.delete('/api/loans/:id', requireTeacher, async (req, res) => {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        if (db.loans) {
-          db.loans = db.loans.filter(l => l.id !== pc.loanId);
+        if (isMinimalEmergencyDbState(db, [pc.studentId])) {
+          console.warn('[Loan Delete Post-Commit Cache Warning]: readDb() devolvió estado mínimo sin el alumno; se omite writeDb.');
+        } else {
+          if (db.loans) {
+            db.loans = db.loans.filter(l => l.id !== pc.loanId);
+          }
+          if (!db.systemLogs) db.systemLogs = [];
+          db.systemLogs.unshift({
+            id: generateId('log'),
+            action: 'DELETE_LOAN',
+            details: `Profesor ha eliminado el préstamo ${pc.loanId} de ${pc.studentName}`,
+            timestamp: new Date().toISOString()
+          });
+          writeDb(db);
         }
-        if (!db.systemLogs) db.systemLogs = [];
-        db.systemLogs.unshift({
-          id: generateId('log'),
-          action: 'DELETE_LOAN',
-          details: `Profesor ha eliminado el préstamo ${pc.loanId} de ${pc.studentName}`,
-          timestamp: new Date().toISOString()
-        });
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Loan Delete Post-Commit Cache Warning]:', cacheErr);
       }
@@ -26397,15 +27390,19 @@ app.put('/api/loans/:id', requireTeacher, async (req, res) => {
       try {
         const pc = (result as any)._postCommitData;
         const db = readDb();
-        if (db.loans) {
-          const lIdx = db.loans.findIndex(l => l.id === pc.loan.id);
-          if (lIdx !== -1) {
-            db.loans[lIdx] = pc.loan;
-          } else {
-            db.loans.push(pc.loan);
+        if (isMinimalEmergencyDbState(db, [pc.loan?.studentId])) {
+          console.warn('[Loan PUT Post-Commit Cache Warning]: readDb() devolvió estado mínimo sin el alumno; se omite writeDb.');
+        } else {
+          if (db.loans) {
+            const lIdx = db.loans.findIndex(l => l.id === pc.loan.id);
+            if (lIdx !== -1) {
+              db.loans[lIdx] = pc.loan;
+            } else {
+              db.loans.push(pc.loan);
+            }
           }
+          writeDb(db);
         }
-        writeDb(db);
       } catch (cacheErr) {
         console.warn('[Loan PUT Post-Commit Cache Warning]:', cacheErr);
       }
@@ -26421,93 +27418,52 @@ app.put('/api/loans/:id', requireTeacher, async (req, res) => {
 
 // ================= ELECTRICITY & FLOOR PLAN ENDPOINTS =================
 app.get('/api/electricity/contracts', requireAuth, async (req, res) => {
-  const { studentId } = req.query;
-  const sId = String(studentId || '').trim();
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los contratos eléctricos de otro alumno.' });
+  }
+  const sId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
 
-  if (dbPool && sId) {
+  if (dbPool) {
     try {
-      const pgRes = await safeDbQuery(
-        `SELECT * FROM contratos_electricos 
-         WHERE (alumno_id = $1 OR alumno_id IN (SELECT id FROM cuentas WHERE usuario = $1 OR alumno = $1))
-           AND estado = 'active'
-         ORDER BY fecha_contrato DESC`,
-        [sId]
-      );
-      if (pgRes && pgRes.rows) {
-        const contracts: ElectricityContract[] = pgRes.rows.map(row => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre || ''),
-          propertyId: row.inmueble_id ? String(row.inmueble_id) : '',
-          propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : '',
-          contractedPowerKw: Number(row.potencia_contratada_kw || 0),
-          tariffName: String(row.nombre_tarifa || 'IberLuz 3.0TD Industrial'),
-          pricePerKwDay: Number(row.precio_kw_dia || 0.11),
-          pricePerKwh: Number(row.precio_kwh || 0.14),
-          status: String(row.estado || 'active') as any,
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : new Date().toISOString(),
-          cupsCode: String(row.cups_code || '')
-        }));
-        return res.json({ success: true, contracts });
+      const pgRes = sId
+        ? await safeDbQuery(
+            `SELECT * FROM contratos_electricos 
+             WHERE (alumno_id = $1 OR alumno_id IN (SELECT id FROM cuentas WHERE LOWER(usuario) = LOWER($1) OR LOWER(alumno) = LOWER($1)))
+               AND estado = 'active'
+             ORDER BY fecha_contrato DESC`,
+            [sId]
+          )
+        : await safeDbQuery(
+            `SELECT * FROM contratos_electricos
+             WHERE estado = 'active'
+             ORDER BY fecha_contrato DESC`
+          );
+      if (!pgRes || !Array.isArray(pgRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los contratos eléctricos en la base de datos.' });
       }
+      const contracts: ElectricityContract[] = pgRes.rows.map(mapElectricityContractRowFromPg);
+      return res.json({ success: true, contracts });
     } catch (e) {
-      console.warn('[Electricity Contracts PG Query Warning]:', e);
+      console.error('[GET /api/electricity/contracts PG Error]:', e);
+      return res.status(503).json({ error: 'Error al consultar los contratos eléctricos en la base de datos.' });
     }
   }
 
   const db = readDb();
-  const user = db.users?.find(u => u.id === sId || u.username === sId);
-  const matchedIds = new Set<string>();
-  if (sId) matchedIds.add(sId);
-  if (user) {
-    if (user.id) matchedIds.add(user.id);
-    if (user.username) matchedIds.add(user.username);
-  }
-  const contracts = (db.electricityContracts || []).filter(c =>
-    (matchedIds.has(c.studentId) || (c.studentId && sId && c.studentId.toLowerCase() === sId.toLowerCase())) &&
-    c.status === 'active'
-  );
-  res.json({ success: true, contracts });
-});
-
-app.get('/api/electricity/contract', requireAuth, async (req, res) => {
-  const { studentId, propertyId } = req.query;
-  const sId = String(studentId || '').trim();
-  const propId = String(propertyId || '').trim();
-  let contracts: ElectricityContract[] = [];
-
-  if (dbPool && sId) {
-    try {
-      const pgRes = await safeDbQuery(
-        `SELECT * FROM contratos_electricos 
-         WHERE (alumno_id = $1 OR alumno_id IN (SELECT id FROM cuentas WHERE usuario = $1 OR alumno = $1))
-           AND estado = 'active'
-         ORDER BY fecha_contrato DESC`,
-        [sId]
-      );
-      if (pgRes && pgRes.rows) {
-        contracts = pgRes.rows.map(row => ({
-          id: String(row.id),
-          studentId: String(row.alumno_id),
-          studentName: String(row.alumno_nombre || ''),
-          propertyId: row.inmueble_id ? String(row.inmueble_id) : '',
-          propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : '',
-          contractedPowerKw: Number(row.potencia_contratada_kw || 0),
-          tariffName: String(row.nombre_tarifa || 'IberLuz 3.0TD Industrial'),
-          pricePerKwDay: Number(row.precio_kw_dia || 0.11),
-          pricePerKwh: Number(row.precio_kwh || 0.14),
-          status: String(row.estado || 'active') as any,
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : new Date().toISOString(),
-          cupsCode: String(row.cups_code || '')
-        }));
-      }
-    } catch (e) {
-      console.warn('[Electricity Contract PG Query Warning]:', e);
-    }
-  }
-
-  if (contracts.length === 0) {
-    const db = readDb();
+  let contracts: ElectricityContract[];
+  if (!sId && authUser.role === 'teacher') {
+    contracts = (db.electricityContracts || []).filter(c => c.status === 'active');
+  } else {
     const user = db.users?.find(u => u.id === sId || u.username === sId);
     const matchedIds = new Set<string>();
     if (sId) matchedIds.add(sId);
@@ -26520,6 +27476,69 @@ app.get('/api/electricity/contract', requireAuth, async (req, res) => {
       c.status === 'active'
     );
   }
+  return res.json({ success: true, contracts });
+});
+
+app.get('/api/electricity/contract', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser || !authUser.id) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+  const { propertyId } = req.query;
+  const requestedStudentId = String(req.query.studentId || req.headers['x-student-id'] || '').trim();
+  if (
+    authUser.role !== 'teacher' &&
+    requestedStudentId &&
+    requestedStudentId !== authUser.id &&
+    (!authUser.username || requestedStudentId.toLowerCase() !== authUser.username.toLowerCase())
+  ) {
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar el contrato eléctrico de otro alumno.' });
+  }
+  const sId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+  const propId = String(propertyId || '').trim();
+  let contracts: ElectricityContract[] = [];
+
+  if (dbPool) {
+    try {
+      const pgRes = sId
+        ? await safeDbQuery(
+            `SELECT * FROM contratos_electricos 
+             WHERE (alumno_id = $1 OR alumno_id IN (SELECT id FROM cuentas WHERE LOWER(usuario) = LOWER($1) OR LOWER(alumno) = LOWER($1)))
+               AND estado = 'active'
+             ORDER BY fecha_contrato DESC`,
+            [sId]
+          )
+        : await safeDbQuery(
+            `SELECT * FROM contratos_electricos
+             WHERE estado = 'active'
+             ORDER BY fecha_contrato DESC`
+          );
+      if (!pgRes || !Array.isArray(pgRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar el contrato eléctrico en la base de datos.' });
+      }
+      contracts = pgRes.rows.map(mapElectricityContractRowFromPg);
+    } catch (e) {
+      console.error('[GET /api/electricity/contract PG Error]:', e);
+      return res.status(503).json({ error: 'Error al consultar el contrato eléctrico en la base de datos.' });
+    }
+  } else {
+    const db = readDb();
+    if (!sId && authUser.role === 'teacher') {
+      contracts = (db.electricityContracts || []).filter(c => c.status === 'active');
+    } else {
+      const user = db.users?.find(u => u.id === sId || u.username === sId);
+      const matchedIds = new Set<string>();
+      if (sId) matchedIds.add(sId);
+      if (user) {
+        if (user.id) matchedIds.add(user.id);
+        if (user.username) matchedIds.add(user.username);
+      }
+      contracts = (db.electricityContracts || []).filter(c =>
+        (matchedIds.has(c.studentId) || (c.studentId && sId && c.studentId.toLowerCase() === sId.toLowerCase())) &&
+        c.status === 'active'
+      );
+    }
+  }
 
   let contract = null;
   if (propId) {
@@ -26527,7 +27546,7 @@ app.get('/api/electricity/contract', requireAuth, async (req, res) => {
   } else {
     contract = contracts[0] || null;
   }
-  res.json({ success: true, contract: contract || null, contracts });
+  return res.json({ success: true, contract: contract || null, contracts });
 });
 
 app.post('/api/electricity/contract', requireAuth, async (req, res) => {
@@ -26574,11 +27593,17 @@ app.post('/api/electricity/contract', requireAuth, async (req, res) => {
   const targetPropTitle = String(propertyTitle || '').trim();
   const pKw = Number(contractedPowerKw || powerKw) || 30;
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '') || (typeof body.idempotency_key === 'string' ? body.idempotency_key : '');
   const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
   const idemKey = cleanRawIdem
     ? `elec_contract_${effectiveStudentId}_${cleanRawIdem}`
-    : `elec_contract_${effectiveStudentId}_${targetPropId || 'global'}_${pKw}`;
+    : `elec_contract_${effectiveStudentId}_${targetPropId || 'global'}_${pKw}_${Math.floor(Date.now() / 4000)}`;
+  const requestFingerprint = cleanRawIdem
+    ? crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ studentId: effectiveStudentId, propertyId: targetPropId, propertyTitle: targetPropTitle, powerKw: pKw }), 'utf8')
+        .digest('hex')
+    : '';
 
   try {
     const txResult = await executeWithIdempotency(idemKey, async (key) => {
@@ -26783,34 +27808,45 @@ app.post('/api/electricity/contract', requireAuth, async (req, res) => {
           unblockedCount,
           unblockedMachineIds,
           finishDate: finishDate.toISOString(),
-          pKw
+          pKw,
+          ...(requestFingerprint ? { __requestFingerprint: requestFingerprint } : {})
         };
-      });
+      }, key);
     });
+
+    if (cleanRawIdem && (txResult as any)?.__requestFingerprint && (txResult as any).__requestFingerprint !== requestFingerprint) {
+      return res.status(409).json({
+        error: 'La clave de idempotencia ya fue utilizada para un contrato eléctrico distinto.'
+      });
+    }
 
     // 6. Actualización inmediata de la caché local post-commit (PostgreSQL -> caché en memoria/disco)
     try {
       const currentDb = readDb();
       if (currentDb) {
-        if (!currentDb.electricityContracts) currentDb.electricityContracts = [];
-        const cIdx = currentDb.electricityContracts.findIndex(c => c.id === txResult.contract.id);
-        if (cIdx !== -1) {
-          currentDb.electricityContracts[cIdx] = txResult.contract;
+        if (isMinimalEmergencyDbState(currentDb, [effectiveStudentId])) {
+          console.warn('[Electricity Contract Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
         } else {
-          currentDb.electricityContracts.unshift(txResult.contract);
-        }
-        if (txResult.unblockedMachineIds && txResult.unblockedMachineIds.length > 0 && currentDb.machineryAcquisitions) {
-          const finishIso = txResult.finishDate;
-          for (const mId of txResult.unblockedMachineIds) {
-            const m = currentDb.machineryAcquisitions.find(x => x.id === mId);
-            if (m) {
-              m.status = 'montaje';
-              m.assemblyFinishDate = finishIso;
-              m.assemblyEndDate = finishIso;
+          if (!currentDb.electricityContracts) currentDb.electricityContracts = [];
+          const cIdx = currentDb.electricityContracts.findIndex(c => c.id === txResult.contract.id);
+          if (cIdx !== -1) {
+            currentDb.electricityContracts[cIdx] = txResult.contract;
+          } else {
+            currentDb.electricityContracts.unshift(txResult.contract);
+          }
+          if (txResult.unblockedMachineIds && txResult.unblockedMachineIds.length > 0 && currentDb.machineryAcquisitions) {
+            const finishIso = txResult.finishDate;
+            for (const mId of txResult.unblockedMachineIds) {
+              const m = currentDb.machineryAcquisitions.find(x => x.id === mId);
+              if (m) {
+                m.status = 'montaje';
+                m.assemblyFinishDate = finishIso;
+                m.assemblyEndDate = finishIso;
+              }
             }
           }
+          writeDb(currentDb);
         }
-        writeDb(currentDb);
       }
       if (effectiveStudentId) {
         const session = getStudentSession(effectiveStudentId);
@@ -26948,140 +27984,113 @@ function getStudentFloorPlans(db: any, studentId: string): NaveFloorPlan[] {
 }
 
 async function getStudentFloorPlansAsync(studentId: string, fallbackDb?: any): Promise<NaveFloorPlan[]> {
-  const db = fallbackDb || readDb();
   if (!studentId) return [];
   if (!dbPool) {
+    const db = fallbackDb || readDb();
     return getStudentFloorPlans(db, studentId);
   }
 
-  try {
-    const studentUser = (db.users || []).find((u: any) => u.id === studentId || u.username === studentId);
-    const effectiveSid = studentUser ? studentUser.id : studentId;
-    const studentUsername = studentUser ? studentUser.username : studentId;
+  const canon = await resolveCanonicalStudentAccount(studentId);
+  const effectiveSid = canon ? canon.id : studentId;
+  const studentUsername = canon && canon.usuario ? canon.usuario : studentId;
 
-    // 1. Consultar planos persistidos en PostgreSQL para el alumno (1 query directa)
-    const planRes = await safeDbQuery(
-      `SELECT * FROM planos_distribucion_naves
-       WHERE alumno_id = $1 OR alumno_id = $2
-       ORDER BY fecha_actualizacion DESC`,
-      [effectiveSid, studentUsername]
-    );
+  // 1. Consultar planos persistidos en PostgreSQL para el alumno (1 query directa)
+  const planRes = await safeDbQuery(
+    `SELECT * FROM planos_distribucion_naves
+     WHERE alumno_id = $1 OR LOWER(alumno_id) = LOWER($2)
+     ORDER BY fecha_actualizacion DESC`,
+    [effectiveSid, studentUsername]
+  );
 
-    // 2. Consultar naves industriales del alumno en PostgreSQL (1 query directa)
-    const acqRes = await safeDbQuery(
-      `SELECT * FROM adquisiciones
-       WHERE (alumno_id = $1 OR alumno_id = $2)
-         AND (
-           LOWER(COALESCE(inmueble_tipo, '')) LIKE '%nave%'
-           OR LOWER(COALESCE(inmueble_tipo, '')) LIKE '%industrial%'
-           OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
-           OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%industrial%'
-         )
-       ORDER BY fecha_compra ASC`,
-      [effectiveSid, studentUsername]
-    );
+  // 2. Consultar naves industriales del alumno en PostgreSQL (1 query directa)
+  const acqRes = await safeDbQuery(
+    `SELECT * FROM adquisiciones
+     WHERE (alumno_id = $1 OR LOWER(alumno_id) = LOWER($2))
+       AND (
+         LOWER(COALESCE(inmueble_tipo, '')) LIKE '%nave%'
+         OR LOWER(COALESCE(inmueble_tipo, '')) LIKE '%industrial%'
+         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
+         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%industrial%'
+       )
+     ORDER BY fecha_compra ASC`,
+    [effectiveSid, studentUsername]
+  );
 
-    const persistedPlans: NaveFloorPlan[] = (planRes?.rows || []).map((row: any) => ({
+  const persistedPlans: NaveFloorPlan[] = (planRes?.rows || []).map((row: any) => ({
+    id: String(row.id),
+    propertyId: String(row.inmueble_id),
+    acquisitionId: row.adquisicion_id ? String(row.adquisicion_id) : String(row.inmueble_id),
+    propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : '',
+    studentId: String(row.alumno_id),
+    machineryZoneM2: Number(row.zona_maquinaria_m2 || 0),
+    storageZoneM2: Number(row.zona_almacen_m2 || 0),
+    rawMaterialsStorageM2: row.almacen_materias_primas_m2 !== null && row.almacen_materias_primas_m2 !== undefined ? Number(row.almacen_materias_primas_m2) : 30,
+    semiFinishedStorageM2: row.almacen_semiterminados_m2 !== null && row.almacen_semiterminados_m2 !== undefined ? Number(row.almacen_semiterminados_m2) : 5,
+    finishedGoodsStorageM2: row.almacen_terminados_m2 !== null && row.almacen_terminados_m2 !== undefined ? Number(row.almacen_terminados_m2) : 30,
+    adminZoneM2: Number(row.zona_admin_m2 || 0),
+    freeZoneM2: Number(row.zona_libre_m2 || 0),
+    warehousesCount: Number(row.num_almacenes || 2),
+    updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString()
+  }));
+
+  const plans: NaveFloorPlan[] = [...persistedPlans];
+
+  const pgNaveAcquisitions: Array<{ id: string; inmueble_id: string; inmueble_titulo: string; superficie_m2: number }> = [];
+  for (const row of (acqRes?.rows || [])) {
+    pgNaveAcquisitions.push({
       id: String(row.id),
-      propertyId: String(row.inmueble_id),
-      acquisitionId: row.adquisicion_id ? String(row.adquisicion_id) : String(row.inmueble_id),
-      propertyTitle: row.titulo_inmueble ? String(row.titulo_inmueble) : '',
-      studentId: String(row.alumno_id),
-      machineryZoneM2: Number(row.zona_maquinaria_m2 || 0),
-      storageZoneM2: Number(row.zona_almacen_m2 || 0),
-      rawMaterialsStorageM2: row.almacen_materias_primas_m2 !== null && row.almacen_materias_primas_m2 !== undefined ? Number(row.almacen_materias_primas_m2) : 30,
-      semiFinishedStorageM2: row.almacen_semiterminados_m2 !== null && row.almacen_semiterminados_m2 !== undefined ? Number(row.almacen_semiterminados_m2) : 5,
-      finishedGoodsStorageM2: row.almacen_terminados_m2 !== null && row.almacen_terminados_m2 !== undefined ? Number(row.almacen_terminados_m2) : 30,
-      adminZoneM2: Number(row.zona_admin_m2 || 0),
-      freeZoneM2: Number(row.zona_libre_m2 || 0),
-      warehousesCount: Number(row.num_almacenes || 2),
-      updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString()
-    }));
-
-    const plans: NaveFloorPlan[] = [...persistedPlans];
-
-    // Combinar naves de PostgreSQL con adquisiciones en memoria para máxima robustez sin duplicar
-    const combinedNaveAcquisitions: Array<{ id: string; inmueble_id: string; inmueble_titulo: string; superficie_m2: number }> = [];
-    const seenAcqIds = new Set<string>();
-
-    for (const row of (acqRes?.rows || [])) {
-      const id = String(row.id);
-      seenAcqIds.add(id);
-      combinedNaveAcquisitions.push({
-        id,
-        inmueble_id: String(row.inmueble_id || row.id),
-        inmueble_titulo: String(row.inmueble_titulo || ''),
-        superficie_m2: Number(row.superficie_m2) || 1000
-      });
-    }
-
-    for (const a of (db.acquisitions || [])) {
-      if (a.studentId === effectiveSid || a.studentId === studentUsername) {
-        const t = (a.type || a.propertyType || '').toLowerCase();
-        const title = (a.propertyTitle || a.title || '').toLowerCase();
-        const isNave = t.includes('nave') || t.includes('industrial') || title.includes('nave') || title.includes('industrial');
-        if (isNave && a.id && !seenAcqIds.has(String(a.id))) {
-          seenAcqIds.add(String(a.id));
-          combinedNaveAcquisitions.push({
-            id: String(a.id),
-            inmueble_id: String(a.propertyId || a.id),
-            inmueble_titulo: String(a.propertyTitle || a.title || 'Nave industrial'),
-            superficie_m2: Number(a.surfaceM2) || 1000
-          });
-        }
-      }
-    }
-
-    // 3. Completar con auto_plan_* únicamente aquellas naves sin plano persistido
-    for (const acq of combinedNaveAcquisitions) {
-      const targetId = String(acq.inmueble_id || acq.id);
-      const acqId = String(acq.id);
-      const propTitle = (acq.inmueble_titulo || '').toLowerCase().trim();
-
-      const hasPlan = plans.some((p: any) =>
-        (p.propertyId && targetId && String(p.propertyId) === String(targetId)) ||
-        (p.propertyId && acqId && String(p.propertyId) === String(acqId)) ||
-        (p.acquisitionId && acqId && String(p.acquisitionId) === String(acqId)) ||
-        (p.acquisitionId && targetId && String(p.acquisitionId) === String(targetId)) ||
-        (p.propertyTitle && propTitle && p.propertyTitle.toLowerCase().trim() === propTitle)
-      );
-
-      if (!hasPlan) {
-        const naveSurface = Number(acq.superficie_m2) || 1000;
-        const defaultAdminM2 = Math.max(40, Math.round(naveSurface * 0.10));
-        const rawMaterialsStorageM2 = 30;
-        const semiFinishedStorageM2 = 5;
-        const finishedGoodsStorageM2 = 30;
-        const storageZoneM2 = rawMaterialsStorageM2 + semiFinishedStorageM2 + finishedGoodsStorageM2;
-        const machineryZoneM2 = Math.min(240, Math.max(0, naveSurface - storageZoneM2 - defaultAdminM2));
-        const usedM2 = machineryZoneM2 + storageZoneM2 + defaultAdminM2;
-        const freeZoneM2 = Math.max(0, naveSurface - usedM2);
-
-        const defaultPlan: NaveFloorPlan = {
-          id: `auto_plan_${acq.id}`,
-          propertyId: targetId,
-          acquisitionId: acq.id,
-          propertyTitle: acq.inmueble_titulo || 'Nave industrial',
-          studentId: effectiveSid,
-          machineryZoneM2,
-          storageZoneM2,
-          rawMaterialsStorageM2,
-          semiFinishedStorageM2,
-          finishedGoodsStorageM2,
-          adminZoneM2: defaultAdminM2,
-          freeZoneM2,
-          warehousesCount: 3,
-          updatedAt: new Date().toISOString()
-        };
-        plans.push(defaultPlan);
-      }
-    }
-
-    return plans;
-  } catch (err) {
-    console.error('[getStudentFloorPlansAsync Error]:', err);
-    return getStudentFloorPlans(db, studentId);
+      inmueble_id: String(row.inmueble_id || row.id),
+      inmueble_titulo: String(row.inmueble_titulo || ''),
+      superficie_m2: Number(row.superficie_m2) || 1000
+    });
   }
+
+  // 3. Completar con auto_plan_* únicamente aquellas naves de PostgreSQL sin plano persistido
+  for (const acq of pgNaveAcquisitions) {
+    const targetId = String(acq.inmueble_id || acq.id);
+    const acqId = String(acq.id);
+    const propTitle = (acq.inmueble_titulo || '').toLowerCase().trim();
+
+    const hasPlan = plans.some((p: any) =>
+      (p.propertyId && targetId && String(p.propertyId) === String(targetId)) ||
+      (p.propertyId && acqId && String(p.propertyId) === String(acqId)) ||
+      (p.acquisitionId && acqId && String(p.acquisitionId) === String(acqId)) ||
+      (p.acquisitionId && targetId && String(p.acquisitionId) === String(targetId)) ||
+      (p.propertyTitle && propTitle && p.propertyTitle.toLowerCase().trim() === propTitle)
+    );
+
+    if (!hasPlan) {
+      const naveSurface = Number(acq.superficie_m2) || 1000;
+      const defaultAdminM2 = Math.max(40, Math.round(naveSurface * 0.10));
+      const rawMaterialsStorageM2 = 30;
+      const semiFinishedStorageM2 = 5;
+      const finishedGoodsStorageM2 = 30;
+      const storageZoneM2 = rawMaterialsStorageM2 + semiFinishedStorageM2 + finishedGoodsStorageM2;
+      const machineryZoneM2 = Math.min(240, Math.max(0, naveSurface - storageZoneM2 - defaultAdminM2));
+      const usedM2 = machineryZoneM2 + storageZoneM2 + defaultAdminM2;
+      const freeZoneM2 = Math.max(0, naveSurface - usedM2);
+
+      const defaultPlan: NaveFloorPlan = {
+        id: `auto_plan_${acq.id}`,
+        propertyId: targetId,
+        acquisitionId: acq.id,
+        propertyTitle: acq.inmueble_titulo || 'Nave industrial',
+        studentId: effectiveSid,
+        machineryZoneM2,
+        storageZoneM2,
+        rawMaterialsStorageM2,
+        semiFinishedStorageM2,
+        finishedGoodsStorageM2,
+        adminZoneM2: defaultAdminM2,
+        freeZoneM2,
+        warehousesCount: 3,
+        updatedAt: new Date().toISOString()
+      };
+      plans.push(defaultPlan);
+    }
+  }
+
+  return plans;
 }
 
 app.get('/api/electricity/floor-plans', requireAuth, async (req, res) => {
@@ -27095,9 +28104,14 @@ app.get('/api/electricity/floor-plans', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar los planos de distribución de otro alumno.' });
   }
   const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
-  const db = readDb();
-  const plans = await getStudentFloorPlansAsync(effectiveStudentId, db);
-  res.json({ success: true, floorPlans: plans });
+  try {
+    const db = dbPool ? undefined : readDb();
+    const plans = await getStudentFloorPlansAsync(effectiveStudentId, db);
+    res.json({ success: true, floorPlans: plans });
+  } catch (err: any) {
+    console.error('[GET /api/electricity/floor-plans Error]:', err);
+    res.status(500).json({ error: 'Error al consultar los planos de distribución en la base de datos' });
+  }
 });
 
 app.post('/api/electricity/floor-plan', requireAuth, async (req, res) => {
@@ -27326,10 +28340,10 @@ app.post('/api/electricity/floor-plan', requireAuth, async (req, res) => {
         };
 
         return { floorPlan: mappedPlan };
-      });
+      }, key);
     });
 
-    // 6. Actualización en memoria post-commit para compatibilidad (sin writeDb ni syncs asíncronos)
+    // 6. Actualización de caché local post-commit (envuelta en try/catch)
     try {
       const currentDb = readDb();
       if (currentDb) {
@@ -27346,6 +28360,7 @@ app.post('/api/electricity/floor-plan', requireAuth, async (req, res) => {
         } else {
           currentDb.naveFloorPlans.push(txResult.floorPlan);
         }
+        writeDb(currentDb);
       }
     } catch (memErr) {
       console.warn('[Floor Plan] Warning updating in-memory cache:', memErr);
@@ -27517,11 +28532,17 @@ app.post('/api/telecom/contract', requireAuth, async (req, res) => {
   const targetPropId = String(propertyId || acquisitionId || '').trim();
   const targetPropTitle = String(propertyTitle || '').trim();
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '') || (typeof body.idempotency_key === 'string' ? body.idempotency_key : '');
   const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
   const idemKey = cleanRawIdem
     ? `tel_contract_${effectiveStudentId}_${cleanRawIdem}`
-    : `tel_contract_${effectiveStudentId}_${plan.id}_${targetPropId || 'global'}`;
+    : `tel_contract_${effectiveStudentId}_${plan.id}_${targetPropId || 'global'}_${Math.floor(Date.now() / 4000)}`;
+  const requestFingerprint = cleanRawIdem
+    ? crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ studentId: effectiveStudentId, planId: plan.id, propertyId: targetPropId, propertyTitle: targetPropTitle }), 'utf8')
+        .digest('hex')
+    : '';
 
   try {
     const txResult = await executeWithIdempotency(idemKey, async (key) => {
@@ -27668,28 +28689,39 @@ app.post('/api/telecom/contract', requireAuth, async (req, res) => {
         return {
           contract: mappedContract,
           studentBalance,
-          message: `Servicio ${plan.name} contratado con éxito. El servicio queda activo inmediatamente. La primera cuota proporcional (${activeDays}/${daysInMonth} días: ${totalProrated.toFixed(2)} € IVA incl.) se cargará automáticamente en tu cuenta el 1 de ${nextMonthStr}.`
+          message: `Servicio ${plan.name} contratado con éxito. El servicio queda activo inmediatamente. La primera cuota proporcional (${activeDays}/${daysInMonth} días: ${totalProrated.toFixed(2)} € IVA incl.) se cargará automáticamente en tu cuenta el 1 de ${nextMonthStr}.`,
+          ...(requestFingerprint ? { __requestFingerprint: requestFingerprint } : {})
         };
-      });
+      }, key);
     });
+
+    if (cleanRawIdem && (txResult as any)?.__requestFingerprint && (txResult as any).__requestFingerprint !== requestFingerprint) {
+      return res.status(409).json({
+        error: 'La clave de idempotencia ya fue utilizada para un contrato de telecomunicaciones distinto.'
+      });
+    }
 
     // 6. Post-commit memory cache update
     try {
       const currentDb = readDb();
       if (currentDb) {
-        if (!currentDb.telecomContracts) currentDb.telecomContracts = [];
-        currentDb.telecomContracts.forEach((c: any) => {
-          if (c.studentId === effectiveStudentId) {
-            c.status = 'cancelled';
-          }
-        });
-        const cIdx = currentDb.telecomContracts.findIndex(c => c.id === txResult.contract.id);
-        if (cIdx !== -1) {
-          currentDb.telecomContracts[cIdx] = txResult.contract;
+        if (isMinimalEmergencyDbState(currentDb, [effectiveStudentId])) {
+          console.warn('[Telecom Contract Post-COMMIT db.json Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
         } else {
-          currentDb.telecomContracts.push(txResult.contract);
+          if (!currentDb.telecomContracts) currentDb.telecomContracts = [];
+          currentDb.telecomContracts.forEach((c: any) => {
+            if (c.studentId === effectiveStudentId) {
+              c.status = 'cancelled';
+            }
+          });
+          const cIdx = currentDb.telecomContracts.findIndex(c => c.id === txResult.contract.id);
+          if (cIdx !== -1) {
+            currentDb.telecomContracts[cIdx] = txResult.contract;
+          } else {
+            currentDb.telecomContracts.push(txResult.contract);
+          }
+          writeDb(currentDb);
         }
-        writeDb(currentDb);
       }
     } catch (memErr) {
       console.warn('[Telecom Contract] Warning updating in-memory cache:', memErr);
@@ -28170,9 +29202,78 @@ function autoAssignForkliftsForStudent(db: any, studentId: string) {
       fk.assignedWarehouseName = isAlmacen
         ? `${pTitle} (Inmueble almacén logístico)`
         : `${pTitle} (Inmueble nave industrial)`;
-      syncVehicleToSupabase(fk).catch((e: any) => console.error(e));
     }
   }
+}
+
+async function autoAssignForkliftsForStudentPg(
+  client: pg.PoolClient,
+  studentId: string
+): Promise<Array<{ id: string; assignedPropertyId: string; assignedPropertyTitle: string; assignedWarehouseIndex: number; assignedWarehouseName: string }>> {
+  const acqRes = await client.query(
+    `SELECT id, inmueble_id, inmueble_titulo, inmueble_tipo
+     FROM adquisiciones
+     WHERE alumno_id = $1
+       AND (
+         LOWER(COALESCE(inmueble_tipo, '')) IN ('nave_industrial', 'industrial', 'almacen', 'almacén', 'almacen_logistico', 'warehouse')
+         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
+         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacén%'
+         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacen%'
+       )
+     ORDER BY fecha_compra ASC, id ASC
+     LIMIT 1`,
+    [studentId]
+  );
+
+  if (!acqRes || acqRes.rows.length === 0) {
+    return [];
+  }
+
+  const targetProp = acqRes.rows[0];
+  const pId = String(targetProp.id || targetProp.inmueble_id);
+  const pTitle = String(targetProp.inmueble_titulo || 'Nave industrial / almacén logístico');
+  const pType = String(targetProp.inmueble_tipo || '').toLowerCase();
+  const isAlmacen =
+    pType === 'almacen' ||
+    pType === 'almacen_logistico' ||
+    pTitle.toLowerCase().includes('almacén') ||
+    pTitle.toLowerCase().includes('almacen');
+  const warehouseName = isAlmacen
+    ? `${pTitle} (Inmueble almacén logístico)`
+    : `${pTitle} (Inmueble nave industrial)`;
+
+  const fkRes = await client.query(
+    `SELECT id
+     FROM vehiculos_comprados
+     WHERE alumno_id = $1
+       AND vehiculo_tipo = 'carretilla_elevadora'
+       AND (propiedad_asignada_id IS NULL OR propiedad_asignada_id = '')
+     FOR UPDATE`,
+    [studentId]
+  );
+
+  const updates: Array<{ id: string; assignedPropertyId: string; assignedPropertyTitle: string; assignedWarehouseIndex: number; assignedWarehouseName: string }> = [];
+  for (const row of (fkRes?.rows || [])) {
+    const fkId = String(row.id);
+    await client.query(
+      `UPDATE vehiculos_comprados
+       SET propiedad_asignada_id = $1,
+           propiedad_asignada_titulo = $2,
+           almacen_asignado_index = $3,
+           almacen_asignado_nombre = $4
+       WHERE id = $5`,
+      [pId, pTitle, 1, warehouseName, fkId]
+    );
+    updates.push({
+      id: fkId,
+      assignedPropertyId: pId,
+      assignedPropertyTitle: pTitle,
+      assignedWarehouseIndex: 1,
+      assignedWarehouseName: warehouseName
+    });
+  }
+
+  return updates;
 }
 
 // ================= VEHICLE DEALERSHIP ENDPOINTS =================
@@ -28424,12 +29525,22 @@ app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
 
           await syncVehicleToSupabase(vehicle, client);
 
+          const forkliftAssignments = await autoAssignForkliftsForStudentPg(client, studentRow.id);
+          const ownAssign = forkliftAssignments.find(a => a.id === vehicle.id);
+          if (ownAssign) {
+            vehicle.assignedPropertyId = ownAssign.assignedPropertyId;
+            vehicle.assignedPropertyTitle = ownAssign.assignedPropertyTitle;
+            vehicle.assignedWarehouseIndex = ownAssign.assignedWarehouseIndex;
+            vehicle.assignedWarehouseName = ownAssign.assignedWarehouseName;
+          }
+
           return {
             success: true,
             vehicle,
             newBalance,
             message: `Vehículo "${authoritativeTitle}" adquirido con éxito por ${totalPrice.toFixed(2)} € (IVA incl.).`,
-            _syncTransfer: transfer
+            _syncTransfer: transfer,
+            _forkliftAssignments: forkliftAssignments
           };
         }, key);
       } else {
@@ -28546,7 +29657,16 @@ app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
             ) {
               currentDb.users[sIdx].balance = rawResult.newBalance;
             }
-            autoAssignForkliftsForStudent(currentDb, effectiveStudentId);
+            const pgAssigns: Array<any> = Array.isArray(rawResult._forkliftAssignments) ? rawResult._forkliftAssignments : [];
+            for (const asn of pgAssigns) {
+              const localV = currentDb.purchasedVehicles.find(v => v.id === asn.id);
+              if (localV) {
+                localV.assignedPropertyId = asn.assignedPropertyId;
+                localV.assignedPropertyTitle = asn.assignedPropertyTitle;
+                localV.assignedWarehouseIndex = asn.assignedWarehouseIndex;
+                localV.assignedWarehouseName = asn.assignedWarehouseName;
+              }
+            }
             currentDb.systemLogs.unshift({
               id: generateId('log'),
               action: 'BUY_VEHICLE',
@@ -28589,7 +29709,7 @@ app.post('/api/vehicles/buy', requireAuth, async (req, res) => {
     });
   } catch (err: any) {
     console.error('[Buy Vehicle Error]:', err);
-    return res.status(err.statusCode || 400).json({ error: err.message || 'Error al comprar vehículo' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Error al comprar vehículo' });
   }
 });
 
@@ -28877,6 +29997,20 @@ app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
             }
           }
 
+          const forkliftAssignments = await autoAssignForkliftsForStudentPg(client, studentRow.id);
+          if (forkliftAssignments.length > 0) {
+            const assignById = new Map(forkliftAssignments.map(a => [a.id, a]));
+            for (const cv of createdVehicles) {
+              const asn = assignById.get(cv.id);
+              if (asn) {
+                cv.assignedPropertyId = asn.assignedPropertyId;
+                cv.assignedPropertyTitle = asn.assignedPropertyTitle;
+                cv.assignedWarehouseIndex = asn.assignedWarehouseIndex;
+                cv.assignedWarehouseName = asn.assignedWarehouseName;
+              }
+            }
+          }
+
           return {
             success: true,
             createdCount: createdVehicles.length,
@@ -28886,7 +30020,8 @@ app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
             _syncTransfer: transfer,
             _grandTotal: grandTotal,
             _studentName: studentRow.alumno,
-            _studentId: studentRow.id
+            _studentId: studentRow.id,
+            _forkliftAssignments: forkliftAssignments
           };
         }, key);
       } else {
@@ -29015,7 +30150,16 @@ app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
             ) {
               currentDb.users[sIdx].balance = rawResult.newBalance;
             }
-            autoAssignForkliftsForStudent(currentDb, effectiveStudentId);
+            const pgAssigns: Array<any> = Array.isArray(rawResult._forkliftAssignments) ? rawResult._forkliftAssignments : [];
+            for (const asn of pgAssigns) {
+              const localV = currentDb.purchasedVehicles.find(v => v.id === asn.id);
+              if (localV) {
+                localV.assignedPropertyId = asn.assignedPropertyId;
+                localV.assignedPropertyTitle = asn.assignedPropertyTitle;
+                localV.assignedWarehouseIndex = asn.assignedWarehouseIndex;
+                localV.assignedWarehouseName = asn.assignedWarehouseName;
+              }
+            }
             const sName = rawResult._studentName || confirmedVehicles[0]?.studentName || 'Estudiante';
             const logTotal = typeof rawResult._grandTotal === 'number' ? rawResult._grandTotal : grandTotal;
             currentDb.systemLogs.unshift({
@@ -29061,7 +30205,7 @@ app.post('/api/vehicles/buy-cart', requireAuth, async (req, res) => {
     });
   } catch (err: any) {
     console.error('[Buy Vehicles Cart Error]:', err);
-    return res.status(err.statusCode || 400).json({ error: err.message || 'Error al procesar compra de vehículos' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Error al procesar compra de vehículos' });
   }
 });
 
@@ -30146,158 +31290,160 @@ async function getTransportFleetForStudents(
   client?: pg.PoolClient
 ): Promise<{ vehicles: PurchasedVehicle[]; employees: HiredEmployee[]; acquisitions: any[] }> {
   const uniqueIds = Array.from(new Set(studentIds.filter(Boolean).map(String)));
-  let vehicles = db.purchasedVehicles || [];
-  let employees = db.hiredEmployees || [];
-  let acquisitions: any[] = db.acquisitions || [];
 
-  const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
-  if ((dbPool || client) && uniqueIds.length > 0) {
-    try {
-      const [vehRes, empRes, acqRes] = await Promise.all([
-        runner(
-          `SELECT id, alumno_id, alumno_nombre, vehiculo_tipo, titulo, conductor_asignado_id, conductor_asignado_nombre, estado
-           FROM vehiculos_comprados
-           WHERE alumno_id = ANY($1)`,
-          [uniqueIds]
-        ),
-        runner(
-          `SELECT id, alumno_id, alumno_nombre, puesto, vehiculo_asignado_id, estado
-           FROM empleados_contratados
-           WHERE alumno_id = ANY($1)`,
-          [uniqueIds]
-        ),
-        runner(
-          `SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion
-           FROM adquisiciones
-           WHERE alumno_id = ANY($1)`,
-          [uniqueIds]
-        )
-      ]);
-      if (vehRes && vehRes.rows && vehRes.rows.length > 0) {
-        const pgVehs: PurchasedVehicle[] = vehRes.rows.map((r: any) => ({
-          id: String(r.id),
-          studentId: String(r.alumno_id),
-          studentName: String(r.alumno_nombre || ''),
-          vehicleType: String(r.vehiculo_tipo || '') as any,
-          title: String(r.titulo || ''),
-          imageUrl: '',
-          basePrice: 0,
-          ivaAmount: 0,
-          totalPrice: 0,
-          paymentMethod: 'direct' as any,
-          purchaseDate: '',
-          assignedDriverId: r.conductor_asignado_id ? String(r.conductor_asignado_id) : undefined,
-          assignedDriverName: r.conductor_asignado_nombre ? String(r.conductor_asignado_nombre) : undefined,
-          status: (r.estado || 'activo') as any
-        }));
-        vehicles = [...pgVehs, ...vehicles.filter(v => !pgVehs.some(pv => pv.id === v.id))];
-      }
-      if (empRes && empRes.rows && empRes.rows.length > 0) {
-        const pgEmps: HiredEmployee[] = empRes.rows.map((r: any) => ({
-          id: String(r.id),
-          jobListingId: '',
-          studentId: String(r.alumno_id),
-          studentName: String(r.alumno_nombre || ''),
-          employeeName: '',
-          role: (r.puesto || 'operario') as any,
-          gender: 'hombre',
-          grossSalaryMonthly: 0,
-          age: 30,
-          hireDate: '',
-          assignedVehicleId: r.vehiculo_asignado_id ? String(r.vehiculo_asignado_id) : undefined,
-          shift: 1,
-          status: (r.estado || 'activo') as any
-        }));
-        employees = [...pgEmps, ...employees.filter(e => !pgEmps.some(pe => pe.id === e.id))];
-      }
-      if (acqRes && acqRes.rows && acqRes.rows.length > 0) {
-        const pgAcqs = acqRes.rows.map((r: any) => ({
-          id: String(r.id),
-          studentId: String(r.alumno_id),
-          propertyId: String(r.inmueble_id || ''),
-          propertyType: String(r.inmueble_tipo || ''),
-          propertyTitle: String(r.inmueble_titulo || ''),
-          location: String(r.ubicacion || '')
-        }));
-        acquisitions = [...pgAcqs, ...acquisitions.filter(a => !pgAcqs.some(pa => pa.id === a.id))];
-      }
-    } catch (e) {
-      // Fallback safely to in-memory arrays
+  if (client || dbPool) {
+    if (uniqueIds.length === 0) {
+      return { vehicles: [], employees: [], acquisitions: [] };
     }
+    const runner = client ? (text: string, params?: any[]) => client.query(text, params) : safeDbQuery;
+    const [vehRes, empRes, acqRes] = await Promise.all([
+      runner(
+        `SELECT id, alumno_id, alumno_nombre, vehiculo_tipo, titulo, conductor_asignado_id, conductor_asignado_nombre, propiedad_asignada_id, almacen_asignado_index, estado
+         FROM vehiculos_comprados
+         WHERE alumno_id = ANY($1)`,
+        [uniqueIds]
+      ),
+      runner(
+        `SELECT id, alumno_id, alumno_nombre, puesto, vehiculo_asignado_id, estado
+         FROM empleados_contratados
+         WHERE alumno_id = ANY($1)`,
+        [uniqueIds]
+      ),
+      runner(
+        `SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion, superficie_m2
+         FROM adquisiciones
+         WHERE alumno_id = ANY($1)`,
+        [uniqueIds]
+      )
+    ]);
+
+    const vehicles: PurchasedVehicle[] = (vehRes?.rows || []).map((r: any) => ({
+      id: String(r.id),
+      studentId: String(r.alumno_id),
+      studentName: String(r.alumno_nombre || ''),
+      vehicleType: String(r.vehiculo_tipo || '') as any,
+      title: String(r.titulo || ''),
+      imageUrl: '',
+      basePrice: 0,
+      ivaAmount: 0,
+      totalPrice: 0,
+      paymentMethod: 'direct' as any,
+      purchaseDate: '',
+      assignedDriverId: r.conductor_asignado_id ? String(r.conductor_asignado_id) : undefined,
+      assignedDriverName: r.conductor_asignado_nombre ? String(r.conductor_asignado_nombre) : undefined,
+      assignedPropertyId: r.propiedad_asignada_id ? String(r.propiedad_asignada_id) : undefined,
+      assignedWarehouseIndex: r.almacen_asignado_index !== null && r.almacen_asignado_index !== undefined ? Number(r.almacen_asignado_index) : undefined,
+      status: (r.estado || 'activo') as any
+    }));
+
+    const employees: HiredEmployee[] = (empRes?.rows || []).map((r: any) => ({
+      id: String(r.id),
+      jobListingId: '',
+      studentId: String(r.alumno_id),
+      studentName: String(r.alumno_nombre || ''),
+      employeeName: '',
+      role: (r.puesto || 'operario') as any,
+      gender: 'hombre',
+      grossSalaryMonthly: 0,
+      age: 30,
+      hireDate: '',
+      assignedVehicleId: r.vehiculo_asignado_id ? String(r.vehiculo_asignado_id) : undefined,
+      shift: 1,
+      status: (r.estado || 'activo') as any
+    }));
+
+    const acquisitions: any[] = (acqRes?.rows || []).map((r: any) => ({
+      id: String(r.id),
+      studentId: String(r.alumno_id),
+      propertyId: String(r.inmueble_id || ''),
+      propertyType: String(r.inmueble_tipo || ''),
+      propertyTitle: String(r.inmueble_titulo || ''),
+      location: String(r.ubicacion || ''),
+      surfaceM2: r.superficie_m2 !== undefined && r.superficie_m2 !== null ? Number(r.superficie_m2) : undefined
+    }));
+
+    return { vehicles, employees, acquisitions };
   }
 
-  return { vehicles, employees, acquisitions };
+  return {
+    vehicles: db.purchasedVehicles || [],
+    employees: db.hiredEmployees || [],
+    acquisitions: db.acquisitions || []
+  };
 }
 
 app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
   const marketAccess = await ensureStudentMarketAccess(req, res);
   if (!marketAccess) return;
 
-  const db = readDb();
-  let announcements = db.rawMaterialAnnouncements || [];
-  let vehicles = db.purchasedVehicles || [];
-  let employees = db.hiredEmployees || [];
-  let acquisitions: any[] = db.acquisitions || [];
-
   if (dbPool) {
     try {
       const [resRaw, resVeh, resEmp, resAcq] = await Promise.all([
         safeDbQuery('SELECT * FROM anuncios_materia_prima ORDER BY updated_at DESC'),
-        safeDbQuery('SELECT id, alumno_id, alumno_nombre, vehiculo_tipo, titulo, conductor_asignado_id, estado FROM vehiculos_comprados'),
+        safeDbQuery('SELECT id, alumno_id, alumno_nombre, vehiculo_tipo, titulo, conductor_asignado_id, propiedad_asignada_id, almacen_asignado_index, estado FROM vehiculos_comprados'),
         safeDbQuery('SELECT id, alumno_id, puesto, vehiculo_asignado_id, estado FROM empleados_contratados'),
         safeDbQuery('SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion FROM adquisiciones')
       ]);
-      if (resRaw && resRaw.rows) {
-        announcements = resRaw.rows.map(parseRawMaterialAnnouncementRow);
+
+      let announcements = (resRaw?.rows || []).map(parseRawMaterialAnnouncementRow);
+      const vehicles: PurchasedVehicle[] = (resVeh?.rows || []).map((r: any) => ({
+        id: String(r.id),
+        studentId: String(r.alumno_id),
+        studentName: String(r.alumno_nombre || ''),
+        vehicleType: String(r.vehiculo_tipo || '') as any,
+        title: String(r.titulo || ''),
+        imageUrl: '',
+        basePrice: 0,
+        ivaAmount: 0,
+        totalPrice: 0,
+        paymentMethod: 'direct' as any,
+        purchaseDate: '',
+        assignedDriverId: r.conductor_asignado_id ? String(r.conductor_asignado_id) : undefined,
+        assignedPropertyId: r.propiedad_asignada_id ? String(r.propiedad_asignada_id) : undefined,
+        assignedWarehouseIndex: r.almacen_asignado_index !== null && r.almacen_asignado_index !== undefined ? Number(r.almacen_asignado_index) : undefined,
+        status: (r.estado || 'activo') as any
+      }));
+      const employees: HiredEmployee[] = (resEmp?.rows || []).map((r: any) => ({
+        id: String(r.id),
+        jobListingId: '',
+        studentId: String(r.alumno_id),
+        studentName: '',
+        employeeName: '',
+        role: (r.puesto || 'operario') as any,
+        gender: 'hombre',
+        grossSalaryMonthly: 0,
+        age: 30,
+        hireDate: '',
+        assignedVehicleId: r.vehiculo_asignado_id ? String(r.vehiculo_asignado_id) : undefined,
+        shift: 1,
+        status: (r.estado || 'activo') as any
+      }));
+      const acquisitions: any[] = (resAcq?.rows || []).map((r: any) => ({
+        id: String(r.id),
+        studentId: String(r.alumno_id),
+        propertyId: String(r.inmueble_id || ''),
+        propertyType: String(r.inmueble_tipo || ''),
+        propertyTitle: String(r.inmueble_titulo || ''),
+        location: String(r.ubicacion || '')
+      }));
+
+      if (req.query.seed === 'true' && announcements.length === 0) {
+        announcements = getDefaultSeedRawMaterialAnnouncements();
       }
-      if (resVeh && resVeh.rows && resVeh.rows.length > 0) {
-        vehicles = resVeh.rows.map((r: any) => ({
-          id: String(r.id),
-          studentId: String(r.alumno_id),
-          studentName: String(r.alumno_nombre || ''),
-          vehicleType: String(r.vehiculo_tipo || '') as any,
-          title: String(r.titulo || ''),
-          imageUrl: '',
-          basePrice: 0,
-          ivaAmount: 0,
-          totalPrice: 0,
-          paymentMethod: 'direct' as any,
-          purchaseDate: '',
-          assignedDriverId: r.conductor_asignado_id ? String(r.conductor_asignado_id) : undefined,
-          status: (r.estado || 'activo') as any
-        }));
-      }
-      if (resEmp && resEmp.rows && resEmp.rows.length > 0) {
-        employees = resEmp.rows.map((r: any) => ({
-          id: String(r.id),
-          jobListingId: '',
-          studentId: String(r.alumno_id),
-          studentName: '',
-          employeeName: '',
-          role: (r.puesto || 'operario') as any,
-          gender: 'hombre',
-          grossSalaryMonthly: 0,
-          age: 30,
-          hireDate: '',
-          assignedVehicleId: r.vehiculo_asignado_id ? String(r.vehiculo_asignado_id) : undefined,
-          shift: 1,
-          status: (r.estado || 'activo') as any
-        }));
-      }
-      if (resAcq && resAcq.rows && resAcq.rows.length > 0) {
-        acquisitions = resAcq.rows.map((r: any) => ({
-          id: String(r.id),
-          studentId: String(r.alumno_id),
-          propertyId: String(r.inmueble_id || ''),
-          propertyType: String(r.inmueble_tipo || ''),
-          propertyTitle: String(r.inmueble_titulo || ''),
-          location: String(r.ubicacion || '')
-        }));
-      }
-    } catch (e) {
-      console.warn('[Supabase Real-Time Read Warning for Raw Material Announcements]:', e);
+
+      announcements = enrichAnnouncementsWithSellerMetadata(announcements, vehicles, employees, acquisitions);
+      return res.json({ success: true, announcements });
+    } catch (e: any) {
+      console.error('[PostgreSQL Read Error for Raw Material Announcements]:', e);
+      return res.status(500).json({ error: e?.message || 'Error al consultar los anuncios en la base de datos.' });
     }
   }
+
+  const db = readDb();
+  let announcements = db.rawMaterialAnnouncements || [];
+  const vehicles = db.purchasedVehicles || [];
+  const employees = db.hiredEmployees || [];
+  const acquisitions: any[] = db.acquisitions || [];
 
   // An empty table after a reset must return [] without synthesizing demo seed announcements.
   // Only explicitly requested seed mode (db.isSeed === true or ?seed=true) utilizes default seed data.
@@ -30458,43 +31604,41 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
   try {
     const result = await executeWithIdempotency(idemKey, async (effectiveKey) => {
       return await withPostgresTransaction(async (client) => {
-        // Look up seller user in PostgreSQL (cuentas) or db.json fallback
+        // Look up seller user and warehouses in PostgreSQL directly
         const userQueryRes = await client.query(
-          `SELECT id, alumno, role, level FROM cuentas WHERE id = $1`,
+          `SELECT id, alumno, role, level FROM cuentas WHERE id = $1 LIMIT 1`,
           [sId]
         );
         const pgUser = userQueryRes.rows[0];
 
-        const dbSnapshot = readDb();
-        const memUser = dbSnapshot.users?.find(u => u.id === sId);
-
         const isTeacher = authUser.role === 'teacher' && (
           (pgUser && pgUser.role === 'teacher') ||
-          (memUser && memUser.role === 'teacher') ||
           sId === 'proveedor-materia-prima' ||
           sId === 'profesor-1'
         );
 
-        let sName = isTeacher ? (sellerName || 'BricoMaster Distribuciones, S.A.') : (memUser?.name || authUser.username);
-        let sLevel: number | 'official' = isTeacher ? 'official' : (memUser?.level || 1);
+        if (!isTeacher && !pgUser && sId !== 'proveedor-materia-prima') {
+          const err: any = new Error(`Usuario vendedor no encontrado en la base de datos (${sId})`);
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const sellerNavesPg = await fetchStudentNavesFromPg(client, sId);
+        const userWh = sellerNavesPg[0];
+
+        let sName = isTeacher ? (sellerName || 'BricoMaster Distribuciones, S.A.') : (pgUser?.alumno || authUser.username || 'Estudiante');
+        let sLevel: number | 'official' = isTeacher ? 'official' : (Number(pgUser?.level) || 1);
 
         if (isTeacher) {
           sName = 'BricoMaster Distribuciones, S.A.';
           sLevel = 'official';
-        } else if (pgUser) {
-          sName = pgUser.alumno || memUser?.name || authUser.username || 'Estudiante';
-          sLevel = pgUser.level || memUser?.level || 1;
-        } else if (memUser) {
-          sName = memUser.name || authUser.username || 'Estudiante';
-          sLevel = memUser.level || 1;
         }
 
-        const userWh = (dbSnapshot.acquisitions || []).find((a: any) => a.studentId === sId && (a.propertyType === 'nave_industrial' || a.propertyType === 'almacen'));
-        const finalSellerLoc = sellerLocation || (userWh ? (userWh.location || userWh.municipality || userWh.propertyTitle) : ((memUser as any)?.location || ''));
-        const finalSellerMun = sellerMunicipality || (userWh ? userWh.municipality : ((memUser as any)?.municipality || (memUser as any)?.city || ''));
-        const finalSellerProv = sellerProvince || (userWh ? userWh.province : ((memUser as any)?.province || (memUser as any)?.provincia || ''));
+        const finalSellerLoc = sellerLocation || (userWh ? (userWh.location || userWh.propertyTitle) : '');
+        const finalSellerMun = sellerMunicipality || '';
+        const finalSellerProv = sellerProvince || '';
 
-        const isDesTornilloVal = !!rawIsDesTornillo || (sLevel === 3) || (memUser && memUser.level === 3);
+        const isDesTornilloVal = !!rawIsDesTornillo || (sLevel === 3);
 
         let finalMaterialType = materialType || 'hierro';
         let annStockValue: number | 'ilimitado' = stock !== undefined ? stock : 'ilimitado';
@@ -30522,7 +31666,7 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
             throw err;
           }
 
-          const sellerInv = parseInventoryRow(invRes.rows[0]);
+          const sellerInv = parseInventoryRow(invRes.rows[0], sellerNavesPg);
           const availableUnits = getAvailableStockForSellerProduct(sellerInv, title, finalMaterialType);
 
           const titleLower = (title || '').toLowerCase();
@@ -30589,58 +31733,7 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
         };
 
         // 2.3. Insert announcement directly in PostgreSQL inside transaction
-        await client.query(
-          `INSERT INTO anuncios_materia_prima (
-            id, material_type, title, presentation, unit_weight_kg, is_pallet, price_per_unit,
-            description, updated_at, duration_days, expiration_date, stock, active, seller_id, seller_name, seller_level,
-            seller_location, seller_municipality, seller_province,
-            is_des_tornillo, price_alert
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
-          ON CONFLICT (id) DO UPDATE SET
-            material_type = EXCLUDED.material_type,
-            title = EXCLUDED.title,
-            presentation = EXCLUDED.presentation,
-            unit_weight_kg = EXCLUDED.unit_weight_kg,
-            is_pallet = EXCLUDED.is_pallet,
-            price_per_unit = EXCLUDED.price_per_unit,
-            description = EXCLUDED.description,
-            updated_at = EXCLUDED.updated_at,
-            duration_days = EXCLUDED.duration_days,
-            expiration_date = EXCLUDED.expiration_date,
-            stock = EXCLUDED.stock,
-            active = EXCLUDED.active,
-            seller_id = EXCLUDED.seller_id,
-            seller_name = EXCLUDED.seller_name,
-            seller_level = EXCLUDED.seller_level,
-            seller_location = EXCLUDED.seller_location,
-            seller_municipality = EXCLUDED.seller_municipality,
-            seller_province = EXCLUDED.seller_province,
-            is_des_tornillo = EXCLUDED.is_des_tornillo,
-            price_alert = EXCLUDED.price_alert`,
-          [
-            newAnn.id,
-            newAnn.materialType,
-            newAnn.title,
-            newAnn.presentation,
-            newAnn.unitWeightKg,
-            newAnn.isPallet,
-            newAnn.pricePerUnit,
-            newAnn.description,
-            newAnn.updatedAt,
-            String(newAnn.durationDays),
-            newAnn.expirationDate || null,
-            String(newAnn.stock),
-            newAnn.active,
-            newAnn.sellerId,
-            newAnn.sellerName,
-            newAnn.sellerLevel !== undefined ? String(newAnn.sellerLevel) : null,
-            newAnn.sellerLocation || '',
-            newAnn.sellerMunicipality || '',
-            newAnn.sellerProvince || '',
-            !!newAnn.isDesTornillo,
-            newAnn.priceAlert ? JSON.stringify(newAnn.priceAlert) : null
-          ]
-        );
+        await syncRawMaterialAnnouncementToSupabase(newAnn, client);
 
         return { success: true, announcement: newAnn, message: 'Anuncio publicado con éxito en el Mercado.' };
       }, effectiveKey);
@@ -30683,7 +31776,7 @@ app.post(['/api/raw-materials/announcements', '/api/teacher/raw-materials/announ
 
     return res.json(result);
   } catch (error: any) {
-    const statusCode = error.statusCode || 400;
+    const statusCode = error.statusCode || 500;
     return res.status(statusCode).json({ error: error.message || 'Error al procesar la publicación del anuncio' });
   }
 });
@@ -30772,23 +31865,10 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     const result = await executeWithIdempotency(idemKey, async (effectiveKey) => {
       return await withPostgresTransaction(async (client) => {
         // 2. Lock Announcement in PostgreSQL (Fuente de verdad)
-        let annRes = await client.query(
+        const annRes = await client.query(
           `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        if (!annRes || annRes.rows.length === 0) {
-          // Fallback sync from memory/seeds if first time
-          const dbSnap = readDb();
-          const memAnn = (dbSnap.rawMaterialAnnouncements || []).find((a: any) => a.id === id);
-          if (memAnn) {
-            await syncRawMaterialAnnouncementToSupabase(memAnn, client);
-            annRes = await client.query(
-              `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (!annRes || annRes.rows.length === 0) {
           const err: any = new Error('Anuncio de materia prima no encontrado');
@@ -30876,7 +31956,8 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
               throw err;
             }
 
-            const sellerInv = parseInventoryRow(invRes.rows[0]);
+            const sellerNavesPg = await fetchStudentNavesFromPg(client, currentAnn.sellerId);
+            const sellerInv = parseInventoryRow(invRes.rows[0], sellerNavesPg);
             const availableUnits = getAvailableStockForSellerProduct(sellerInv, finalTitle, finalMaterialType);
 
             const titleLower = finalTitle.toLowerCase();
@@ -30996,19 +32077,14 @@ app.put(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/ann
     return res.json(result);
   } catch (error: any) {
     console.error('[Announcement PUT Error]:', error);
-    const statusCode = error.statusCode || 400;
+    const statusCode = error.statusCode || 500;
     return res.status(statusCode).json({ error: error.message || 'Error al actualizar el anuncio de materia prima' });
   }
 });
 
 app.post('/api/raw-materials/announcements/:id/price-alert', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const { message, suggestedPrice, teacherName } = req.body;
-  const db = readDb();
-
-  if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
-  const ann = db.rawMaterialAnnouncements.find(a => a.id === id);
-  if (!ann) return res.status(404).json({ error: 'Anuncio de materia prima no encontrado' });
+  const { message, suggestedPrice, teacherName } = req.body || {};
 
   const finalMsg = message && String(message).trim()
     ? String(message).trim()
@@ -31018,50 +32094,181 @@ app.post('/api/raw-materials/announcements/:id/price-alert', requireTeacher, asy
     ? Number(suggestedPrice)
     : undefined;
 
-  ann.priceAlert = {
-    id: generateId('alert'),
-    message: finalMsg,
-    suggestedPrice: numSuggested,
-    timestamp: new Date().toISOString(),
-    active: true,
-    authorName: teacherName || 'Sondeo de Mercado / El Des-Tornillo'
-  };
-  ann.updatedAt = new Date().toISOString();
+  if (!dbPool) {
+    const db = readDb();
+    if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
+    const ann = db.rawMaterialAnnouncements.find(a => a.id === id);
+    if (!ann) return res.status(404).json({ error: 'Anuncio de materia prima no encontrado' });
 
-  await syncRawMaterialAnnouncementToSupabase(ann);
+    ann.priceAlert = {
+      id: generateId('alert'),
+      message: finalMsg,
+      suggestedPrice: numSuggested,
+      timestamp: new Date().toISOString(),
+      active: true,
+      authorName: teacherName || 'Sondeo de Mercado / El Des-Tornillo'
+    };
+    ann.updatedAt = new Date().toISOString();
 
-  // Notify the student seller
-  if (ann.sellerId) {
-    await addNotificationPersist(
-      db,
-      ann.sellerId,
-      '📉 Alerta de Demanda: El Des-Tornillo',
-      `Feedback sobre tu anuncio "${ann.title}": "${finalMsg}"${numSuggested ? ` (Precio recomendado: máx. ${numSuggested.toFixed(2)} €/u.)` : ''}. Se aconseja ajustar el precio unitario a la baja para activar las ventas.`,
-      'market_price_alert',
-      undefined,
-      ann.id,
-      { source: 'raw-materials/announcements/price-alert' }
-    );
+    if (ann.sellerId) {
+      await addNotificationPersist(
+        db,
+        ann.sellerId,
+        '📉 Alerta de Demanda: El Des-Tornillo',
+        `Feedback sobre tu anuncio "${ann.title}": "${finalMsg}"${numSuggested ? ` (Precio recomendado: máx. ${numSuggested.toFixed(2)} €/u.)` : ''}. Se aconseja ajustar el precio unitario a la baja para activar las ventas.`,
+        'market_price_alert',
+        undefined,
+        ann.id,
+        { source: 'raw-materials/announcements/price-alert' }
+      );
+    }
+
+    writeDb(db);
+    return res.json({ success: true, announcement: ann, message: 'Aviso de precio excesivo enviado al alumno.' });
   }
 
-  writeDb(db);
-  res.json({ success: true, announcement: ann, message: 'Aviso de precio excesivo enviado al alumno.' });
+  try {
+    const updatedAnn = await withPostgresTransaction(async (client) => {
+      const annRes = await client.query(
+        `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+
+      if (!annRes || annRes.rows.length === 0) {
+        const err: any = new Error('Anuncio de materia prima no encontrado');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const currentAnn = parseRawMaterialAnnouncementRow(annRes.rows[0]);
+      const nowIso = new Date().toISOString();
+      const nextAnn: RawMaterialAnnouncement = {
+        ...currentAnn,
+        priceAlert: {
+          id: generateId('alert'),
+          message: finalMsg,
+          suggestedPrice: numSuggested,
+          timestamp: nowIso,
+          active: true,
+          authorName: teacherName || 'Sondeo de Mercado / El Des-Tornillo'
+        },
+        updatedAt: nowIso
+      };
+
+      await syncRawMaterialAnnouncementToSupabase(nextAnn, client);
+
+      if (nextAnn.sellerId) {
+        const notif = buildAppNotification(
+          nextAnn.sellerId,
+          '📉 Alerta de Demanda: El Des-Tornillo',
+          `Feedback sobre tu anuncio "${nextAnn.title}": "${finalMsg}"${numSuggested ? ` (Precio recomendado: máx. ${numSuggested.toFixed(2)} €/u.)` : ''}. Se aconseja ajustar el precio unitario a la baja para activar las ventas.`,
+          'market_price_alert',
+          undefined,
+          nextAnn.id
+        );
+        await client.query(
+          `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id, related_announcement_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            notif.id,
+            notif.userId,
+            notif.title,
+            notif.message,
+            notif.type,
+            Boolean(notif.read),
+            parseSafeDate(notif.createdAt),
+            notif.relatedOrderId || null,
+            notif.relatedAnnouncementId || null
+          ]
+        );
+      }
+
+      return nextAnn;
+    });
+
+    try {
+      const freshDb = readDb();
+      if (!freshDb.rawMaterialAnnouncements) freshDb.rawMaterialAnnouncements = [];
+      const existingIdx = freshDb.rawMaterialAnnouncements.findIndex(a => a.id === updatedAnn.id);
+      if (existingIdx >= 0) {
+        freshDb.rawMaterialAnnouncements[existingIdx] = updatedAnn;
+      } else {
+        freshDb.rawMaterialAnnouncements.unshift(updatedAnn);
+      }
+      writeDb(freshDb);
+    } catch (cacheErr) {
+      console.error('[Post-commit Cache] Error updating local announcement cache on price-alert POST:', cacheErr);
+    }
+
+    return res.json({ success: true, announcement: updatedAnn, message: 'Aviso de precio excesivo enviado al alumno.' });
+  } catch (error: any) {
+    console.error('[Announcement Price-Alert POST Error]:', error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({ error: error?.message || 'Error al registrar el aviso de precio excesivo' });
+  }
 });
 
 app.delete('/api/raw-materials/announcements/:id/price-alert', requireTeacher, async (req, res) => {
   const { id } = req.params;
-  const db = readDb();
 
-  if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
-  const ann = db.rawMaterialAnnouncements.find(a => a.id === id);
-  if (!ann) return res.status(404).json({ error: 'Anuncio de materia prima no encontrado' });
+  if (!dbPool) {
+    const db = readDb();
+    if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
+    const ann = db.rawMaterialAnnouncements.find(a => a.id === id);
+    if (!ann) return res.status(404).json({ error: 'Anuncio de materia prima no encontrado' });
 
-  delete ann.priceAlert;
-  ann.updatedAt = new Date().toISOString();
+    delete ann.priceAlert;
+    ann.updatedAt = new Date().toISOString();
 
-  await syncRawMaterialAnnouncementToSupabase(ann);
-  writeDb(db);
-  res.json({ success: true, announcement: ann, message: 'Aviso de precio retirado.' });
+    writeDb(db);
+    return res.json({ success: true, announcement: ann, message: 'Aviso de precio retirado.' });
+  }
+
+  try {
+    const updatedAnn = await withPostgresTransaction(async (client) => {
+      const annRes = await client.query(
+        `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+
+      if (!annRes || annRes.rows.length === 0) {
+        const err: any = new Error('Anuncio de materia prima no encontrado');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const currentAnn = parseRawMaterialAnnouncementRow(annRes.rows[0]);
+      const nextAnn: RawMaterialAnnouncement = {
+        ...currentAnn,
+        updatedAt: new Date().toISOString()
+      };
+      delete nextAnn.priceAlert;
+
+      await syncRawMaterialAnnouncementToSupabase(nextAnn, client);
+      return nextAnn;
+    });
+
+    try {
+      const freshDb = readDb();
+      if (!freshDb.rawMaterialAnnouncements) freshDb.rawMaterialAnnouncements = [];
+      const existingIdx = freshDb.rawMaterialAnnouncements.findIndex(a => a.id === updatedAnn.id);
+      if (existingIdx >= 0) {
+        freshDb.rawMaterialAnnouncements[existingIdx] = updatedAnn;
+      } else {
+        freshDb.rawMaterialAnnouncements.unshift(updatedAnn);
+      }
+      writeDb(freshDb);
+    } catch (cacheErr) {
+      console.error('[Post-commit Cache] Error updating local announcement cache on price-alert DELETE:', cacheErr);
+    }
+
+    return res.json({ success: true, announcement: updatedAnn, message: 'Aviso de precio retirado.' });
+  } catch (error: any) {
+    console.error('[Announcement Price-Alert DELETE Error]:', error);
+    const statusCode = error?.statusCode || 500;
+    return res.status(statusCode).json({ error: error?.message || 'Error al retirar el aviso de precio' });
+  }
 });
 
 app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/announcements/:id'], requireAuth, async (req, res) => {
@@ -31110,23 +32317,10 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
     const result = await executeWithIdempotency(idemKey, async (effectiveKey) => {
       return await withPostgresTransaction(async (client) => {
         // 1. Lock Announcement in PostgreSQL (Fuente de verdad)
-        let annRes = await client.query(
+        const annRes = await client.query(
           `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        if (!annRes || annRes.rows.length === 0) {
-          // Check memory db snapshot before concluding it doesn't exist
-          const dbSnap = readDb();
-          const memAnn = (dbSnap.rawMaterialAnnouncements || []).find((a: any) => a.id === id);
-          if (memAnn) {
-            await syncRawMaterialAnnouncementToSupabase(memAnn, client);
-            annRes = await client.query(
-              `SELECT * FROM anuncios_materia_prima WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (!annRes || annRes.rows.length === 0) {
           // Already non-existent or previously deleted — preserve existing endpoint behavior
@@ -31176,7 +32370,7 @@ app.delete(['/api/raw-materials/announcements/:id', '/api/teacher/raw-materials/
 
     return res.json(result);
   } catch (error: any) {
-    const statusCode = error.statusCode || 400;
+    const statusCode = error.statusCode || 500;
     return res.status(statusCode).json({ error: error.message || 'Error al eliminar el anuncio de materia prima' });
   }
 });
@@ -31899,40 +33093,34 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, r
           const annText = `${annRow.titulo} ${annRow.descripcion || ''}`.toLowerCase();
           const isFlatScrewdriver = /plana|plano|pala|metal|slotted/i.test(annText);
 
-          // Find buyer real primary warehouse
-          let buyerNaves = (readDb().acquisitions || []).filter(a =>
-            String(a.studentId) === String(buyerRow.id) &&
-            (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-             (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-             (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-             (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
+          // Find buyer real primary warehouse exclusively from PostgreSQL (errors must abort TX)
+          const dbNavesRes = await client.query(
+            `SELECT id, inmueble_tipo AS tipo, inmueble_titulo AS titulo, ubicacion AS direccion
+             FROM adquisiciones
+             WHERE alumno_id = $1 AND (
+               LOWER(COALESCE(inmueble_tipo, '')) IN ('nave_industrial', 'almacen', 'almacen_logistico', 'industrial') OR
+               LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%' OR
+               LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacén%' OR
+               LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacen%'
+             ) ORDER BY fecha_compra ASC, id ASC`,
+            [buyerRow.id]
           );
 
-          let dbNavesRes: any = null;
-          try {
-            dbNavesRes = await client.query(
-              `SELECT id, inmueble_tipo AS tipo, inmueble_titulo AS titulo, ubicacion AS direccion
-               FROM adquisiciones
-               WHERE alumno_id = $1 AND (
-                 LOWER(COALESCE(inmueble_tipo, '')) IN ('nave_industrial', 'almacen', 'almacen_logistico', 'industrial') OR
-                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%' OR
-                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacén%' OR
-                 LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almacen%'
-               ) ORDER BY fecha_compra ASC, id ASC`,
-              [buyerRow.id]
-            );
-          } catch (e) {
-            // fallback
-          }
+          const pgNaves: PropertyAcquisition[] = (dbNavesRes?.rows || []).map((r: any) => ({
+            id: String(r.id),
+            propertyId: String(r.id),
+            propertyType: String(r.tipo || '') as PropertyType,
+            propertyTitle: String(r.titulo || ''),
+            location: String(r.direccion || ''),
+            studentId: buyerRow.id,
+            studentName: buyerRow.alumno,
+          } as any));
 
           let realPrimaryNaveId = 'default_nave';
           let realPrimaryNaveTitle = 'Almacén Central / Inmueble del alumno';
           if (dbNavesRes && dbNavesRes.rows && dbNavesRes.rows.length > 0) {
             realPrimaryNaveId = String(dbNavesRes.rows[0].id);
             realPrimaryNaveTitle = dbNavesRes.rows[0].titulo || dbNavesRes.rows[0].direccion || 'Almacén Principal';
-          } else if (buyerNaves.length > 0) {
-            realPrimaryNaveId = String(buyerNaves[0].id);
-            realPrimaryNaveTitle = buyerNaves[0].propertyTitle || buyerNaves[0].title || 'Almacén Principal';
           }
 
           let invRes = await client.query(
@@ -32059,7 +33247,7 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, r
             }
           }
           const buyerInventory: RawMaterialInventory | null = buyerInvRow
-            ? parseInventoryRow(buyerInvRow, buyerNaves)
+            ? parseInventoryRow(buyerInvRow, pgNaves)
             : null;
 
           // 7. Register official commercial invoice in materias_primas_pedidos
@@ -32481,135 +33669,152 @@ app.post('/api/teacher/screwdriver-listings/:id/buy', requireAuth, async (req, r
       }
     });
 
-    // POST COMMIT in-memory cache sync for postgres mode
+    // POST COMMIT in-memory cache sync for postgres mode (protected against local disk failures)
     if (result && (result as any)._postCommit) {
-      const pc = (result as any)._postCommit;
-      const db = readDb();
-      const b = (db.users || []).find(u => u.id === pc.buyerId);
-      if (b) b.balance = pc.newBalance;
-
-      if (!dbPool) {
-        if (!db.teacherScrewdriverListings) db.teacherScrewdriverListings = [];
-        const l = db.teacherScrewdriverListings.find(x => x.id === pc.listingId);
-        if (l) {
-          l.remainingQuantity = pc.newRemaining;
-          l.soldQuantity = pc.newSold;
-          l.history = pc.hist;
-          l.updatedAt = new Date().toISOString();
-        }
-      }
-
-      if (!db.transfers) db.transfers = [];
-      db.transfers.unshift(pc.transferRecord);
-
-      if (pc.orderRecord) {
-        if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-        const ordIdx = db.rawMaterialOrders.findIndex(o => o.id === pc.orderRecord.id);
-        if (ordIdx !== -1) {
-          db.rawMaterialOrders[ordIdx] = pc.orderRecord;
+      try {
+        const pc = (result as any)._postCommit;
+        const db = readDb();
+        if (isMinimalEmergencyDbState(db, [pc.buyerId])) {
+          console.warn('[Teacher Screwdriver Buy Post-Commit Cache Warning]: readDb() devolvió un estado mínimo sin el comprador; se omite writeDb.');
         } else {
-          db.rawMaterialOrders.unshift(pc.orderRecord);
-        }
-      }
+          const b = (db.users || []).find(u => u.id === pc.buyerId);
+          if (b) b.balance = pc.newBalance;
 
-      const buyerNaves = (db.acquisitions || []).filter(a =>
-        String(a.studentId) === String(pc.buyerId) &&
-        (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-         (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-         (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-         (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
-      );
-      const targetNaveKey = pc.targetNaveKey || (buyerNaves.length > 0 ? String(buyerNaves[0].id) : 'default_nave');
-
-      if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-      let inv = db.rawMaterialInventories.find(i => i.studentId === pc.buyerId);
-      if (!inv) {
-        inv = {
-          studentId: pc.buyerId,
-          ironKg: 0,
-          metalKg: 0,
-          plasticKg: 0,
-          epoxiKg: 0,
-          producedRodsUnits: 0,
-          producedScrewdriversUnits: pc.qty,
-          starScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
-          flatScrewdriversUnits: pc.isFlat ? pc.qty : 0,
-          ironScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
-          metalScrewdriversUnits: pc.isFlat ? pc.qty : 0,
-          naveInventories: {
-            [targetNaveKey]: {
-              ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
-              producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
-              producedScrewdriversUnits: pc.qty,
-              starScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
-              flatScrewdriversUnits: pc.isFlat ? pc.qty : 0,
-              ironScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
-              metalScrewdriversUnits: pc.isFlat ? pc.qty : 0
+          if (!dbPool) {
+            if (!db.teacherScrewdriverListings) db.teacherScrewdriverListings = [];
+            const l = db.teacherScrewdriverListings.find(x => x.id === pc.listingId);
+            if (l) {
+              l.remainingQuantity = pc.newRemaining;
+              l.soldQuantity = pc.newSold;
+              l.history = pc.hist;
+              l.updatedAt = new Date().toISOString();
             }
-          },
-          lastCalculatedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-        db.rawMaterialInventories.push(inv);
-      } else {
-        inv.producedScrewdriversUnits = (inv.producedScrewdriversUnits || 0) + pc.qty;
-        if (pc.isFlat) {
-          inv.flatScrewdriversUnits = ((inv as any).flatScrewdriversUnits || 0) + pc.qty;
-          (inv as any).metalScrewdriversUnits = ((inv as any).metalScrewdriversUnits || 0) + pc.qty;
-        } else {
-          (inv as any).starScrewdriversUnits = ((inv as any).starScrewdriversUnits || 0) + pc.qty;
-          (inv as any).ironScrewdriversUnits = ((inv as any).ironScrewdriversUnits || 0) + pc.qty;
-        }
-        if (!inv.naveInventories) inv.naveInventories = {};
-
-        if (targetNaveKey !== 'default_nave' && inv.naveInventories['default_nave']) {
-          const defN = inv.naveInventories['default_nave'];
-          if (!inv.naveInventories[targetNaveKey]) {
-            inv.naveInventories[targetNaveKey] = {
-              ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
-              producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
-              producedScrewdriversUnits: 0, starScrewdriversUnits: 0, flatScrewdriversUnits: 0,
-              ironScrewdriversUnits: 0, metalScrewdriversUnits: 0
-            };
           }
-          const pN = inv.naveInventories[targetNaveKey];
-          pN.ironKg = (pN.ironKg || 0) + (defN.ironKg || 0);
-          pN.metalKg = (pN.metalKg || 0) + (defN.metalKg || 0);
-          pN.plasticKg = (pN.plasticKg || 0) + (defN.plasticKg || 0);
-          pN.epoxiKg = (pN.epoxiKg || 0) + (defN.epoxiKg || 0);
-          pN.producedRodsUnits = (pN.producedRodsUnits || 0) + (defN.producedRodsUnits || 0);
-          pN.producedStarRodsUnits = (pN.producedStarRodsUnits || 0) + (defN.producedStarRodsUnits || defN.producedIronRodsUnits || 0);
-          pN.producedFlatRodsUnits = (pN.producedFlatRodsUnits || 0) + (defN.producedFlatRodsUnits || defN.producedMetalRodsUnits || 0);
-          pN.producedIronRodsUnits = pN.producedStarRodsUnits;
-          pN.producedMetalRodsUnits = pN.producedFlatRodsUnits;
-          pN.producedScrewdriversUnits = (pN.producedScrewdriversUnits || 0) + (defN.producedScrewdriversUnits || 0);
-          pN.starScrewdriversUnits = (pN.starScrewdriversUnits || 0) + (defN.starScrewdriversUnits || defN.ironScrewdriversUnits || 0);
-          pN.flatScrewdriversUnits = (pN.flatScrewdriversUnits || 0) + (defN.flatScrewdriversUnits || defN.metalScrewdriversUnits || 0);
-          pN.ironScrewdriversUnits = pN.starScrewdriversUnits;
-          pN.metalScrewdriversUnits = pN.flatScrewdriversUnits;
-          delete inv.naveInventories['default_nave'];
-        }
 
-        if (!inv.naveInventories[targetNaveKey]) {
-          inv.naveInventories[targetNaveKey] = {
-            ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
-            producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
-            producedScrewdriversUnits: 0, starScrewdriversUnits: 0, flatScrewdriversUnits: 0,
-            ironScrewdriversUnits: 0, metalScrewdriversUnits: 0
-          };
+          if (pc.transferRecord && pc.transferRecord.id) {
+            if (!db.transfers) db.transfers = [];
+            const exactMovId = String(pc.transferRecord.id);
+            const strippedMovId = exactMovId.replace(/-out$/, '');
+            if (!db.transfers.some(t => t.id === exactMovId || t.id === strippedMovId)) {
+              db.transfers.unshift(pc.transferRecord);
+            }
+          }
+
+          if (pc.orderRecord) {
+            if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+            const ordIdx = db.rawMaterialOrders.findIndex(o => o.id === pc.orderRecord.id);
+            if (ordIdx !== -1) {
+              db.rawMaterialOrders[ordIdx] = pc.orderRecord;
+            } else {
+              db.rawMaterialOrders.unshift(pc.orderRecord);
+            }
+          }
+
+          if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+          if ((result as any).inventory) {
+            const pgInv = (result as any).inventory;
+            const invIdx = db.rawMaterialInventories.findIndex(i => i.studentId === pc.buyerId);
+            if (invIdx !== -1) {
+              db.rawMaterialInventories[invIdx] = pgInv;
+            } else {
+              db.rawMaterialInventories.push(pgInv);
+            }
+          } else {
+            const targetNaveKey = pc.targetNaveKey || 'default_nave';
+
+            let inv = db.rawMaterialInventories.find(i => i.studentId === pc.buyerId);
+            if (!inv) {
+              inv = {
+                studentId: pc.buyerId,
+                ironKg: 0,
+                metalKg: 0,
+                plasticKg: 0,
+                epoxiKg: 0,
+                producedRodsUnits: 0,
+                producedScrewdriversUnits: pc.qty,
+                starScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
+                flatScrewdriversUnits: pc.isFlat ? pc.qty : 0,
+                ironScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
+                metalScrewdriversUnits: pc.isFlat ? pc.qty : 0,
+                naveInventories: {
+                  [targetNaveKey]: {
+                    ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
+                    producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
+                    producedScrewdriversUnits: pc.qty,
+                    starScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
+                    flatScrewdriversUnits: pc.isFlat ? pc.qty : 0,
+                    ironScrewdriversUnits: pc.isFlat ? 0 : pc.qty,
+                    metalScrewdriversUnits: pc.isFlat ? pc.qty : 0
+                  }
+                },
+                lastCalculatedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              };
+              db.rawMaterialInventories.push(inv);
+            } else {
+              inv.producedScrewdriversUnits = (inv.producedScrewdriversUnits || 0) + pc.qty;
+              if (pc.isFlat) {
+                inv.flatScrewdriversUnits = ((inv as any).flatScrewdriversUnits || 0) + pc.qty;
+                (inv as any).metalScrewdriversUnits = ((inv as any).metalScrewdriversUnits || 0) + pc.qty;
+              } else {
+                (inv as any).starScrewdriversUnits = ((inv as any).starScrewdriversUnits || 0) + pc.qty;
+                (inv as any).ironScrewdriversUnits = ((inv as any).ironScrewdriversUnits || 0) + pc.qty;
+              }
+              if (!inv.naveInventories) inv.naveInventories = {};
+
+              if (targetNaveKey !== 'default_nave' && inv.naveInventories['default_nave']) {
+                const defN = inv.naveInventories['default_nave'];
+                if (!inv.naveInventories[targetNaveKey]) {
+                  inv.naveInventories[targetNaveKey] = {
+                    ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
+                    producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
+                    producedScrewdriversUnits: 0, starScrewdriversUnits: 0, flatScrewdriversUnits: 0,
+                    ironScrewdriversUnits: 0, metalScrewdriversUnits: 0
+                  };
+                }
+                const pN = inv.naveInventories[targetNaveKey];
+                pN.ironKg = (pN.ironKg || 0) + (defN.ironKg || 0);
+                pN.metalKg = (pN.metalKg || 0) + (defN.metalKg || 0);
+                pN.plasticKg = (pN.plasticKg || 0) + (defN.plasticKg || 0);
+                pN.epoxiKg = (pN.epoxiKg || 0) + (defN.epoxiKg || 0);
+                pN.producedRodsUnits = (pN.producedRodsUnits || 0) + (defN.producedRodsUnits || 0);
+                pN.producedStarRodsUnits = (pN.producedStarRodsUnits || 0) + (defN.producedStarRodsUnits || defN.producedIronRodsUnits || 0);
+                pN.producedFlatRodsUnits = (pN.producedFlatRodsUnits || 0) + (defN.producedFlatRodsUnits || defN.producedMetalRodsUnits || 0);
+                pN.producedIronRodsUnits = pN.producedStarRodsUnits;
+                pN.producedMetalRodsUnits = pN.producedFlatRodsUnits;
+                pN.producedScrewdriversUnits = (pN.producedScrewdriversUnits || 0) + (defN.producedScrewdriversUnits || 0);
+                pN.starScrewdriversUnits = (pN.starScrewdriversUnits || 0) + (defN.starScrewdriversUnits || defN.ironScrewdriversUnits || 0);
+                pN.flatScrewdriversUnits = (pN.flatScrewdriversUnits || 0) + (defN.flatScrewdriversUnits || defN.metalScrewdriversUnits || 0);
+                pN.ironScrewdriversUnits = pN.starScrewdriversUnits;
+                pN.metalScrewdriversUnits = pN.flatScrewdriversUnits;
+                delete inv.naveInventories['default_nave'];
+              }
+
+              if (!inv.naveInventories[targetNaveKey]) {
+                inv.naveInventories[targetNaveKey] = {
+                  ironKg: 0, metalKg: 0, plasticKg: 0, epoxiKg: 0,
+                  producedRodsUnits: 0, producedStarRodsUnits: 0, producedFlatRodsUnits: 0,
+                  producedScrewdriversUnits: 0, starScrewdriversUnits: 0, flatScrewdriversUnits: 0,
+                  ironScrewdriversUnits: 0, metalScrewdriversUnits: 0
+                };
+              }
+              inv.naveInventories[targetNaveKey].producedScrewdriversUnits = (inv.naveInventories[targetNaveKey].producedScrewdriversUnits || 0) + pc.qty;
+              if (pc.isFlat) {
+                inv.naveInventories[targetNaveKey].flatScrewdriversUnits = (inv.naveInventories[targetNaveKey].flatScrewdriversUnits || 0) + pc.qty;
+                inv.naveInventories[targetNaveKey].metalScrewdriversUnits = (inv.naveInventories[targetNaveKey].metalScrewdriversUnits || 0) + pc.qty;
+              } else {
+                inv.naveInventories[targetNaveKey].starScrewdriversUnits = (inv.naveInventories[targetNaveKey].starScrewdriversUnits || 0) + pc.qty;
+                inv.naveInventories[targetNaveKey].ironScrewdriversUnits = (inv.naveInventories[targetNaveKey].ironScrewdriversUnits || 0) + pc.qty;
+              }
+              inv.updatedAt = new Date().toISOString();
+            }
+          }
+
+          writeDb(db);
         }
-        inv.naveInventories[targetNaveKey].producedScrewdriversUnits = (inv.naveInventories[targetNaveKey].producedScrewdriversUnits || 0) + pc.qty;
-        if (pc.isFlat) {
-          inv.naveInventories[targetNaveKey].flatScrewdriversUnits = (inv.naveInventories[targetNaveKey].flatScrewdriversUnits || 0) + pc.qty;
-          inv.naveInventories[targetNaveKey].metalScrewdriversUnits = (inv.naveInventories[targetNaveKey].metalScrewdriversUnits || 0) + pc.qty;
-        } else {
-          inv.naveInventories[targetNaveKey].starScrewdriversUnits = (inv.naveInventories[targetNaveKey].starScrewdriversUnits || 0) + pc.qty;
-          inv.naveInventories[targetNaveKey].ironScrewdriversUnits = (inv.naveInventories[targetNaveKey].ironScrewdriversUnits || 0) + pc.qty;
-        }
-        inv.updatedAt = new Date().toISOString();
+      } catch (cacheErr) {
+        console.warn('[Teacher Screwdriver Buy Post-Commit Cache Warning]:', cacheErr);
       }
-
-      writeDb(db);
     }
 
     const { _postCommit, ...publicResult } = (result || {}) as any;
@@ -32950,8 +34155,10 @@ app.get('/api/raw-materials/orders', requireAuth, async (req, res) => {
         orders.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
         return res.json({ success: true, orders: orders.map(stripOrderNegotiationHistory) });
       }
-    } catch (e) {
-      console.warn('[Supabase Real-Time Read Warning for Raw Material Orders]:', e);
+      return res.json({ success: true, orders: [] });
+    } catch (e: any) {
+      console.error('[PostgreSQL Read Error for Raw Material Orders]:', e);
+      return res.status(500).json({ error: e?.message || 'Error consultando pedidos en la base de datos.' });
     }
   }
 
@@ -33092,23 +34299,25 @@ app.get('/api/raw-materials/orders/:orderId/negotiation-history', requireAuth, a
         [orderId]
       );
       const row = pgRes?.rows?.[0];
-      if (row) {
-        const authorized = await canAccessOrder(String(row.alumno_id || ''), row.seller_id ? String(row.seller_id) : '');
-        if (!authorized) {
-          return res.status(403).json({
-            error: 'Acceso denegado: no tienes permiso para consultar el historial de negociación de este pedido.'
-          });
-        }
-        return res.json({
-          success: true,
-          orderId: String(row.id),
-          status: row.estado ? String(row.estado) : undefined,
-          lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-          negotiationHistory: parseNegotiationHistoryValue(row.negotiation_history)
+      if (!row) {
+        return res.status(404).json({ error: 'Pedido de materias primas no encontrado.' });
+      }
+      const authorized = await canAccessOrder(String(row.alumno_id || ''), row.seller_id ? String(row.seller_id) : '');
+      if (!authorized) {
+        return res.status(403).json({
+          error: 'Acceso denegado: no tienes permiso para consultar el historial de negociación de este pedido.'
         });
       }
-    } catch (pgErr) {
-      console.warn('[GET /api/raw-materials/orders/:orderId/negotiation-history] Error consultando PostgreSQL, intentando fallback en memoria:', pgErr);
+      return res.json({
+        success: true,
+        orderId: String(row.id),
+        status: row.estado ? String(row.estado) : undefined,
+        lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
+        negotiationHistory: parseNegotiationHistoryValue(row.negotiation_history)
+      });
+    } catch (pgErr: any) {
+      console.error('[GET /api/raw-materials/orders/:orderId/negotiation-history] Error consultando PostgreSQL:', pgErr);
+      return res.status(500).json({ error: pgErr?.message || 'Error al consultar el historial de negociación en la base de datos.' });
     }
   }
 
@@ -33179,10 +34388,28 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
   const marketAccess = await ensureStudentMarketAccess(req, res);
   if (!marketAccess) return;
 
-  const db = readDb();
+  const db: DatabaseSchema = dbPool
+    ? ({
+        users: [],
+        transfers: [],
+        acquisitions: [],
+        machineryAcquisitions: [],
+        hiredEmployees: [],
+        electricityContracts: [],
+        purchasedVehicles: [],
+        rawMaterialAnnouncements: [],
+        rawMaterialOrders: [],
+        rawMaterialInventories: [],
+        properties: [],
+        paymentObligations: [],
+        loans: [],
+        systemLogs: [],
+        defaultInitialBalance: 0
+      } as any)
+    : readDb();
   const pendingSyncPromises: Promise<any>[] = [];
 
-  let buyer = db.users.find(u => u.id === studentId);
+  let buyer = dbPool ? undefined : db.users.find(u => u.id === studentId);
   if (!marketAccess.isTeacher && marketAccess.canonicalUser) {
     buyer = {
       ...(buyer || {}),
@@ -33204,14 +34431,13 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
         const br = buyerPg.rows[0];
         const bRole = String(br.role || '') === 'teacher' || String(br.id) === 'profesor-1' || String(br.usuario || '').toLowerCase() === 'pupdaniel' ? 'teacher' : 'student';
         buyer = {
-          ...(buyer || {}),
           id: String(br.id),
-          name: String(br.alumno || buyer?.name || 'Estudiante'),
-          username: String(br.usuario || buyer?.username || ''),
+          name: String(br.alumno || 'Estudiante'),
+          username: String(br.usuario || ''),
           role: bRole as any,
-          level: Number(br.level || buyer?.level || 1),
-          balance: br.saldo !== undefined && br.saldo !== null ? Number(br.saldo) : (buyer?.balance || 0),
-          accountNumber: br.account_number ? String(br.account_number) : (buyer?.accountNumber || '')
+          level: Number(br.level || 1),
+          balance: br.saldo !== undefined && br.saldo !== null ? Number(br.saldo) : 0,
+          accountNumber: br.account_number ? String(br.account_number) : ''
         } as any;
       }
     } catch (e) {}
@@ -33223,13 +34449,12 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
   const buyerLevel = isTeacher ? undefined : (Number(buyer.level) || 1);
 
   // Validate buyer warehouses
-  const buyerNaves = (db.acquisitions || []).filter(a =>
-    String(a.studentId) === String(buyer.id) &&
-    (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
-  );
+  const buyerNaves = dbPool
+    ? await fetchStudentNavesFromPg(safeDbQuery, buyer.id)
+    : (db.acquisitions || []).filter(a =>
+        String(a.studentId) === String(buyer.id) &&
+        isWarehouseAcquisitionLike(a)
+      );
 
   let targetNaveId = rawDestinationNaveId;
   if (!targetNaveId && destinationWarehouseIndex !== undefined && buyerNaves[destinationWarehouseIndex]) {
@@ -33265,18 +34490,19 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
 
   // Resolve and validate ALL requested announcements before any mutation or order creation
   const resolvedAnnouncements: RawMaterialAnnouncement[] = [];
-  for (const itemInput of itemsToProcess) {
-    let ann = (db.rawMaterialAnnouncements || []).find(a => a.id === itemInput.announcementId);
-    if (!ann && dbPool) {
-      try {
-        const annItemRes = await safeDbQuery('SELECT * FROM anuncios_materia_prima WHERE id = $1', [itemInput.announcementId]);
-        if (annItemRes && annItemRes.rows && annItemRes.rows.length > 0) {
-          ann = parseRawMaterialAnnouncementRow(annItemRes.rows[0]);
-          if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
-          db.rawMaterialAnnouncements.push(ann);
-        }
-      } catch (e) {}
+  const annById = new Map<string, RawMaterialAnnouncement>();
+  if (dbPool) {
+    const reqAnnIds = Array.from(new Set(itemsToProcess.map(i => i.announcementId)));
+    const annBatchRes = await safeDbQuery('SELECT * FROM anuncios_materia_prima WHERE id = ANY($1)', [reqAnnIds]);
+    for (const r of (annBatchRes?.rows || [])) {
+      const parsed = parseRawMaterialAnnouncementRow(r);
+      annById.set(parsed.id, parsed);
     }
+  }
+  for (const itemInput of itemsToProcess) {
+    const ann = dbPool
+      ? annById.get(itemInput.announcementId)
+      : (db.rawMaterialAnnouncements || []).find(a => a.id === itemInput.announcementId);
     if (!ann) return res.status(404).json({ error: `Anuncio o materia prima no encontrada (ID: ${itemInput.announcementId}).` });
 
     const itemSellerId = ann.sellerId || 'proveedor-materia-prima';
@@ -33389,17 +34615,9 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
   let basePrice = 0;
 
   for (const itemInput of itemsToProcess) {
-    let ann = (db.rawMaterialAnnouncements || []).find(a => a.id === itemInput.announcementId);
-    if (!ann && dbPool) {
-      try {
-        const annItemRes = await safeDbQuery('SELECT * FROM anuncios_materia_prima WHERE id = $1', [itemInput.announcementId]);
-        if (annItemRes && annItemRes.rows && annItemRes.rows.length > 0) {
-          ann = parseRawMaterialAnnouncementRow(annItemRes.rows[0]);
-          if (!db.rawMaterialAnnouncements) db.rawMaterialAnnouncements = [];
-          db.rawMaterialAnnouncements.push(ann);
-        }
-      } catch (e) {}
-    }
+    const ann = dbPool
+      ? annById.get(itemInput.announcementId)
+      : (db.rawMaterialAnnouncements || []).find(a => a.id === itemInput.announcementId);
     if (!ann) return res.status(404).json({ error: `Materia prima no encontrada (ID: ${itemInput.announcementId}).` });
 
     const qty = itemInput.quantity;
@@ -33437,65 +34655,10 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
   orderPhysicalWeightKg = roundCurrency2(orderPhysicalWeightKg);
 
   if (!isTeacher && buyerLevel === 1) {
-    const studentAcquisitions = (db.acquisitions || []).filter(a => a.studentId === buyer.id);
-    const warehouseProperties = studentAcquisitions.filter(a => {
-      const pType = (a.propertyType || a.type || '').toLowerCase();
-      const title = (a.propertyTitle || a.title || '').toLowerCase();
-      return (
-        ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial', 'warehouse'].includes(pType) ||
-        title.includes('nave') ||
-        title.includes('almacen') ||
-        title.includes('almacén')
-      );
-    });
-
-    const floorPlans = getStudentFloorPlans(db, buyer.id);
-
-    let totalStorageM2 = 0;
-    let maxTotalPalletsAllowed = 0;
-
-    if (warehouseProperties.length === 0) {
-      totalStorageM2 = 65;
-      maxTotalPalletsAllowed = Math.max(1, Math.floor((totalStorageM2 / 30) * 25));
-    } else {
-      warehouseProperties.forEach(acq => {
-        const pType = (acq.propertyType || acq.type || '').toLowerCase();
-        const isLogisticsWarehouse = pType.includes('almacen') || pType.includes('almacén');
-        let storageM2 = 0;
-        if (isLogisticsWarehouse) {
-          storageM2 = Number(acq.surfaceM2 || acq.m2 || 300);
-        } else {
-          const matchedPlan = floorPlans.find((p: any) =>
-            String(p.acquisitionId) === String(acq.id) ||
-            String(p.propertyId) === String(acq.id) ||
-            String(p.propertyId) === String(acq.propertyId) ||
-            (p.propertyTitle && acq.propertyTitle && p.propertyTitle.trim().toLowerCase() === acq.propertyTitle.trim().toLowerCase())
-          );
-          if (matchedPlan) {
-            const raw = Number((matchedPlan as any).rawMaterialsStorageM2);
-            const fin = Number((matchedPlan as any).finishedGoodsStorageM2);
-            const semi = Number((matchedPlan as any).semiFinishedStorageM2);
-            const totalPlanStorage = (isNaN(raw) ? 0 : raw) + (isNaN(fin) ? 0 : fin) + (isNaN(semi) ? 0 : semi);
-            storageM2 = totalPlanStorage > 0 ? totalPlanStorage : (Number((matchedPlan as any).storageZoneM2) || 65);
-          } else {
-            storageM2 = 65;
-          }
-        }
-        if (!storageM2 || storageM2 <= 0) {
-          storageM2 = 65;
-        }
-        totalStorageM2 += storageM2;
-        maxTotalPalletsAllowed += Math.max(1, Math.floor((storageM2 / 30) * 25));
-      });
-    }
-
-    if (totalStorageM2 <= 0) {
-      totalStorageM2 = 65;
-      maxTotalPalletsAllowed = Math.max(1, Math.floor((totalStorageM2 / 30) * 25));
-    }
+    const warehouseProperties = buyerNaves;
 
     const targetNaveIdStr = String(selectedNave ? (selectedNave.id || selectedNave.propertyId) : '');
-    const naveForklift = (db.purchasedVehicles || []).find(v =>
+    const naveForklift = fleetData.vehicles.find(v =>
       String(v.studentId) === String(buyer.id) &&
       v.vehicleType === 'carretilla_elevadora' &&
       (
@@ -33513,6 +34676,50 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
 
     // Memory-based capacity validation fallback ONLY when PostgreSQL is not configured
     if (!dbPool) {
+      const floorPlans = getStudentFloorPlans(db, buyer.id);
+
+      let totalStorageM2 = 0;
+      let maxTotalPalletsAllowed = 0;
+
+      if (warehouseProperties.length === 0) {
+        totalStorageM2 = 65;
+        maxTotalPalletsAllowed = Math.max(1, Math.floor((totalStorageM2 / 30) * 25));
+      } else {
+        warehouseProperties.forEach(acq => {
+          const pType = (acq.propertyType || acq.type || '').toLowerCase();
+          const isLogisticsWarehouse = pType.includes('almacen') || pType.includes('almacén');
+          let storageM2 = 0;
+          if (isLogisticsWarehouse) {
+            storageM2 = Number(acq.surfaceM2 || acq.m2 || 300);
+          } else {
+            const matchedPlan = floorPlans.find((p: any) =>
+              String(p.acquisitionId) === String(acq.id) ||
+              String(p.propertyId) === String(acq.id) ||
+              String(p.propertyId) === String(acq.propertyId) ||
+              (p.propertyTitle && acq.propertyTitle && p.propertyTitle.trim().toLowerCase() === acq.propertyTitle.trim().toLowerCase())
+            );
+            if (matchedPlan) {
+              const raw = Number((matchedPlan as any).rawMaterialsStorageM2);
+              const fin = Number((matchedPlan as any).finishedGoodsStorageM2);
+              const semi = Number((matchedPlan as any).semiFinishedStorageM2);
+              const totalPlanStorage = (isNaN(raw) ? 0 : raw) + (isNaN(fin) ? 0 : fin) + (isNaN(semi) ? 0 : semi);
+              storageM2 = totalPlanStorage > 0 ? totalPlanStorage : (Number((matchedPlan as any).storageZoneM2) || 65);
+            } else {
+              storageM2 = 65;
+            }
+          }
+          if (!storageM2 || storageM2 <= 0) {
+            storageM2 = 65;
+          }
+          totalStorageM2 += storageM2;
+          maxTotalPalletsAllowed += Math.max(1, Math.floor((storageM2 / 30) * 25));
+        });
+      }
+
+      if (totalStorageM2 <= 0) {
+        totalStorageM2 = 65;
+        maxTotalPalletsAllowed = Math.max(1, Math.floor((totalStorageM2 / 30) * 25));
+      }
       const inv = checkAndCalculateProduction(db, buyer.id);
       const ironPallets = (inv.ironKg || 0) / 1000;
       const plasticPallets = (inv.plasticKg || 0) / 1000;
@@ -33901,25 +35108,10 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
           await withPostgresTransaction(async (client) => {
             // 1. DETERMINISTIC LOCKING OF ANNOUNCEMENTS
             const annIdsToLock = Array.from(new Set(itemsToProcess.map(i => i.announcementId))).sort();
-            let annRes = await client.query(
+            const annRes = await client.query(
               `SELECT * FROM anuncios_materia_prima WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
               [annIdsToLock]
             );
-
-            if (annRes.rows.length < annIdsToLock.length) {
-              const foundIds = new Set(annRes.rows.map((r: any) => r.id));
-              const missingIds = annIdsToLock.filter(id => !foundIds.has(id));
-              for (const mId of missingIds) {
-                const memAnn = (db.rawMaterialAnnouncements || []).find(a => a.id === mId);
-                if (memAnn) {
-                  await syncRawMaterialAnnouncementToSupabase(memAnn, client);
-                }
-              }
-              annRes = await client.query(
-                `SELECT * FROM anuncios_materia_prima WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
-                [annIdsToLock]
-              );
-            }
 
             if (annRes.rows.length < annIdsToLock.length) {
               const err: any = new Error('Uno o más anuncios de materia prima no fueron encontrados en la base de datos.');
@@ -33985,7 +35177,8 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
                 err.statusCode = 404;
                 throw err;
               }
-              invMap.set(sid, parseInventoryRow(invRes.rows[0]));
+              const sidNaves = await fetchStudentNavesFromPg(client, sid);
+              invMap.set(sid, parseInventoryRow(invRes.rows[0], sidNaves));
             }
 
             // CHECK BUYER WAREHOUSE STORAGE CAPACITY IN POSTGRESQL (TRANSACTIONAL CHECK)
@@ -34966,25 +36159,10 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
           await withPostgresTransaction(async (client) => {
             // 1. DETERMINISTIC LOCKING OF ANNOUNCEMENTS
             const annIdsToLock = Array.from(new Set(itemsToProcess.map(i => i.announcementId))).sort();
-            let annRes = await client.query(
+            const annRes = await client.query(
               `SELECT * FROM anuncios_materia_prima WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
               [annIdsToLock]
             );
-
-            if (annRes.rows.length < annIdsToLock.length) {
-              const foundIds = new Set(annRes.rows.map((r: any) => r.id));
-              const missingIds = annIdsToLock.filter(id => !foundIds.has(id));
-              for (const mId of missingIds) {
-                const memAnn = (db.rawMaterialAnnouncements || []).find(a => a.id === mId);
-                if (memAnn) {
-                  await syncRawMaterialAnnouncementToSupabase(memAnn, client);
-                }
-              }
-              annRes = await client.query(
-                `SELECT * FROM anuncios_materia_prima WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
-                [annIdsToLock]
-              );
-            }
 
             if (annRes.rows.length < annIdsToLock.length) {
               const err: any = new Error('Uno o más anuncios de materia prima no fueron encontrados en la base de datos.');
@@ -35036,7 +36214,8 @@ app.post('/api/raw-materials/orders', requireAuth, async (req, res) => {
                 err.statusCode = 404;
                 throw err;
               }
-              savedSellerInv = parseInventoryRow(sellerInvRes.rows[0]);
+              const sellerNavesPg = await fetchStudentNavesFromPg(client, sellerId);
+              savedSellerInv = parseInventoryRow(sellerInvRes.rows[0], sellerNavesPg);
 
               for (const item of itemsToProcess) {
                 const ann = lockedAnns.find((a: any) => a.id === item.announcementId);
@@ -35160,29 +36339,70 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
   if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
-  const idemKey = rawIdemKey || `rm_neg_${id}`;
+  let idemKey = typeof rawIdemKey === 'string' && rawIdemKey.trim() ? rawIdemKey.trim() : '';
+
+  if (!idemKey) {
+    let roundIdx = 0;
+    if (dbPool) {
+      try {
+        const negStateRes = await safeDbQuery(
+          `SELECT estado, last_turn_user_id, negotiation_history, seller_id
+           FROM materias_primas_pedidos
+           WHERE id = $1
+           LIMIT 1`,
+          [id]
+        );
+        if (negStateRes && negStateRes.rows && negStateRes.rows.length > 0) {
+          const stRow = negStateRes.rows[0];
+          const hist = safeParseJsonField<NegotiationHistoryEntry[]>(stRow.negotiation_history, []);
+          const lastEntry = hist.length > 0 ? hist[hist.length - 1] : null;
+          const isTeacherActor = authUser.role === 'teacher';
+          const lastTurnId = stRow.last_turn_user_id ? String(stRow.last_turn_user_id) : '';
+          const sameTurnActor =
+            lastTurnId === userId ||
+            (isTeacherActor && (lastTurnId === 'profesor-1' || (stRow.seller_id && lastTurnId === String(stRow.seller_id))));
+
+          const reqDiscountNorm = Math.min(50, Math.max(0, Number(rawDiscount) || 0));
+          const reqInsuranceNorm = Math.max(0, Number(rawInsuranceFee) || 0);
+          const reqTransportNorm = rawTransportMethod === 'comprador_recogida' ? 'comprador_recogida' : 'vendedor_envio';
+          const reqNoteNorm = note ? String(note) : 'Contraoferta enviada';
+          const reqQtyNorm = rawQty !== undefined && rawQty !== null && rawQty !== '' ? Math.max(1, Number(rawQty) || 0) : null;
+          const reqPriceNorm = rawPricePerUnit !== undefined && rawPricePerUnit !== null && rawPricePerUnit !== '' ? Math.max(0, Number(rawPricePerUnit) || 0) : null;
+
+          const lastEntrySameActor = Boolean(
+            lastEntry &&
+            (lastEntry.authorId === userId || (isTeacherActor && lastEntry.authorId === 'profesor-1'))
+          );
+          const matchesLastCounteroffer = Boolean(
+            sameTurnActor &&
+            lastEntrySameActor &&
+            lastEntry &&
+            lastEntry.action === 'contraoferta' &&
+            Number(lastEntry.discountPercentage || 0) === reqDiscountNorm &&
+            Number(lastEntry.insuranceFee || 0) === reqInsuranceNorm &&
+            (lastEntry.transportMethod || 'vendedor_envio') === reqTransportNorm &&
+            (lastEntry.note || 'Contraoferta enviada') === reqNoteNorm &&
+            (reqQtyNorm === null || Number(lastEntry.quantity) === reqQtyNorm) &&
+            (reqPriceNorm === null || Math.abs(Number(lastEntry.pricePerUnit) - reqPriceNorm) < 0.0001)
+          );
+
+          roundIdx = matchesLastCounteroffer ? Math.max(0, hist.length - 1) : hist.length;
+        }
+      } catch (e) {
+        roundIdx = 0;
+      }
+    }
+    idemKey = `rm_neg_${id}_r${roundIdx}_${userId}`;
+  }
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       return await withPostgresTransaction(async (client) => {
         // 1. ATOMIC LOCK ON ORDER IN POSTGRESQL
-        let orderRes = await client.query(
+        const orderRes = await client.query(
           `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        // If not in PostgreSQL yet, check in-memory cache and seed it into PostgreSQL before locking
-        if (orderRes.rows.length === 0) {
-          const dbForSeed = readDb();
-          const memOrder = (dbForSeed.rawMaterialOrders || []).find(o => o.id === id);
-          if (memOrder) {
-            await syncRawMaterialOrderToSupabase(memOrder, client);
-            orderRes = await client.query(
-              `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (orderRes.rows.length === 0) {
           const err: any = new Error('Solicitud no encontrada');
@@ -35200,8 +36420,9 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
         }
 
         // 3. USER VALIDATION
-        const dbSnapshot = readDb();
-        const user = (dbSnapshot.users || []).find(u => u.id === userId) || (authUser.role === 'teacher' ? { id: 'profesor-1', role: 'teacher', name: 'Profesor de Contabilidad' } as any : null);
+        const emptyMarketDb = { users: [] } as any;
+        const user = await resolveMarketUserRecord(emptyMarketDb, userId, client) ||
+          (authUser.role === 'teacher' ? { id: 'profesor-1', role: 'teacher', name: 'Profesor de Contabilidad', username: 'pupdaniel', level: 1 } as any : null);
         if (!user) {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
@@ -35221,8 +36442,8 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
           throw err;
         }
 
-        const negBuyerMeta = await resolveMarketUserRecord(dbSnapshot, order.studentId);
-        const negSellerMeta = order.sellerId ? await resolveMarketUserRecord(dbSnapshot, order.sellerId) : null;
+        const negBuyerMeta = await resolveMarketUserRecord(emptyMarketDb, order.studentId, client);
+        const negSellerMeta = order.sellerId ? await resolveMarketUserRecord(emptyMarketDb, order.sellerId, client) : null;
         if (isBlockedL3ToL3Trade(
           negBuyerMeta || { id: order.studentId, level: order.buyerLevel },
           negSellerMeta || { id: order.sellerId || '', level: order.sellerLevel }
@@ -35249,9 +36470,8 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
         const transportMethod: 'vendedor_envio' | 'comprador_recogida' =
           rawTransportMethod === 'comprador_recogida' ? 'comprador_recogida' : 'vendedor_envio';
 
-        const fleetDataNeg = await getTransportFleetForStudents(dbSnapshot, [order.studentId, order.sellerId || ''], client);
-        const buyerUserNeg = (dbSnapshot.users || []).find(u => u.id === order.studentId);
-        const buyerIsTeacherNeg = buyerUserNeg ? (buyerUserNeg.role === 'teacher' || buyerUserNeg.id === 'profesor-1') : false;
+        const fleetDataNeg = await getTransportFleetForStudents(emptyMarketDb, [order.studentId, order.sellerId || ''], client);
+        const buyerIsTeacherNeg = negBuyerMeta ? (negBuyerMeta.role === 'teacher' || negBuyerMeta.id === 'profesor-1') : false;
         const isStudentSellerNeg = Boolean(
           order.sellerId &&
           order.sellerId !== 'proveedor-materia-prima' &&
@@ -35297,7 +36517,22 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
           ? fleetDataNeg.acquisitions.find(a => String(a.id) === String((order as any).destinationNaveId))
           : undefined;
         const buyerLoc = buyerNave || fleetDataNeg.acquisitions.find(a => String(a.studentId) === String(order.studentId)) || order.studentName || order.studentId;
-        const annMatch = (dbSnapshot.rawMaterialAnnouncements || []).find(a => String(a.id) === String(order.announcementId));
+        let annMatch: any = null;
+        if (order.announcementId) {
+          const annRes = await client.query(
+            `SELECT id, seller_location, seller_municipality, seller_province FROM anuncios_materia_prima WHERE id = $1 LIMIT 1`,
+            [order.announcementId]
+          );
+          if (annRes && annRes.rows && annRes.rows.length > 0) {
+            const ar = annRes.rows[0];
+            annMatch = {
+              id: String(ar.id),
+              sellerLocation: ar.seller_location ? String(ar.seller_location) : undefined,
+              sellerMunicipality: ar.seller_municipality ? String(ar.seller_municipality) : undefined,
+              sellerProvince: ar.seller_province ? String(ar.seller_province) : undefined
+            };
+          }
+        }
         const sellerAcqNeg = fleetDataNeg.acquisitions.find(a => String(a.studentId) === String(order.sellerId));
         const sellerLoc = (annMatch && annMatch.sellerLocation) ? annMatch : (sellerAcqNeg || order.sellerName || order.sellerId);
         const distanceKm = calculateSpanishDistanceKm(buyerLoc, sellerLoc);
@@ -35431,13 +36666,6 @@ app.post('/api/raw-materials/orders/:id/negotiate', requireAuth, async (req, res
           order,
           message: 'Contraoferta enviada correctamente.'
         };
-
-        await client.query(
-          `UPDATE operaciones_idempotencia
-           SET respuesta = $1
-           WHERE clave = $2`,
-          [JSON.stringify(responseBody), key]
-        );
 
         return responseBody;
       }, key);
@@ -35593,23 +36821,10 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
     const result = await executeWithIdempotency(idemKey, async (key) => {
       return await withPostgresTransaction(async (client) => {
         // 1. ATOMIC LOCK ON ORDER IN POSTGRESQL
-        let orderRes = await client.query(
+        const orderRes = await client.query(
           `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        // If not in PostgreSQL yet, check in-memory cache and seed it into PostgreSQL before locking
-        if (orderRes.rows.length === 0) {
-          const dbForSeed = readDb();
-          const memOrder = (dbForSeed.rawMaterialOrders || []).find(o => o.id === id);
-          if (memOrder) {
-            await syncRawMaterialOrderToSupabase(memOrder, client);
-            orderRes = await client.query(
-              `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (orderRes.rows.length === 0) {
           const err: any = new Error('Solicitud no encontrada');
@@ -35645,12 +36860,13 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         const buyerId = order.studentId;
         const sellerId = order.sellerId;
 
-        // Determine buyer details
-        const dbSnapshot = readDb();
-        const buyerUser = (dbSnapshot.users || []).find(u => u.id === buyerId);
-        const buyerLevel = order.buyerLevel || buyerUser?.level || 1;
-        const buyerIsTeacher = buyerUser ? (buyerUser.role === 'teacher' || buyerUser.id === 'profesor-1') : false;
-        const buyerDisplayName = buyerIsTeacher ? 'BricoMaster Distribuciones, S.A.' : (buyerUser?.name || order.studentName);
+        // Determine buyer and seller details from PostgreSQL
+        const emptyMarketDb = { users: [] } as any;
+        const apprBuyerMeta = await resolveMarketUserRecord(emptyMarketDb, buyerId, client);
+        const apprSellerMeta = sellerId ? await resolveMarketUserRecord(emptyMarketDb, sellerId, client) : null;
+        const buyerLevel = order.buyerLevel || apprBuyerMeta?.level || 1;
+        const buyerIsTeacher = apprBuyerMeta ? (apprBuyerMeta.role === 'teacher' || apprBuyerMeta.id === 'profesor-1') : false;
+        const buyerDisplayName = buyerIsTeacher ? 'BricoMaster Distribuciones, S.A.' : (apprBuyerMeta?.name || order.studentName);
 
         const isRawMaterialOrder = ['hierro', 'metal', 'plastico', 'epoxi'].includes(order.materialType) ||
           (order.items && order.items.some(i => ['hierro', 'metal', 'plastico', 'epoxi'].includes(i.materialType)));
@@ -35658,11 +36874,8 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
 
         const deliveryDays = isL1Raw ? 0 : ((order.needsTransport && (order.quantity > 3 || (order.items && order.items.length > 1))) ? 2 : 1);
 
-        const sellerUser = (dbSnapshot.users || []).find(u => u.id === sellerId);
-        const isStudentSeller = sellerId && sellerId !== 'proveedor-materia-prima' && sellerId !== 'profesor-1' && order.sellerLevel !== 'official' && (sellerUser ? sellerUser.role !== 'teacher' : true);
+        const isStudentSeller = sellerId && sellerId !== 'proveedor-materia-prima' && sellerId !== 'profesor-1' && order.sellerLevel !== 'official' && (apprSellerMeta ? apprSellerMeta.role !== 'teacher' : true);
 
-        const apprBuyerMeta = buyerUser || await resolveMarketUserRecord(dbSnapshot, buyerId);
-        const apprSellerMeta = sellerUser || (sellerId ? await resolveMarketUserRecord(dbSnapshot, sellerId) : null);
         if (isBlockedL3ToL3Trade(
           apprBuyerMeta || { id: buyerId, level: buyerLevel },
           apprSellerMeta || { id: sellerId || '', level: order.sellerLevel }
@@ -35686,12 +36899,14 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
 
         const invMap = new Map<string, RawMaterialInventory>();
         for (const sid of studentsInvToLock) {
-          const uObj = (dbSnapshot.users || []).find(u => u.id === sid);
+          const fallbackName = sid === buyerId
+            ? buyerDisplayName
+            : (apprSellerMeta?.name || order.sellerName || 'Estudiante');
           await client.query(
             `INSERT INTO materias_primas_inventario (alumno_id, alumno_nombre, desglose_almacenes)
              VALUES ($1, $2, '{}'::jsonb)
              ON CONFLICT (alumno_id) DO NOTHING`,
-            [sid, uObj?.name || (sid === buyerId ? buyerDisplayName : (order.sellerName || 'Estudiante'))]
+            [sid, fallbackName]
           );
 
           const invRes = await client.query(
@@ -35699,7 +36914,8 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
             [sid]
           );
           if (invRes.rows.length > 0) {
-            invMap.set(sid, parseInventoryRow(invRes.rows[0]));
+            const sidNavesPg = await fetchStudentNavesFromPg(client, sid);
+            invMap.set(sid, parseInventoryRow(invRes.rows[0], sidNavesPg));
           }
         }
 
@@ -35806,19 +37022,6 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         }
         accountsToLock.sort();
 
-        // Ensure accounts exist in PostgreSQL
-        for (const aid of accountsToLock) {
-          const u = (dbSnapshot.users || []).find(usr => usr.id === aid);
-          if (u) {
-            await client.query(
-              `INSERT INTO cuentas (id, alumno, saldo, usuario, password, account_number, role, level)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-               ON CONFLICT (id) DO NOTHING`,
-              [u.id, u.name, u.balance || 0, u.username, u.password, u.accountNumber, u.role, u.level]
-            );
-          }
-        }
-
         const lockAccRes = await client.query(
           `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
           [accountsToLock]
@@ -35838,7 +37041,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         }
 
         const fleetData = await getTransportFleetForStudents(
-          dbSnapshot,
+          emptyMarketDb,
           [buyerId, isStudentSeller ? (sellerId || '') : ''],
           client
         );
@@ -35850,7 +37053,22 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         const sellerAcqApp = (isStudentSeller && sellerId)
           ? fleetData.acquisitions.find(a => String(a.studentId) === String(sellerId))
           : undefined;
-        const annMatchApp = (dbSnapshot.rawMaterialAnnouncements || []).find(a => String(a.id) === String(order.announcementId));
+        let annMatchApp: any = null;
+        if (order.announcementId) {
+          const annRes = await client.query(
+            `SELECT id, seller_location, seller_municipality, seller_province FROM anuncios_materia_prima WHERE id = $1 LIMIT 1`,
+            [order.announcementId]
+          );
+          if (annRes && annRes.rows && annRes.rows.length > 0) {
+            const ar = annRes.rows[0];
+            annMatchApp = {
+              id: String(ar.id),
+              sellerLocation: ar.seller_location ? String(ar.seller_location) : undefined,
+              sellerMunicipality: ar.seller_municipality ? String(ar.seller_municipality) : undefined,
+              sellerProvince: ar.seller_province ? String(ar.seller_province) : undefined
+            };
+          }
+        }
         const sellerLocApp = (annMatchApp && annMatchApp.sellerLocation) ? annMatchApp : (sellerAcqApp || order.sellerName || sellerId || 'Almacén Central Oficial');
         const orderDistanceKm = Number(order.distanceKm) > 0 ? Number(order.distanceKm) : calculateSpanishDistanceKm(buyerLocApp, sellerLocApp);
 
@@ -35983,8 +37201,18 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         const txTransportId = generateId('tx');
         const txMainId = generateId('tx');
 
-        if (isStudentSeller && sellerUser && order.transportMethod !== 'comprador_recogida') {
-          const resolvedSellerVeh = resolveStudentTransportVehicle(fleetData.vehicles, fleetData.employees, sellerUser.id, {
+        const sellerInfo = sellerRow
+          ? {
+              id: String(sellerRow.id),
+              name: String(sellerRow.alumno || apprSellerMeta?.name || order.sellerName || 'Vendedor'),
+              level: Number(sellerRow.level || apprSellerMeta?.level || order.sellerLevel || 1)
+            }
+          : (apprSellerMeta && sellerId
+              ? { id: apprSellerMeta.id, name: apprSellerMeta.name, level: Number(apprSellerMeta.level || order.sellerLevel || 1) }
+              : null);
+
+        if (isStudentSeller && sellerInfo && order.transportMethod !== 'comprador_recogida') {
+          const resolvedSellerVeh = resolveStudentTransportVehicle(fleetData.vehicles, fleetData.employees, sellerInfo.id, {
             allowUnassignedFallbackWithDriver: true
           });
           usedOwnVehicle = Boolean(resolvedSellerVeh.vehicle && resolvedSellerVeh.vehicleType);
@@ -36004,9 +37232,9 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
               const unitBase = roundCurrency2(baseTransportFee / Math.max(1, ownFuelAcc.trips));
               transportInvoiceOrder = {
                 id: `rmord_trans_${txTransportId}`,
-                studentId: sellerUser.id,
-                studentName: sellerUser.name,
-                buyerLevel: sellerUser.level || 1,
+                studentId: sellerInfo.id,
+                studentName: sellerInfo.name,
+                buyerLevel: sellerInfo.level || 1,
                 sellerId: 'SUMINISTROS_ESTACION_SERVICIO',
                 sellerName: 'Estación de servicio - suministro de combustible',
                 sellerLevel: 'official',
@@ -36047,7 +37275,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
                   subtotal: baseTransportFee,
                   totalCost: baseTransportFee
                 }],
-                lastTurnUserId: sellerUser.id,
+                lastTurnUserId: sellerInfo.id,
                 negotiationHistory: [{
                   id: generateId('neg'),
                   authorId: 'SUMINISTROS_ESTACION_SERVICIO',
@@ -36073,9 +37301,9 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
             if (transportExpense > 0) {
               transportInvoiceOrder = {
                 id: `rmord_trans_${txTransportId}`,
-                studentId: sellerUser.id,
-                studentName: sellerUser.name,
-                buyerLevel: sellerUser.level || 1,
+                studentId: sellerInfo.id,
+                studentName: sellerInfo.name,
+                buyerLevel: sellerInfo.level || 1,
                 sellerId: 'LOGISTICA_EXTERIOR',
                 sellerName: 'Agencia de Logística y Transportes Express S.A.',
                 sellerLevel: 'official',
@@ -36116,7 +37344,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
                   subtotal: baseTransportFee,
                   totalCost: baseTransportFee
                 }],
-                lastTurnUserId: sellerUser.id,
+                lastTurnUserId: sellerInfo.id,
                 negotiationHistory: [{
                   id: generateId('neg'),
                   authorId: 'LOGISTICA_EXTERIOR',
@@ -36164,7 +37392,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
           }
           recalculateTotalInventory(sellerInv);
           sellerInv.updatedAt = now.toISOString();
-          await syncInventoryToSupabase(sellerInv, sellerUser?.name || order.sellerName, client);
+          await syncInventoryToSupabase(sellerInv, sellerInfo?.name || order.sellerName, client);
         }
 
         // Credit to buyer inventory if isL1Raw
@@ -36172,7 +37400,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         if (isL1Raw && buyerId) {
           buyerInv = invMap.get(buyerId) || null;
           if (buyerInv) {
-            const destNaveId = (order as any).destinationNaveId || (order as any).targetNaveId || ((buyerUser as any)?.naves?.[0]?.id) || 'nave_principal';
+            const destNaveId = (order as any).destinationNaveId || (order as any).targetNaveId || (fleetData.acquisitions.find(a => String(a.studentId) === String(buyerId))?.id) || 'nave_principal';
             if (!buyerInv.naveInventories) buyerInv.naveInventories = {};
             if (!buyerInv.naveInventories[destNaveId]) {
               buyerInv.naveInventories[destNaveId] = {
@@ -36470,7 +37698,11 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         order.negotiationHistory.push({
           id: generateId('neg'),
           authorId: userId || buyerId,
-          authorName: userId ? ((dbSnapshot.users || []).find(u => u.id === userId)?.name || buyerDisplayName) : buyerDisplayName,
+          authorName: userId === buyerId
+            ? buyerDisplayName
+            : (userId === sellerId
+                ? (sellerInfo?.name || order.sellerName || buyerDisplayName)
+                : (authUser.role === 'teacher' ? 'Profesor' : buyerDisplayName)),
           timestamp: now.toISOString(),
           action: 'aceptado',
           quantity: order.quantity,
@@ -36515,7 +37747,7 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
           buyerTransfers,
           sellerTransfers
         };
-      });
+      }, key);
     });
 
     const isCallerTeacher = authUser.role === 'teacher';
@@ -36528,146 +37760,159 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
     }
 
     // 8. POST-COMMIT IN-MEMORY STATE UPDATE (PASSIVE CACHE ONLY)
-    const db = readDb();
-    if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-    const idx = db.rawMaterialOrders.findIndex(o => o.id === result.order.id);
-    if (idx !== -1) {
-      db.rawMaterialOrders[idx] = result.order;
-    } else {
-      db.rawMaterialOrders.unshift(result.order);
-    }
-
-    if (result.transportInvoiceOrder) {
-      db.rawMaterialOrders.unshift(result.transportInvoiceOrder);
-    }
-    if (result.buyerFuelInvoiceOrder) {
-      db.rawMaterialOrders.unshift(result.buyerFuelInvoiceOrder);
-    }
-
-    const memBuyer = (db.users || []).find(u => u.id === result.order.studentId);
-    if (memBuyer && result.newBuyerBal !== null && result.newBuyerBal !== undefined) {
-      memBuyer.balance = result.newBuyerBal;
-    }
-
-    const memSeller = (db.users || []).find(u => u.id === result.order.sellerId);
-    if (memSeller && result.newSellerBal !== null && result.newSellerBal !== undefined) {
-      memSeller.balance = result.newSellerBal;
-    }
-
-    if (!db.transfers) db.transfers = [];
-    db.transfers.unshift({
-      id: result.txMainId,
-      senderId: result.order.studentId,
-      senderName: result.buyerDisplayName,
-      senderAccount: memBuyer?.accountNumber,
-      receiverId: result.order.sellerId || 'proveedor-materia-prima',
-      receiverName: result.order.sellerName || 'Suministros Industriales S.A.',
-      receiverAccount: 'ES990001000988776655',
-      amount: result.order.totalAmount,
-      concept: `Compra Mercado: ${result.order.materialTitle}`,
-      timestamp: new Date().toISOString()
-    });
-
-    if (result.buyerFuelExpense > 0 && result.buyerFuelInvoiceOrder && memBuyer) {
-      db.transfers.unshift({
-        id: result.txBuyerFuelId,
-        senderId: memBuyer.id,
-        senderName: result.buyerDisplayName,
-        senderAccount: memBuyer.accountNumber || 'ES990001000988770000',
-        receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
-        receiverName: 'Estación de servicio - suministro de combustible',
-        receiverAccount: 'ES00-0000-0000-0000-GASO',
-        amount: result.buyerFuelExpense,
-        concept: result.buyerFuelConcept,
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    if (result.transportExpense > 0 && result.transportInvoiceOrder && memSeller) {
-      db.transfers.unshift({
-        id: result.txTransportId,
-        senderId: memSeller.id,
-        senderName: memSeller.name,
-        senderAccount: memSeller.accountNumber || 'ES990001000988770000',
-        receiverId: result.usedOwnVehicle ? 'SUMINISTROS_ESTACION_SERVICIO' : 'LOGISTICA_EXTERIOR',
-        receiverName: result.usedOwnVehicle ? 'Estación de servicio - suministro de combustible' : 'Agencia de Logística y Transportes Express S.A.',
-        receiverAccount: result.usedOwnVehicle ? 'ES00-0000-0000-0000-GASO' : 'ES990001000988771122',
-        amount: result.transportExpense,
-        concept: result.transportConcept,
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    // Sync in-memory inventory caches if updated
-    if (result.sellerInv && db.rawMaterialInventories) {
-      const sIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.sellerInv!.studentId);
-      if (sIdx !== -1) db.rawMaterialInventories[sIdx] = result.sellerInv;
-    }
-    if (result.buyerInv && db.rawMaterialInventories) {
-      const bIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.buyerInv!.studentId);
-      if (bIdx !== -1) db.rawMaterialInventories[bIdx] = result.buyerInv;
-    }
-
-    // Deduct stock in db.rawMaterialAnnouncements
-    if (db.rawMaterialAnnouncements) {
-      const itemsToDeductAnn: Array<{ announcementId?: string; quantity: number }> = [];
-      if (result.order.items && result.order.items.length > 0) {
-        for (const item of result.order.items) {
-          if (item.announcementId) itemsToDeductAnn.push({ announcementId: item.announcementId, quantity: item.quantity || 1 });
-        }
-      } else if (result.order.announcementId) {
-        itemsToDeductAnn.push({ announcementId: result.order.announcementId, quantity: result.order.quantity || 1 });
+    try {
+      const db = readDb();
+      if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+      const idx = db.rawMaterialOrders.findIndex(o => o.id === result.order.id);
+      const alreadyApprovedInMem = idx !== -1 && db.rawMaterialOrders[idx].status === result.order.status;
+      if (idx !== -1) {
+        db.rawMaterialOrders[idx] = result.order;
+      } else {
+        db.rawMaterialOrders.unshift(result.order);
       }
 
-      for (const annItem of itemsToDeductAnn) {
-        const ann = db.rawMaterialAnnouncements.find(a => a.id === annItem.announcementId);
-        if (ann && ann.stock !== undefined && ann.stock !== null && ann.stock !== 'ilimitado') {
-          const cur = Number(ann.stock);
-          if (!isNaN(cur)) {
-            const next = Math.max(0, cur - annItem.quantity);
-            ann.stock = next;
-            if (next <= 0) ann.active = false;
+      if (result.transportInvoiceOrder && !db.rawMaterialOrders.some(o => o.id === result.transportInvoiceOrder.id)) {
+        db.rawMaterialOrders.unshift(result.transportInvoiceOrder);
+      }
+      if (result.buyerFuelInvoiceOrder && !db.rawMaterialOrders.some(o => o.id === result.buyerFuelInvoiceOrder.id)) {
+        db.rawMaterialOrders.unshift(result.buyerFuelInvoiceOrder);
+      }
+
+      const memBuyer = (db.users || []).find(u => u.id === result.order.studentId);
+      if (memBuyer && result.newBuyerBal !== null && result.newBuyerBal !== undefined) {
+        memBuyer.balance = result.newBuyerBal;
+      }
+
+      const memSeller = (db.users || []).find(u => u.id === result.order.sellerId);
+      if (memSeller && result.newSellerBal !== null && result.newSellerBal !== undefined) {
+        memSeller.balance = result.newSellerBal;
+      }
+
+      if (!db.transfers) db.transfers = [];
+      if (result.txMainId && !db.transfers.some(t => t.id === result.txMainId || t.id === `${result.txMainId}-out`)) {
+        db.transfers.unshift({
+          id: result.txMainId,
+          senderId: result.order.studentId,
+          senderName: result.buyerDisplayName,
+          senderAccount: memBuyer?.accountNumber,
+          receiverId: result.order.sellerId || 'proveedor-materia-prima',
+          receiverName: result.order.sellerName || 'Suministros Industriales S.A.',
+          receiverAccount: 'ES990001000988776655',
+          amount: result.order.totalAmount,
+          concept: `Compra Mercado: ${result.order.materialTitle}`,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      if (result.buyerFuelExpense > 0 && result.buyerFuelInvoiceOrder && memBuyer && result.txBuyerFuelId && !db.transfers.some(t => t.id === result.txBuyerFuelId || t.id === `${result.txBuyerFuelId}-out`)) {
+        db.transfers.unshift({
+          id: result.txBuyerFuelId,
+          senderId: memBuyer.id,
+          senderName: result.buyerDisplayName,
+          senderAccount: memBuyer.accountNumber || 'ES990001000988770000',
+          receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
+          receiverName: 'Estación de servicio - suministro de combustible',
+          receiverAccount: 'ES00-0000-0000-0000-GASO',
+          amount: result.buyerFuelExpense,
+          concept: result.buyerFuelConcept,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      if (result.transportExpense > 0 && result.transportInvoiceOrder && memSeller && result.txTransportId && !db.transfers.some(t => t.id === result.txTransportId || t.id === `${result.txTransportId}-out`)) {
+        db.transfers.unshift({
+          id: result.txTransportId,
+          senderId: memSeller.id,
+          senderName: memSeller.name,
+          senderAccount: memSeller.accountNumber || 'ES990001000988770000',
+          receiverId: result.usedOwnVehicle ? 'SUMINISTROS_ESTACION_SERVICIO' : 'LOGISTICA_EXTERIOR',
+          receiverName: result.usedOwnVehicle ? 'Estación de servicio - suministro de combustible' : 'Agencia de Logística y Transportes Express S.A.',
+          receiverAccount: result.usedOwnVehicle ? 'ES00-0000-0000-0000-GASO' : 'ES990001000988771122',
+          amount: result.transportExpense,
+          concept: result.transportConcept,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Sync in-memory inventory caches if updated
+      if (result.sellerInv) {
+        if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+        const sIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.sellerInv!.studentId);
+        if (sIdx !== -1) db.rawMaterialInventories[sIdx] = result.sellerInv;
+        else db.rawMaterialInventories.push(result.sellerInv);
+      }
+      if (result.buyerInv) {
+        if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+        const bIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.buyerInv!.studentId);
+        if (bIdx !== -1) db.rawMaterialInventories[bIdx] = result.buyerInv;
+        else db.rawMaterialInventories.push(result.buyerInv);
+      }
+
+      // Deduct stock in db.rawMaterialAnnouncements (only once in local cache)
+      if (!alreadyApprovedInMem && db.rawMaterialAnnouncements) {
+        const itemsToDeductAnn: Array<{ announcementId?: string; quantity: number }> = [];
+        if (result.order.items && result.order.items.length > 0) {
+          for (const item of result.order.items) {
+            if (item.announcementId) itemsToDeductAnn.push({ announcementId: item.announcementId, quantity: item.quantity || 1 });
+          }
+        } else if (result.order.announcementId) {
+          itemsToDeductAnn.push({ announcementId: result.order.announcementId, quantity: result.order.quantity || 1 });
+        }
+
+        for (const annItem of itemsToDeductAnn) {
+          const ann = db.rawMaterialAnnouncements.find(a => a.id === annItem.announcementId);
+          if (ann && ann.stock !== undefined && ann.stock !== null && ann.stock !== 'ilimitado') {
+            const cur = Number(ann.stock);
+            if (!isNaN(cur)) {
+              const next = Math.max(0, cur - annItem.quantity);
+              ann.stock = next;
+              if (next <= 0) ann.active = false;
+            }
           }
         }
       }
-    }
 
-    await addNotificationPersist(
-      db,
-      result.order.studentId,
-      result.isL1Raw ? 'Materia prima recibida' : 'Compra formalizada',
-      result.isL1Raw
-        ? `Tu solicitud de compra para "${result.order.materialTitle}" por ${result.order.totalAmount.toFixed(2)} € ha sido aceptada por el profesor y entregada inmediatamente a tu almacén (Existencias).`
-        : `Tu solicitud de compra para "${result.order.materialTitle}" por ${result.order.totalAmount.toFixed(2)} € ha sido aceptada y formalizada.`,
-      'order_approved',
-      result.order.id,
-      undefined,
-      { id: `notif_${result.order.id}_approve_buyer`, source: 'raw-materials/orders/approve:buyer' }
-    );
-
-    if (result.order.sellerId && result.order.sellerId !== 'proveedor-materia-prima') {
       await addNotificationPersist(
         db,
-        result.order.sellerId,
-        'Venta aceptada',
-        `Se ha formalizado la venta de "${result.order.materialTitle}" a ${result.buyerDisplayName} por ${result.order.totalAmount.toFixed(2)} €.`,
+        result.order.studentId,
+        result.isL1Raw ? 'Materia prima recibida' : 'Compra formalizada',
+        result.isL1Raw
+          ? `Tu solicitud de compra para "${result.order.materialTitle}" por ${result.order.totalAmount.toFixed(2)} € ha sido aceptada por el profesor y entregada inmediatamente a tu almacén (Existencias).`
+          : `Tu solicitud de compra para "${result.order.materialTitle}" por ${result.order.totalAmount.toFixed(2)} € ha sido aceptada y formalizada.`,
         'order_approved',
         result.order.id,
         undefined,
-        { id: `notif_${result.order.id}_approve_seller`, source: 'raw-materials/orders/approve:seller' }
+        { id: `notif_${result.order.id}_approve_buyer`, source: 'raw-materials/orders/approve:buyer' }
       );
+
+      if (result.order.sellerId && result.order.sellerId !== 'proveedor-materia-prima') {
+        await addNotificationPersist(
+          db,
+          result.order.sellerId,
+          'Venta aceptada',
+          `Se ha formalizado la venta de "${result.order.materialTitle}" a ${result.buyerDisplayName} por ${result.order.totalAmount.toFixed(2)} €.`,
+          'order_approved',
+          result.order.id,
+          undefined,
+          { id: `notif_${result.order.id}_approve_seller`, source: 'raw-materials/orders/approve:seller' }
+        );
+      }
+
+      if (!alreadyApprovedInMem) {
+        db.systemLogs.unshift({
+          id: generateId('log'),
+          action: 'APROBAR_SOLICITUD_MERCADO',
+          details: `Operación aceptada entre ${result.buyerDisplayName} y ${result.order.sellerName} por "${result.order.materialTitle}" (${result.order.totalAmount.toFixed(2)} €).`,
+          timestamp: new Date().toISOString(),
+          studentId: result.order.studentId,
+          studentName: result.buyerDisplayName
+        });
+      }
+
+      writeDb(db);
+    } catch (cacheErr) {
+      console.warn('[Raw Material Order Approve Post-Commit Cache Warning]:', cacheErr);
     }
-
-    db.systemLogs.unshift({
-      id: generateId('log'),
-      action: 'APROBAR_SOLICITUD_MERCADO',
-      details: `Operación aceptada entre ${result.buyerDisplayName} y ${result.order.sellerName} por "${result.order.materialTitle}" (${result.order.totalAmount.toFixed(2)} €).`,
-      timestamp: new Date().toISOString(),
-      studentId: result.order.studentId,
-      studentName: result.buyerDisplayName
-    });
-
-    writeDb(db);
 
     const approveMessage = result.isL1Raw
       ? 'Solicitud aceptada. Las materias primas han sido entregadas inmediatamente al almacén del alumno.'
@@ -36741,7 +37986,7 @@ app.post('/api/raw-materials/orders/:id/reject', requireAuth, async (req, res) =
   if (!marketAccess) return;
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
-  const idemKey = rawIdemKey || `rm_rej_${id}`;
+  const idemKey = (typeof rawIdemKey === 'string' && rawIdemKey.trim()) ? rawIdemKey.trim() : `rm_rej_${id}_${userId}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
@@ -36769,8 +38014,7 @@ app.post('/api/raw-materials/orders/:id/reject', requireAuth, async (req, res) =
 
         // 3. USER & ROLE VALIDATION
         const effectiveUserId = userId;
-        const dbSnapshot = readDb();
-        const user = (dbSnapshot.users || []).find(u => u.id === effectiveUserId);
+        const user = await resolveMarketUserRecord({ users: [] } as any, effectiveUserId, client);
         if (!user && authUser.role !== 'teacher') {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
@@ -36837,13 +38081,6 @@ app.post('/api/raw-materials/orders/:id/reject', requireAuth, async (req, res) =
           order,
           message: 'Solicitud rechazada.'
         };
-
-        await client.query(
-          `UPDATE operaciones_idempotencia
-           SET respuesta = $1
-           WHERE clave = $2`,
-          [JSON.stringify(responseBody), key]
-        );
 
         return responseBody;
       }, key);
@@ -37060,30 +38297,44 @@ function isBlockedL3ToL3Trade(
 
 async function resolveMarketUserRecord(
   db: DatabaseSchema,
-  userId: string
+  userId: string,
+  txClient?: pg.PoolClient
 ): Promise<{ id: string; name: string; username: string; role: 'teacher' | 'student'; level: number } | null> {
   if (!userId) return null;
-  if (dbPool) {
-    try {
-      const q = await safeDbQuery(
-        'SELECT id, alumno, usuario, role, level FROM cuentas WHERE id = $1 LIMIT 1',
-        [userId]
-      );
-      if (q && q.rows && q.rows.length > 0) {
-        const r = q.rows[0];
-        const rowId = String(r.id);
-        const rowName = String(r.alumno || 'Estudiante');
-        const rowUsername = r.usuario ? String(r.usuario) : rowName.toLowerCase().replace(/[^a-z0-9]/gi, '');
-        const isT = String(r.role || '') === 'teacher' || rowId === 'profesor-1' || rowUsername.toLowerCase() === 'pupdaniel';
-        return {
-          id: rowId,
-          name: rowName,
-          username: rowUsername,
-          role: isT ? 'teacher' : 'student',
-          level: Number(r.level || 1)
-        };
-      }
-    } catch (e) {}
+  if (txClient || dbPool) {
+    const q = txClient
+      ? await txClient.query(
+          'SELECT id, alumno, usuario, role, level FROM cuentas WHERE id = $1 LIMIT 1',
+          [userId]
+        )
+      : await safeDbQuery(
+          'SELECT id, alumno, usuario, role, level FROM cuentas WHERE id = $1 LIMIT 1',
+          [userId]
+        );
+    if (q && q.rows && q.rows.length > 0) {
+      const r = q.rows[0];
+      const rowId = String(r.id);
+      const rowName = String(r.alumno || 'Estudiante');
+      const rowUsername = r.usuario ? String(r.usuario) : rowName.toLowerCase().replace(/[^a-z0-9]/gi, '');
+      const isT = String(r.role || '') === 'teacher' || rowId === 'profesor-1' || rowUsername.toLowerCase() === 'pupdaniel';
+      return {
+        id: rowId,
+        name: rowName,
+        username: rowUsername,
+        role: isT ? 'teacher' : 'student',
+        level: Number(r.level || 1)
+      };
+    }
+    if (userId === 'profesor-1') {
+      return {
+        id: 'profesor-1',
+        name: 'Profesor de Contabilidad',
+        username: 'pupdaniel',
+        role: 'teacher',
+        level: 1
+      };
+    }
+    return null;
   }
 
   const localUser = (db.users || []).find(u => u.id === userId);
@@ -37174,47 +38425,11 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
       }
 
       return await withPostgresTransaction(async (client) => {
-        // 1. IDEMPOTENCY RECORDING AND LOCK WITHIN POSTGRESQL
-        await client.query(
-          `INSERT INTO operaciones_idempotencia (clave, respuesta, fecha)
-           VALUES ($1, '{"__status":"pending"}'::jsonb, CURRENT_TIMESTAMP)
-           ON CONFLICT (clave) DO NOTHING`,
-          [key]
-        );
-
-        const existingIdem = await client.query(
-          `SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1 FOR UPDATE`,
-          [key]
-        );
-
-        if (existingIdem.rows.length > 0 && existingIdem.rows[0].respuesta) {
-          const resp = existingIdem.rows[0].respuesta;
-          if (resp && resp.__status && resp.__status !== 'pending') {
-            return {
-              status: 200,
-              body: resp
-            };
-          }
-        }
-
-        // 2. ATOMIC LOCK ON ORDER IN POSTGRESQL
-        let orderRes = await client.query(
+        // 1. ATOMIC LOCK ON ORDER IN POSTGRESQL
+        const orderRes = await client.query(
           `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        // If not in PostgreSQL yet, check in-memory cache and seed it into PostgreSQL before locking
-        if (orderRes.rows.length === 0) {
-          const dbForSeed = readDb();
-          const memOrder = (dbForSeed.rawMaterialOrders || []).find(o => o.id === id);
-          if (memOrder) {
-            await syncRawMaterialOrderToSupabase(memOrder, client);
-            orderRes = await client.query(
-              `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (orderRes.rows.length === 0) {
           const err: any = new Error('Solicitud no encontrada');
@@ -37262,7 +38477,8 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
             throw err;
           }
 
-          sellerInv = parseInventoryRow(invRes.rows[0]);
+          const sellerNavesPg = await fetchStudentNavesFromPg(client, order.sellerId);
+          sellerInv = parseInventoryRow(invRes.rows[0], sellerNavesPg);
 
           // Validate stock availability strictly against PostgreSQL locked data
           if (order.items && order.items.length > 0) {
@@ -37416,19 +38632,11 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
           [order.id, order.shippedAt]
         );
 
-        // 7. RECORD IDEMPOTENCY SUCCESS IN POSTGRESQL
         const responseBody = {
           success: true,
           order,
           message: 'Mercancía expedida correctamente. Se ha descontado de tu stock y la orden ha pasado a "En tránsito".'
         };
-
-        await client.query(
-          `UPDATE operaciones_idempotencia
-           SET respuesta = $1
-           WHERE clave = $2`,
-          [JSON.stringify(responseBody), key]
-        );
 
         return {
           status: 200,
@@ -37437,7 +38645,7 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
           sellerInv,
           itemsToDeductAnn
         };
-      });
+      }, key);
     });
 
     const shippedOrder = result?.order || result?.body?.order;
@@ -37454,53 +38662,58 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
 
     // 8. POST-COMMIT IN-MEMORY CACHE UPDATE (PASSIVE CACHE ONLY)
     if (result && result.order) {
-      const db = readDb();
-      if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-      const idx = db.rawMaterialOrders.findIndex(o => o.id === result.order.id);
-      if (idx !== -1) {
-        db.rawMaterialOrders[idx] = { ...db.rawMaterialOrders[idx], ...result.order };
-        (db.rawMaterialOrders[idx] as any).stockDeducted = true;
-      } else {
-        db.rawMaterialOrders.unshift(result.order);
-        (db.rawMaterialOrders[0] as any).stockDeducted = true;
-      }
-
-      if (result.sellerInv && result.order.sellerId) {
-        if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-        const sIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.order.sellerId);
-        if (sIdx !== -1) {
-          db.rawMaterialInventories[sIdx] = result.sellerInv;
+      try {
+        const db = readDb();
+        if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+        const idx = db.rawMaterialOrders.findIndex(o => o.id === result.order.id);
+        const alreadyShippedInMem = idx !== -1 && db.rawMaterialOrders[idx].status === result.order.status;
+        if (idx !== -1) {
+          db.rawMaterialOrders[idx] = { ...db.rawMaterialOrders[idx], ...result.order };
+          (db.rawMaterialOrders[idx] as any).stockDeducted = true;
         } else {
-          db.rawMaterialInventories.push(result.sellerInv);
+          db.rawMaterialOrders.unshift(result.order);
+          (db.rawMaterialOrders[0] as any).stockDeducted = true;
         }
-      }
 
-      if (db.rawMaterialAnnouncements && result.itemsToDeductAnn && result.itemsToDeductAnn.length > 0) {
-        for (const item of result.itemsToDeductAnn) {
-          const ann = db.rawMaterialAnnouncements.find(a => a.id === item.announcementId);
-          if (ann && ann.stock !== undefined && ann.stock !== null && ann.stock !== 'ilimitado') {
-            const curr = Number(ann.stock);
-            if (!isNaN(curr)) {
-              ann.stock = Math.max(0, curr - item.quantity);
-              if (ann.stock <= 0) ann.active = false;
-              ann.updatedAt = new Date().toISOString();
+        if (result.sellerInv && result.order.sellerId) {
+          if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+          const sIdx = db.rawMaterialInventories.findIndex(i => i.studentId === result.order.sellerId);
+          if (sIdx !== -1) {
+            db.rawMaterialInventories[sIdx] = result.sellerInv;
+          } else {
+            db.rawMaterialInventories.push(result.sellerInv);
+          }
+        }
+
+        if (!alreadyShippedInMem && db.rawMaterialAnnouncements && result.itemsToDeductAnn && result.itemsToDeductAnn.length > 0) {
+          for (const item of result.itemsToDeductAnn) {
+            const ann = db.rawMaterialAnnouncements.find(a => a.id === item.announcementId);
+            if (ann && ann.stock !== undefined && ann.stock !== null && ann.stock !== 'ilimitado') {
+              const curr = Number(ann.stock);
+              if (!isNaN(curr)) {
+                ann.stock = Math.max(0, curr - item.quantity);
+                if (ann.stock <= 0) ann.active = false;
+                ann.updatedAt = new Date().toISOString();
+              }
             }
           }
         }
+
+        await addNotificationPersist(
+          db,
+          result.order.studentId,
+          'Mercancía enviada (en tránsito)',
+          `El vendedor ${result.order.sellerName || 'Suministrador'} ha realizado la expedición de "${result.order.materialTitle}". La mercancía está en tránsito hacia tu almacén.`,
+          'order_approved',
+          result.order.id,
+          undefined,
+          { id: `notif_${result.order.id}_ship`, source: 'raw-materials/orders/ship' }
+        );
+
+        writeDb(db);
+      } catch (cacheErr) {
+        console.warn('[Raw Material Order Ship Post-Commit Cache Warning]:', cacheErr);
       }
-
-      await addNotificationPersist(
-        db,
-        result.order.studentId,
-        'Mercancía enviada (en tránsito)',
-        `El vendedor ${result.order.sellerName || 'Suministrador'} ha realizado la expedición de "${result.order.materialTitle}". La mercancía está en tránsito hacia tu almacén.`,
-        'order_approved',
-        result.order.id,
-        undefined,
-        { id: `notif_${result.order.id}_ship`, source: 'raw-materials/orders/ship' }
-      );
-
-      writeDb(db);
     }
 
     const { inventory: _ignoredShipInventory, ...baseBody } = (result?.body || {}) as any;
@@ -37653,23 +38866,10 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
     const result = await executeWithIdempotency(idempotencyKey, async (idemKey) => {
       return await withPostgresTransaction(async (client) => {
         // 1. LOCK ORDER IN POSTGRESQL (READ YOUR OWN WRITES / SOURCE OF TRUTH)
-        let orderRes = await client.query(
+        const orderRes = await client.query(
           `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
           [id]
         );
-
-        // If not in PostgreSQL yet, check in-memory cache and seed it into PostgreSQL before locking
-        if (orderRes.rows.length === 0) {
-          const dbForSeed = readDb();
-          const memOrder = (dbForSeed.rawMaterialOrders || []).find(o => o.id === id);
-          if (memOrder) {
-            await syncRawMaterialOrderToSupabase(memOrder, client);
-            orderRes = await client.query(
-              `SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE`,
-              [id]
-            );
-          }
-        }
 
         if (orderRes.rows.length === 0) {
           const err: any = new Error('Solicitud no encontrada');
@@ -37736,7 +38936,8 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
             err.statusCode = 404;
             throw err;
           }
-          lockedInvs[sId] = parseInventoryRow(invRes.rows[0]);
+          const sNavesPg = await fetchStudentNavesFromPg(client, sId);
+          lockedInvs[sId] = parseInventoryRow(invRes.rows[0], sNavesPg);
         }
 
         // 6. DEDUCT FROM SELLER IF NOT PREVIOUSLY DEDUCTED
@@ -37916,8 +39117,7 @@ app.post('/api/raw-materials/orders/:id/send-invoice', requireAuth, async (req, 
 
         // 2. AUTHORIZATION CHECK
         const effectiveUserId = userId;
-        const dbSnapshot = readDb();
-        const user = (dbSnapshot.users || []).find(u => u.id === effectiveUserId);
+        const user = await resolveMarketUserRecord({ users: [] } as any, effectiveUserId, client);
         if (!user && authUser.role !== 'teacher') {
           const err: any = new Error('Usuario no encontrado');
           err.statusCode = 404;
@@ -38136,6 +39336,11 @@ function invalidateCompanyLogoBufferCache(studentId: string, keepVersionHash?: s
   }
 }
 
+function clearAllCompanyLogoBufferCache(): void {
+  companyLogoBufferCache.clear();
+  companyLogoBufferCacheBytes = 0;
+}
+
 const PG_COMPANY_PROFILE_LIST_SQL_COLUMNS = [
   'id',
   'student_id',
@@ -38333,31 +39538,47 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
   const marketAccess = await ensureStudentMarketAccess(req, res);
   if (!marketAccess) return;
 
-  const db = readDb();
-  let profiles: CompanyProfileWithLogoHash[] = db.companyProfiles || [];
+  let profiles: CompanyProfileWithLogoHash[] = [];
+  let localDb: DatabaseSchema | null = null;
   if (dbPool) {
     try {
       const resProf = await safeDbQuery(
         `SELECT ${PG_COMPANY_PROFILE_LIST_SQL_COLUMNS} FROM perfiles_empresa ORDER BY updated_at DESC`
       );
-      if (resProf && Array.isArray(resProf.rows)) {
-        profiles = resProf.rows.map((row: any) => ({
-          id: String(row.id),
-          studentId: String(row.student_id),
-          companyName: String(row.company_name),
-          description: String(row.description || ''),
-          logoUrl: row.external_logo_url ? String(row.external_logo_url) : undefined,
-          logoVersionHash: row.logo_version_hash ? String(row.logo_version_hash) : undefined,
-          level: Number(row.level || 1),
-          updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
-        }));
+      if (!resProf || !Array.isArray(resProf.rows)) {
+        return res.status(503).json({ error: 'Error al consultar los perfiles de empresa en la base de datos.' });
       }
+      profiles = resProf.rows.map((row: any) => ({
+        id: String(row.id),
+        studentId: String(row.student_id),
+        companyName: String(row.company_name),
+        description: String(row.description || ''),
+        logoUrl: row.external_logo_url ? String(row.external_logo_url) : undefined,
+        logoVersionHash: row.logo_version_hash ? String(row.logo_version_hash) : undefined,
+        level: Number(row.level || 1),
+        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
+      }));
     } catch (e) {
-      console.warn('[Supabase Real-Time Read Warning for Company Profiles]:', e);
+      console.error('[GET /api/market/company-profiles PG Error]:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar los perfiles de empresa en la base de datos.' });
     }
+  } else {
+    localDb = readDb();
+    profiles = localDb.companyProfiles || [];
   }
 
-  const resolvedViewer = viewerId ? await resolveMarketUserRecord(db, viewerId) : null;
+  let resolvedViewer: Awaited<ReturnType<typeof resolveMarketUserRecord>> = null;
+  if (viewerId) {
+    try {
+      resolvedViewer = await resolveMarketUserRecord(
+        localDb || ({ users: [] } as unknown as DatabaseSchema),
+        viewerId
+      );
+    } catch (e) {
+      console.error('[GET /api/market/company-profiles Viewer PG Error]:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al verificar tu cuenta en la base de datos.' });
+    }
+  }
   if (authUser.role !== 'teacher' && !resolvedViewer) {
     return res.status(403).json({ error: 'Acceso denegado: no se pudo verificar tu cuenta para consultar perfiles de empresa.' });
   }
@@ -38372,11 +39593,15 @@ app.get('/api/market/company-profiles', requireAuth, async (req, res) => {
         const isT = String(row.role || '') === 'teacher' || rId === 'profesor-1' || String(row.usuario || '').toLowerCase() === 'pupdaniel';
         usersById.set(rId, { id: rId, role: isT ? 'teacher' : 'student', level: Number(row.level || 1) });
       }
-    } catch (e) {}
-  }
-  for (const u of (db.users || [])) {
-    if (!usersById.has(u.id)) {
-      usersById.set(u.id, { id: u.id, role: u.role, level: Number(u.level || 1) });
+    } catch (e) {
+      console.error('[GET /api/market/company-profiles Cuentas PG Error]:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar las cuentas para filtrar perfiles de empresa.' });
+    }
+  } else if (!dbPool && localDb) {
+    for (const u of (localDb.users || [])) {
+      if (!usersById.has(u.id)) {
+        usersById.set(u.id, { id: u.id, role: u.role, level: Number(u.level || 1) });
+      }
     }
   }
 
@@ -38486,18 +39711,6 @@ app.get('/api/market/company-profiles/:studentId/logo', async (req, res) => {
       );
       pgRow = resProf?.rows?.[0] || null;
     } catch {
-      const fallbackProfile = (readDb().companyProfiles || []).find(p => p.studentId === studentId);
-      if (
-        fallbackProfile &&
-        fallbackProfile.logoUrl &&
-        /^data:/i.test(fallbackProfile.logoUrl.trim()) &&
-        computeCompanyLogoVersionHash(fallbackProfile.logoUrl) === versionParam
-      ) {
-        const decodedFallback = getCachedOrDecodeCompanyLogo(studentId, versionParam, fallbackProfile.logoUrl);
-        if (decodedFallback) {
-          return sendCachedLogoResponse(versionParam, decodedFallback);
-        }
-      }
       return res.status(503).json({ error: 'Error temporal al consultar el logotipo de empresa en la base de datos.' });
     }
 
@@ -38690,81 +39903,186 @@ app.post('/api/market/company-profile', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'studentId es requerido' });
   }
 
-  const db = readDb();
-  const user = db.users.find(u => u.id === studentId);
-  if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
+  // Modo local (!dbPool): preservar funcionamiento compatible sin dependencias PostgreSQL
+  if (!dbPool) {
+    const db = readDb();
+    const user = (db.users || []).find(u => u.id === studentId);
+    if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
 
-  if (!db.companyProfiles) db.companyProfiles = [];
+    if (!db.companyProfiles) db.companyProfiles = [];
 
-  let profile = db.companyProfiles.find(p => p.studentId === studentId);
-  if (dbPool && (!profile || logoUrl === undefined)) {
-    try {
-      const pgRes = await safeDbQuery(
-        'SELECT id, student_id, company_name, description, logo_url, level, updated_at FROM perfiles_empresa WHERE student_id = $1 LIMIT 1',
+    let profile = db.companyProfiles.find(p => p.studentId === studentId);
+    const logoValidation = validateCompanyProfileLogoUpdate(logoUrl, profile?.logoUrl);
+    if (!logoValidation.valid) {
+      return res.status(400).json({ error: logoValidation.error });
+    }
+
+    const now = new Date().toISOString();
+    if (profile) {
+      profile.companyName = user.name;
+      profile.description = description !== undefined ? String(description) : profile.description;
+      profile.logoUrl = logoValidation.logoUrl;
+      profile.level = user.level || 1;
+      profile.updatedAt = now;
+    } else {
+      profile = {
+        id: `profile-${studentId}`,
+        studentId: user.id,
+        companyName: user.name,
+        description: description !== undefined ? String(description) : '',
+        logoUrl: logoValidation.logoUrl || '',
+        level: user.level || 1,
+        updatedAt: now
+      };
+      db.companyProfiles.push(profile);
+    }
+
+    const activeLogoHash =
+      profile.logoUrl && /^data:image\//i.test(profile.logoUrl.trim())
+        ? computeCompanyLogoVersionHash(profile.logoUrl)
+        : undefined;
+    invalidateCompanyLogoBufferCache(studentId, activeLogoHash);
+    writeDb(db);
+
+    const viewerCanonicalId = getViewerCanonicalLogoId(authUser);
+    const serializedProfile = serializeCompanyProfileForViewer(profile, viewerCanonicalId);
+    return res.json({ success: true, profile: serializedProfile, message: 'Perfil de empresa guardado correctamente.' });
+  }
+
+  // Modo PostgreSQL (dbPool activo)
+  try {
+    const savedProfile = await withPostgresTransaction(async (client) => {
+      // Bloqueo transaccional por student_id para serializar creaciones/ediciones/borrados concurrentes del mismo alumno sin bloqueo global
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('perfiles_empresa'), hashtext($1))`,
+        [studentId]
+      );
+
+      // 1. Obtener identidad y nivel desde cuentas en PostgreSQL (nunca sustituir fallo SQL con db.users)
+      const userRes = await client.query(
+        `SELECT id, alumno, usuario, role, level FROM cuentas WHERE id = $1 LIMIT 1`,
+        [studentId]
+      );
+      const pgUser = userRes?.rows?.[0];
+
+      let resolvedCompanyName = '';
+      let resolvedLevel = 1;
+
+      if (pgUser) {
+        resolvedCompanyName = String(pgUser.alumno || pgUser.usuario || '').trim();
+        resolvedLevel = Number(pgUser.level || 1);
+      } else {
+        const memUser = (readDb().users || []).find(u => u.id === studentId);
+        const isTeacherSelfOrSpecial =
+          studentId === 'profesor-1' ||
+          (authUser.role === 'teacher' && (studentId === authUser.id || (memUser && memUser.role === 'teacher')));
+
+        if (memUser && (isTeacherSelfOrSpecial || memUser.role === 'teacher')) {
+          resolvedCompanyName = String(memUser.name || memUser.username || 'Profesor de Contabilidad');
+          resolvedLevel = Number(memUser.level || 1);
+        } else if (isTeacherSelfOrSpecial) {
+          resolvedCompanyName = String(authUser.username || 'Profesor de Contabilidad');
+          resolvedLevel = 1;
+        } else if (memUser) {
+          // Compatibilidad con situaciones legítimas sin fila en cuentas cuando la consulta PG tuvo éxito sin error
+          resolvedCompanyName = String(memUser.name || memUser.username || '');
+          resolvedLevel = Number(memUser.level || 1);
+        } else {
+          const notFoundErr: any = new Error('Usuario no encontrado');
+          notFoundErr.statusCode = 404;
+          throw notFoundErr;
+        }
+      }
+
+      if (!resolvedCompanyName) {
+        resolvedCompanyName = studentId;
+      }
+
+      // 2. Bloquear y leer perfil autoritativo existente por student_id
+      const pgRes = await client.query(
+        `SELECT id, student_id, company_name, description, logo_url, level, updated_at
+         FROM perfiles_empresa
+         WHERE student_id = $1
+         FOR UPDATE`,
         [studentId]
       );
       const pgRow = pgRes?.rows?.[0];
-      if (pgRow) {
-        const pgProfile: CompanyProfile = {
-          id: String(pgRow.id),
-          studentId: String(pgRow.student_id),
-          companyName: String(pgRow.company_name),
-          description: String(pgRow.description || ''),
-          logoUrl: pgRow.logo_url ? String(pgRow.logo_url) : undefined,
-          level: Number(pgRow.level || 1),
-          updatedAt: pgRow.updated_at ? new Date(pgRow.updated_at).toISOString() : new Date().toISOString()
-        };
-        if (profile) {
-          profile.logoUrl = pgProfile.logoUrl;
-        } else {
-          profile = pgProfile;
-          db.companyProfiles.push(profile);
-        }
+      const existingPgProfile: CompanyProfile | null = pgRow
+        ? {
+            id: String(pgRow.id),
+            studentId: String(pgRow.student_id),
+            companyName: String(pgRow.company_name),
+            description: String(pgRow.description || ''),
+            logoUrl: pgRow.logo_url ? String(pgRow.logo_url) : undefined,
+            level: Number(pgRow.level || 1),
+            updatedAt: pgRow.updated_at ? new Date(pgRow.updated_at).toISOString() : new Date().toISOString()
+          }
+        : null;
+
+      // 3. Validar logotipo contra el existente en PostgreSQL
+      const logoValidation = validateCompanyProfileLogoUpdate(logoUrl, existingPgProfile?.logoUrl);
+      if (!logoValidation.valid) {
+        const valErr: any = new Error(logoValidation.error || 'Logotipo inválido');
+        valErr.statusCode = 400;
+        throw valErr;
       }
-    } catch (e) {
-      console.warn('[Company Profile Save] Warning reading existing PG profile:', e);
+
+      const now = new Date().toISOString();
+      const profileToPersist: CompanyProfile = {
+        id: existingPgProfile ? existingPgProfile.id : `profile-${studentId}`,
+        studentId,
+        companyName: resolvedCompanyName,
+        description:
+          description !== undefined
+            ? String(description)
+            : (existingPgProfile ? existingPgProfile.description : ''),
+        logoUrl: logoValidation.logoUrl !== undefined ? logoValidation.logoUrl : '',
+        level: resolvedLevel,
+        updatedAt: now
+      };
+
+      // 4. Persistir en PostgreSQL dentro de la transacción
+      await syncCompanyProfileToSupabase(profileToPersist, client);
+
+      return profileToPersist;
+    });
+
+    // Post-COMMIT: invalidar caché de logotipo y actualizar únicamente companyProfiles sobre lectura fresca de db.json
+    const activeLogoHash =
+      savedProfile.logoUrl && /^data:image\//i.test(savedProfile.logoUrl.trim())
+        ? computeCompanyLogoVersionHash(savedProfile.logoUrl)
+        : undefined;
+    invalidateCompanyLogoBufferCache(studentId, activeLogoHash);
+
+    try {
+      const freshDb = readDb();
+      if (isMinimalEmergencyDbState(freshDb, [studentId])) {
+        console.warn('[Post-commit Cache] Minimal emergency db.json state detected; skipping writeDb after saving company profile.');
+      } else {
+        if (!freshDb.companyProfiles) freshDb.companyProfiles = [];
+        const existingIdx = freshDb.companyProfiles.findIndex(
+          p => p.studentId === studentId || p.id === savedProfile.id
+        );
+        if (existingIdx >= 0) {
+          freshDb.companyProfiles[existingIdx] = { ...savedProfile };
+        } else {
+          freshDb.companyProfiles.push({ ...savedProfile });
+        }
+        writeDb(freshDb);
+      }
+    } catch (cacheErr) {
+      console.warn('[Post-commit Cache] Error updating local db.json cache after saving company profile:', cacheErr);
     }
+
+    const viewerCanonicalId = getViewerCanonicalLogoId(authUser);
+    const serializedProfile = serializeCompanyProfileForViewer(savedProfile, viewerCanonicalId);
+    return res.json({ success: true, profile: serializedProfile, message: 'Perfil de empresa guardado correctamente.' });
+  } catch (error: any) {
+    console.error('[Company Profile Save Error]:', sanitizeDbErrorMessage(error));
+    return res.status(error?.statusCode || 500).json({
+      error: error?.message || 'Error al guardar el perfil de empresa'
+    });
   }
-
-  const logoValidation = validateCompanyProfileLogoUpdate(logoUrl, profile?.logoUrl);
-  if (!logoValidation.valid) {
-    return res.status(400).json({ error: logoValidation.error });
-  }
-
-  const now = new Date().toISOString();
-
-  if (profile) {
-    profile.companyName = user.name; // Mandatory account name given by teacher
-    profile.description = description !== undefined ? String(description) : profile.description;
-    profile.logoUrl = logoValidation.logoUrl;
-    profile.level = user.level || 1;
-    profile.updatedAt = now;
-  } else {
-    profile = {
-      id: `profile-${studentId}`,
-      studentId: user.id,
-      companyName: user.name, // Mandatory account name given by teacher
-      description: description !== undefined ? String(description) : '',
-      logoUrl: logoValidation.logoUrl || '',
-      level: user.level || 1,
-      updatedAt: now
-    };
-    db.companyProfiles.push(profile);
-  }
-
-  const activeLogoHash =
-    profile.logoUrl && /^data:image\//i.test(profile.logoUrl.trim())
-      ? computeCompanyLogoVersionHash(profile.logoUrl)
-      : undefined;
-  invalidateCompanyLogoBufferCache(studentId, activeLogoHash);
-
-  await syncCompanyProfileToSupabase(profile);
-  writeDb(db);
-
-  const viewerCanonicalId = getViewerCanonicalLogoId(authUser);
-  const serializedProfile = serializeCompanyProfileForViewer(profile, viewerCanonicalId);
-
-  res.json({ success: true, profile: serializedProfile, message: 'Perfil de empresa guardado correctamente.' });
 });
 
 app.delete('/api/market/company-profile/:studentId', requireAuth, async (req, res) => {
@@ -38783,21 +40101,62 @@ app.delete('/api/market/company-profile/:studentId', requireAuth, async (req, re
 
   if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
 
-  const db = readDb();
-  if (!db.companyProfiles) db.companyProfiles = [];
+  if (!dbPool) {
+    const db = readDb();
+    if (!db.companyProfiles) db.companyProfiles = [];
 
-  const initialCount = db.companyProfiles.length;
-  db.companyProfiles = db.companyProfiles.filter(p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`);
+    const initialCount = db.companyProfiles.length;
+    db.companyProfiles = db.companyProfiles.filter(
+      p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`
+    );
 
-  invalidateCompanyLogoBufferCache(studentId);
-  await deleteCompanyProfileFromSupabase(studentId);
-  writeDb(db);
+    invalidateCompanyLogoBufferCache(studentId);
+    writeDb(db);
 
-  res.json({
-    success: true,
-    message: 'Perfil de empresa eliminado del mercado correctamente.',
-    deleted: initialCount !== db.companyProfiles.length
-  });
+    return res.json({
+      success: true,
+      message: 'Perfil de empresa eliminado del mercado correctamente.',
+      deleted: initialCount !== db.companyProfiles.length
+    });
+  }
+
+  try {
+    const deleted = await withPostgresTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('perfiles_empresa'), hashtext($1))`,
+        [studentId]
+      );
+      return await deleteCompanyProfileFromSupabase(studentId, client);
+    });
+
+    invalidateCompanyLogoBufferCache(studentId);
+
+    try {
+      const freshDb = readDb();
+      if (isMinimalEmergencyDbState(freshDb, [studentId])) {
+        console.warn('[Post-commit Cache] Minimal emergency db.json state detected; skipping writeDb after deleting company profile.');
+      } else {
+        if (!freshDb.companyProfiles) freshDb.companyProfiles = [];
+        freshDb.companyProfiles = freshDb.companyProfiles.filter(
+          p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`
+        );
+        writeDb(freshDb);
+      }
+    } catch (cacheErr) {
+      console.warn('[Post-commit Cache] Error updating local db.json cache after deleting company profile:', cacheErr);
+    }
+
+    return res.json({
+      success: true,
+      message: 'Perfil de empresa eliminado del mercado correctamente.',
+      deleted
+    });
+  } catch (error: any) {
+    console.error('[Company Profile Delete Error]:', sanitizeDbErrorMessage(error));
+    return res.status(error?.statusCode || 500).json({
+      error: error?.message || 'Error al eliminar el perfil de empresa'
+    });
+  }
 });
 
 app.delete('/api/market/company-profile', requireAuth, async (req, res) => {
@@ -38817,21 +40176,62 @@ app.delete('/api/market/company-profile', requireAuth, async (req, res) => {
 
   if (!studentId) return res.status(400).json({ error: 'studentId es requerido' });
 
-  const db = readDb();
-  if (!db.companyProfiles) db.companyProfiles = [];
+  if (!dbPool) {
+    const db = readDb();
+    if (!db.companyProfiles) db.companyProfiles = [];
 
-  const initialCount = db.companyProfiles.length;
-  db.companyProfiles = db.companyProfiles.filter(p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`);
+    const initialCount = db.companyProfiles.length;
+    db.companyProfiles = db.companyProfiles.filter(
+      p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`
+    );
 
-  invalidateCompanyLogoBufferCache(String(studentId));
-  await deleteCompanyProfileFromSupabase(String(studentId));
-  writeDb(db);
+    invalidateCompanyLogoBufferCache(String(studentId));
+    writeDb(db);
 
-  res.json({
-    success: true,
-    message: 'Perfil de empresa eliminado del mercado correctamente.',
-    deleted: initialCount !== db.companyProfiles.length
-  });
+    return res.json({
+      success: true,
+      message: 'Perfil de empresa eliminado del mercado correctamente.',
+      deleted: initialCount !== db.companyProfiles.length
+    });
+  }
+
+  try {
+    const deleted = await withPostgresTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('perfiles_empresa'), hashtext($1))`,
+        [String(studentId)]
+      );
+      return await deleteCompanyProfileFromSupabase(String(studentId), client);
+    });
+
+    invalidateCompanyLogoBufferCache(String(studentId));
+
+    try {
+      const freshDb = readDb();
+      if (isMinimalEmergencyDbState(freshDb, [String(studentId)])) {
+        console.warn('[Post-commit Cache] Minimal emergency db.json state detected; skipping writeDb after deleting company profile.');
+      } else {
+        if (!freshDb.companyProfiles) freshDb.companyProfiles = [];
+        freshDb.companyProfiles = freshDb.companyProfiles.filter(
+          p => p.studentId !== studentId && p.id !== studentId && p.id !== `profile-${studentId}`
+        );
+        writeDb(freshDb);
+      }
+    } catch (cacheErr) {
+      console.warn('[Post-commit Cache] Error updating local db.json cache after deleting company profile:', cacheErr);
+    }
+
+    return res.json({
+      success: true,
+      message: 'Perfil de empresa eliminado del mercado correctamente.',
+      deleted
+    });
+  } catch (error: any) {
+    console.error('[Company Profile Delete Error]:', sanitizeDbErrorMessage(error));
+    return res.status(error?.statusCode || 500).json({
+      error: error?.message || 'Error al eliminar el perfil de empresa'
+    });
+  }
 });
 
 // Contact Partner Endpoint (When clicking "Contactar" in Company Profile)
@@ -38851,6 +40251,72 @@ app.post('/api/market/contact-partner', requireAuth, async (req, res) => {
   if (!marketAccess) return;
 
   if (!userId || !partnerId) return res.status(400).json({ error: 'userId y partnerId son requeridos' });
+
+  if (dbPool) {
+    try {
+      const pgUserLookupContext = { users: [] } as unknown as DatabaseSchema;
+      const requester = await resolveMarketUserRecord(pgUserLookupContext, String(userId));
+      const partner = await resolveMarketUserRecord(pgUserLookupContext, String(partnerId));
+      if (!requester || !partner) {
+        return res.status(404).json({ error: 'Usuario o empresa no encontrada.' });
+      }
+
+      const contactCheck = canContactMarketUsers(requester, partner);
+      if (!contactCheck.allowed) {
+        return res.status(403).json({
+          error: contactCheck.reason || 'No está permitido contactar con esta empresa según las reglas del mercado.'
+        });
+      }
+
+      const mapContactRow = (row: any): MarketContact => ({
+        id: String(row.id),
+        userId: String(row.user_id),
+        contactId: String(row.contact_id),
+        createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()
+      });
+
+      const selectExistingContact = async () => safeDbQuery(
+        `SELECT id, user_id, contact_id, created_at
+         FROM contactos_mercado
+         WHERE user_id = $1 AND contact_id = $2
+         LIMIT 1`,
+        [userId, partnerId]
+      );
+
+      let contact: MarketContact | null = null;
+      const existingRes = await selectExistingContact();
+      if (existingRes?.rows && existingRes.rows.length > 0) {
+        contact = mapContactRow(existingRes.rows[0]);
+      } else {
+        const candidateId = generateId('contact');
+        const candidateCreatedAt = new Date().toISOString();
+        const insertRes = await safeDbQuery(
+          `INSERT INTO contactos_mercado (id, user_id, contact_id, created_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (user_id, contact_id) DO NOTHING
+           RETURNING id, user_id, contact_id, created_at`,
+          [candidateId, userId, partnerId, candidateCreatedAt]
+        );
+        if (insertRes?.rows && insertRes.rows.length > 0) {
+          contact = mapContactRow(insertRes.rows[0]);
+        } else {
+          const raceRes = await selectExistingContact();
+          if (raceRes?.rows && raceRes.rows.length > 0) {
+            contact = mapContactRow(raceRes.rows[0]);
+          }
+        }
+      }
+
+      if (!contact) {
+        return res.status(503).json({ error: 'No se pudo recuperar el contacto comercial persistido en la base de datos.' });
+      }
+
+      return res.json({ success: true, contact, message: 'Empresa añadida a tus contactos de mensajería.' });
+    } catch (dbErr) {
+      console.error('[Contact Partner] Error en PostgreSQL:', sanitizeDbErrorMessage(dbErr));
+      return res.status(503).json({ error: 'No se pudo registrar el contacto comercial en la base de datos.' });
+    }
+  }
 
   const db = readDb();
   if (!db.marketContacts) db.marketContacts = [];
@@ -38875,14 +40341,6 @@ app.post('/api/market/contact-partner', requireAuth, async (req, res) => {
     contactId: partnerId,
     createdAt: new Date().toISOString()
   };
-
-  if (dbPool) {
-    try {
-      await syncMarketContactToSupabase(contact);
-    } catch (dbErr) {
-      return res.status(500).json({ error: 'No se pudo registrar el contacto comercial en la base de datos.' });
-    }
-  }
 
   if (!existing) {
     db.marketContacts.push(contact);
@@ -39012,6 +40470,55 @@ app.get('/api/students-list', requireAuth, async (req, res) => {
   res.json({ success: true, students });
 });
 
+// Inventory Stock Transfer Helpers
+function isWarehouseAcquisitionLike(a: any): boolean {
+  const pType = String(a?.propertyType || a?.type || a?.inmueble_tipo || '').toLowerCase();
+  const title = String(a?.propertyTitle || a?.title || a?.inmueble_titulo || '').toLowerCase();
+  return (
+    ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial', 'warehouse'].includes(pType) ||
+    pType.includes('nave') ||
+    pType.includes('industrial') ||
+    pType.includes('almacen') ||
+    pType.includes('almacén') ||
+    title.includes('nave') ||
+    title.includes('almacen') ||
+    title.includes('almacén')
+  );
+}
+
+async function fetchStudentNavesFromPg(
+  runner: { query: (sql: string, params?: any[]) => Promise<any> } | ((sql: string, params?: any[]) => Promise<any>),
+  studentId: string
+): Promise<PropertyAcquisition[]> {
+  if (!studentId) return [];
+  const res = typeof runner === 'function'
+    ? await runner(
+        `SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion, superficie_m2
+         FROM adquisiciones
+         WHERE alumno_id = $1`,
+        [studentId]
+      )
+    : await runner.query(
+        `SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion, superficie_m2
+         FROM adquisiciones
+         WHERE alumno_id = $1`,
+        [studentId]
+      );
+  return ((res && res.rows) || [])
+    .map((r: any) => ({
+      id: String(r.id),
+      studentId: String(r.alumno_id),
+      propertyId: String(r.inmueble_id || ''),
+      propertyType: String(r.inmueble_tipo || '') as any,
+      type: String(r.inmueble_tipo || '') as any,
+      propertyTitle: String(r.inmueble_titulo || ''),
+      title: String(r.inmueble_titulo || ''),
+      location: r.ubicacion ? String(r.ubicacion) : '',
+      surfaceM2: Number(r.superficie_m2 || 0)
+    } as any))
+    .filter(isWarehouseAcquisitionLike);
+}
+
 // Inventory Stock Transfer Endpoint
 function parseInventoryRow(row: any, preloadedNaves?: PropertyAcquisition[]): RawMaterialInventory {
   let starRods = row.varillas_punta_estrella !== undefined && row.varillas_punta_estrella !== null ? Number(row.varillas_punta_estrella) : Number(row.varillas_hierro_punta || 0);
@@ -39038,13 +40545,11 @@ function parseInventoryRow(row: any, preloadedNaves?: PropertyAcquisition[]): Ra
   }
 
   const sid = String(row.alumno_id);
-  const studentNaves = preloadedNaves || ((readDb().acquisitions || []).filter(a =>
-    String(a.studentId) === sid &&
-    (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial', 'warehouse'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-     (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
-  ));
+  const studentNaves = preloadedNaves !== undefined
+    ? preloadedNaves
+    : (dbPool
+        ? []
+        : ((readDb().acquisitions || []).filter(a => String(a.studentId) === sid && isWarehouseAcquisitionLike(a))));
   const primaryNaveId = studentNaves.length > 0 ? String(studentNaves[0].id) : 'default_nave';
 
   if (primaryNaveId !== 'default_nave' && naveInventories['default_nave']) {
@@ -39167,31 +40672,27 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       }
 
       return await withPostgresTransaction(async (client) => {
-        const db = readDb();
-        let sender = db.users.find(u => u.id === senderId);
-        let recipient = db.users.find(u => u.id === recipientId);
-
-        if (!sender || !recipient) {
-          const accUsersRes = await client.query(
-            `SELECT id, alumno, saldo, usuario, password, account_number, role, level
-             FROM cuentas
-             WHERE id = ANY($1)`,
-            [[senderId, recipientId]]
-          );
-          for (const row of accUsersRes.rows) {
-            const mappedUser: any = {
-              id: String(row.id),
-              username: row.usuario ? String(row.usuario) : String(row.alumno || '').toLowerCase().replace(/[^a-z0-9]/gi, ''),
-              password: row.password ? String(row.password) : '123',
-              role: row.role ? String(row.role) : 'student',
-              name: String(row.alumno || 'Estudiante'),
-              accountNumber: row.account_number ? String(row.account_number) : generateIBAN(),
-              balance: Number(row.saldo || 0),
-              level: Number(row.level || 1)
-            };
-            if (mappedUser.id === senderId && !sender) sender = mappedUser;
-            if (mappedUser.id === recipientId && !recipient) recipient = mappedUser;
-          }
+        let sender: any = null;
+        let recipient: any = null;
+        const accUsersRes = await client.query(
+          `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+           FROM cuentas
+           WHERE id = ANY($1)`,
+          [[senderId, recipientId]]
+        );
+        for (const row of accUsersRes.rows) {
+          const mappedUser: any = {
+            id: String(row.id),
+            username: row.usuario ? String(row.usuario) : String(row.alumno || '').toLowerCase().replace(/[^a-z0-9]/gi, ''),
+            password: row.password ? String(row.password) : '123',
+            role: row.role ? String(row.role) : 'student',
+            name: String(row.alumno || 'Estudiante'),
+            accountNumber: row.account_number ? String(row.account_number) : generateIBAN(),
+            balance: Number(row.saldo || 0),
+            level: Number(row.level || 1)
+          };
+          if (mappedUser.id === senderId) sender = mappedUser;
+          if (mappedUser.id === recipientId) recipient = mappedUser;
         }
 
         if (!sender || !recipient) {
@@ -39199,12 +40700,6 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           err.statusCode = 404;
           throw err;
         }
-
-        const isWarehouseAcq = (a: any) =>
-          ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('almacen');
 
         const mapPgAcq = (row: any) => ({
           id: String(row.id),
@@ -39215,12 +40710,8 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           location: String(row.ubicacion || '')
         });
 
-        // Find sender warehouses (local + PG fallback)
-        const senderNavesLocal = (db.acquisitions || []).filter(a => String(a.studentId) === String(senderId) && isWarehouseAcq(a));
-        const recipientNavesLocal = (db.acquisitions || []).filter(a => String(a.studentId) === String(recipientId) && isWarehouseAcq(a));
-
-        let senderNaves: any[] = [...senderNavesLocal];
-        let recipientNaves: any[] = [...recipientNavesLocal];
+        const senderNaves: any[] = [];
+        const recipientNaves: any[] = [];
 
         const pgAcqRes = await client.query(
           `SELECT id, inmueble_id, inmueble_titulo, inmueble_tipo, alumno_id, ubicacion
@@ -39231,7 +40722,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         if (pgAcqRes && pgAcqRes.rows) {
           for (const row of pgAcqRes.rows) {
             const mapped = mapPgAcq(row);
-            if (!isWarehouseAcq(mapped)) continue;
+            if (!isWarehouseAcquisitionLike(mapped)) continue;
             if (mapped.studentId === String(senderId) && !senderNaves.some(n => String(n.id) === mapped.id)) {
               senderNaves.push(mapped);
             }
@@ -39250,33 +40741,17 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         const selectedSenderNave = senderNaves.find(n => String(n.id) === String(fromNaveId)) || senderNaves[0];
         const targetSenderNaveId = selectedSenderNave ? selectedSenderNave.id : (fromNaveId || 'default_nave');
 
-        // Verify forklift in sender warehouse
+        // Verify forklift in sender warehouse (PostgreSQL authoritative)
         if (selectedSenderNave) {
           const senderTargetNaveIdStr = String(selectedSenderNave.id || selectedSenderNave.propertyId);
-          const hasForkliftLocal = (db.purchasedVehicles || []).some(v =>
-            String(v.studentId) === String(senderId) &&
-            v.vehicleType === 'carretilla_elevadora' &&
-            (
-              String(v.assignedPropertyId) === senderTargetNaveIdStr ||
-              (senderNaves.length === 1 && (v.assignedWarehouseIndex !== undefined && v.assignedWarehouseIndex !== null))
-            )
+          const fRes = await client.query(
+            `SELECT id FROM vehiculos_comprados 
+             WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
+               propiedad_asignada_id = $2 OR ($3 = 1 AND almacen_asignado_index IS NOT NULL)
+             ) LIMIT 1`,
+            [senderId, senderTargetNaveIdStr, senderNaves.length]
           );
-
-          let hasForkliftDb = false;
-          try {
-            const fRes = await client.query(
-              `SELECT id FROM vehiculos_comprados 
-               WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
-                 propiedad_asignada_id = $2 OR ($3 = 1 AND almacen_asignado_index IS NOT NULL)
-               ) LIMIT 1`,
-              [senderId, senderTargetNaveIdStr, senderNaves.length]
-            );
-            hasForkliftDb = fRes.rows.length > 0;
-          } catch (e) {
-            // fallback
-          }
-
-          if (!hasForkliftLocal && !hasForkliftDb) {
+          if (fRes.rows.length === 0) {
             const naveName = selectedSenderNave.propertyTitle || selectedSenderNave.title || 'Almacén de origen';
             const err: any = new Error(`Operación rechazada: No tienes asignada ninguna carretilla elevadora contrapesada a tu almacén de origen "${naveName}". Para poder expedir y cargar existencias desde esta ubicación, debes disponer de una carretilla elevadora asignada.`);
             err.statusCode = 400;
@@ -39295,30 +40770,14 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
 
         if (selectedRecipientNave) {
           const recipientTargetNaveIdStr = String(selectedRecipientNave.id || selectedRecipientNave.propertyId);
-          const hasForkliftLocal = (db.purchasedVehicles || []).some(v =>
-            String(v.studentId) === String(recipientId) &&
-            v.vehicleType === 'carretilla_elevadora' &&
-            (
-              String(v.assignedPropertyId) === recipientTargetNaveIdStr ||
-              (recipientNaves.length === 1 && (v.assignedWarehouseIndex !== undefined && v.assignedWarehouseIndex !== null))
-            )
+          const fRes = await client.query(
+            `SELECT id FROM vehiculos_comprados 
+             WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
+               propiedad_asignada_id = $2 OR ($3 = 1 AND almacen_asignado_index IS NOT NULL)
+             ) LIMIT 1`,
+            [recipientId, recipientTargetNaveIdStr, recipientNaves.length]
           );
-
-          let hasForkliftDb = false;
-          try {
-            const fRes = await client.query(
-              `SELECT id FROM vehiculos_comprados 
-               WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
-                 propiedad_asignada_id = $2 OR ($3 = 1 AND almacen_asignado_index IS NOT NULL)
-               ) LIMIT 1`,
-              [recipientId, recipientTargetNaveIdStr, recipientNaves.length]
-            );
-            hasForkliftDb = fRes.rows.length > 0;
-          } catch (e) {
-            // fallback
-          }
-
-          if (!hasForkliftLocal && !hasForkliftDb) {
+          if (fRes.rows.length === 0) {
             const naveName = selectedRecipientNave.propertyTitle || selectedRecipientNave.title || 'Almacén';
             const err: any = new Error(`Operación rechazada: El alumno destinatario (${recipient.name || 'Destinatario'}) no tiene asignada ninguna carretilla elevadora contrapesada al inmueble de destino "${naveName}". Para poder recibir existencias en esa ubicación, debe disponer de una carretilla elevadora asignada a ese inmueble.`);
             err.statusCode = 400;
@@ -39341,7 +40800,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         let fuelVehicleLabel = 'Camión';
         let totalWeightKg = 0;
         const isKgItemTransfer = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
-        const transferFleetData = await getTransportFleetForStudents(db, [senderId], client);
+        const transferFleetData = await getTransportFleetForStudents({ users: [] } as any, [senderId], client);
 
         if (transportMethod === 'propio') {
           const resolvedSenderVeh = resolveStudentTransportVehicle(transferFleetData.vehicles, transferFleetData.employees, senderId, {
@@ -39417,7 +40876,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
             err.statusCode = 404;
             throw err;
           }
-          invMap.set(sid, parseInventoryRow(invRes.rows[0]));
+          invMap.set(sid, parseInventoryRow(invRes.rows[0], sid === senderId ? senderNaves : recipientNaves));
         }
 
         const senderInv = invMap.get(senderId)!;
@@ -39428,13 +40887,6 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         const expense = transportMethod === 'propio' ? fuelExpense : transportFee;
 
         if (expense > 0) {
-          await client.query(
-            `INSERT INTO cuentas (id, alumno, saldo, usuario, password, account_number, role, level)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO NOTHING`,
-            [sender.id, sender.name, sender.balance || 0, sender.username, sender.password, sender.accountNumber, sender.role, sender.level]
-          );
-
           const accRes = await client.query(
             `SELECT id, alumno, saldo, account_number FROM cuentas WHERE id = $1 FOR UPDATE`,
             [senderId]
@@ -39746,9 +41198,8 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         let fuelInvoiceOrder: RawMaterialOrder | null = null;
 
         if (transportMethod === 'exterior' && transportFee > 0 && transMovId) {
-          const recipientAcqs = (db.acquisitions || []).filter(a => String(a.studentId) === String(recipient.id));
-          const recipientProp = recipientAcqs[0];
-          const recipientAddress = recipientProp 
+          const recipientProp = selectedRecipientNave || recipientNaves[0];
+          const recipientAddress = recipientProp
             ? (recipientProp.location || recipientProp.propertyTitle || 'Almacén principal del destinatario')
             : 'Polígono Industrial San Fernando, Av. de la Industria 14, San Fernando de Henares (Madrid)';
 
@@ -39897,6 +41348,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           ? `Envío directo de ${qty} de ${itemLabel} completado con éxito a ${recipient.name}. Transporte realizado con tu ${fuelVehicleLabel.toLowerCase()} y conductor asignado en plantilla${tripsSuccessDetail}. Se ha abonado un gasto de suministro de combustible de ${fuelExpense.toFixed(2)} € (IVA incluido) por el trayecto de ${distanceKm} km.`
           : `Envío directo de ${qty} de ${itemLabel} completado con éxito a ${recipient.name}. Se han cargado ${transportFee.toFixed(2)} € (${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA 21%) por el servicio exterior de transporte.`;
 
+        const transferNotifSeed = fuelMovId || transMovId || transportInvoiceOrder?.id || fuelInvoiceOrder?.id || generateId('stx');
         return {
           success: true,
           message: transferSuccessMessage,
@@ -39911,6 +41363,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           extIvaAmount,
           fuelMovId,
           transMovId,
+          transferNotifSeed,
           distanceKm,
           itemLabel,
           qty,
@@ -39925,93 +41378,105 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       }, key);
     });
 
-    // POST-COMMIT CACHE REFRESH (PostgreSQL -> cache)
-    const db = readDb();
-    const sender = db.users?.find(u => u.id === senderId);
-    if (sender) {
-      sender.balance = result.newBalance;
-    }
+    // POST-COMMIT CACHE REFRESH (PostgreSQL -> cache, protected against local disk failures)
+    try {
+      const db = readDb();
+      const sender = db.users?.find(u => u.id === senderId);
+      if (sender) {
+        sender.balance = result.newBalance;
+      }
 
-    if (!db.transfers) db.transfers = [];
-    const nowIso = new Date().toISOString();
-    if (result.fuelMovId && result.fuelExpense > 0) {
-      const tripsInfo = result.fuelTripsCount > 1 ? ` (${result.fuelTripsCount} viajes)` : '';
-      const vLabel = result.fuelVehicleLabel || 'Camión';
-      db.transfers.unshift({
-        id: result.fuelMovId,
-        senderId: senderId,
-        senderName: sender?.name || senderId,
-        senderAccount: sender?.accountNumber || '',
-        receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
-        receiverName: 'Estación de servicio - suministro de combustible',
-        receiverAccount: 'ES00-0000-0000-0000-GASO',
-        amount: result.fuelExpense,
-        concept: `Gasto de Suministro - Combustible/Gasolina ${vLabel}${tripsInfo} (${result.distanceKm} km a ${result.recipientId})`,
-        timestamp: nowIso
-      });
-    } else if (result.transMovId && result.transportFee > 0) {
-      const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
-      const transferPallets = isKgItem ? (qty / 1000) : (qty / 10000);
-      const chargedPallets = Math.max(1, Math.ceil(transferPallets));
-      db.transfers.unshift({
-        id: result.transMovId,
-        senderId: senderId,
-        senderName: sender?.name || senderId,
-        senderAccount: sender?.accountNumber || '',
-        receiverId: 'LOGISTICA_EXTERIOR',
-        receiverName: 'Servicio exterior de transporte',
-        receiverAccount: 'ES00-0000-0000-0000-LOGI',
-        amount: result.transportFee,
-        concept: `Servicio exterior de transporte - Envío de existencias a ${result.recipientId} (${chargedPallets} pal. × ${result.distanceKm} km: Base ${result.extBaseAmount.toFixed(2)} € + IVA 21% ${result.extIvaAmount.toFixed(2)} €)`,
-        timestamp: nowIso
-      });
-    }
-
-    if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-    const idxSender = db.rawMaterialInventories.findIndex(i => i.studentId === senderId);
-    if (idxSender >= 0) db.rawMaterialInventories[idxSender] = result.updatedInventory;
-    else db.rawMaterialInventories.push(result.updatedInventory);
-
-    const idxRecipient = db.rawMaterialInventories.findIndex(i => i.studentId === recipientId);
-    if (idxRecipient >= 0) db.rawMaterialInventories[idxRecipient] = result.recipientInventory;
-    else db.rawMaterialInventories.push(result.recipientInventory);
-
-    if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-    if (result.transportInvoiceOrder) db.rawMaterialOrders.unshift(result.transportInvoiceOrder);
-    if (result.fuelInvoiceOrder) db.rawMaterialOrders.unshift(result.fuelInvoiceOrder);
-
-    const recipient = db.users?.find(u => u.id === recipientId);
-    const stockTxSeed = result.fuelMovId || result.transMovId || result.transportInvoiceOrder?.id || result.fuelInvoiceOrder?.id;
-    await Promise.all([
-      addNotificationPersist(
-        db,
-        recipientId,
-        'Envío de existencias recibido',
-        `Has recibido ${result.qty} unidades de "${result.itemLabel}" enviadas por ${sender?.name || senderId} (${result.transportMethod === 'propio' ? 'Transporte propio del remitente' : 'Servicio exterior de transporte'}).`,
-        'order_approved',
-        undefined,
-        undefined,
-        {
-          ...(stockTxSeed ? { id: `notif_${stockTxSeed}_stock_recipient` } : {}),
-          source: 'inventory/transfer-stock:recipient'
+      if (!db.transfers) db.transfers = [];
+      const nowIso = new Date().toISOString();
+      if (result.fuelMovId && result.fuelExpense > 0) {
+        if (!db.transfers.some(t => t.id === result.fuelMovId)) {
+          const tripsInfo = result.fuelTripsCount > 1 ? ` (${result.fuelTripsCount} viajes)` : '';
+          const vLabel = result.fuelVehicleLabel || 'Camión';
+          db.transfers.unshift({
+            id: result.fuelMovId,
+            senderId: senderId,
+            senderName: sender?.name || senderId,
+            senderAccount: sender?.accountNumber || '',
+            receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
+            receiverName: 'Estación de servicio - suministro de combustible',
+            receiverAccount: 'ES00-0000-0000-0000-GASO',
+            amount: result.fuelExpense,
+            concept: `Gasto de Suministro - Combustible/Gasolina ${vLabel}${tripsInfo} (${result.distanceKm} km a ${result.recipientId})`,
+            timestamp: nowIso
+          });
         }
-      ),
-      addNotificationPersist(
-        db,
-        senderId,
-        'Envío de existencias realizado',
-        `Has enviado ${result.qty} unidades de "${result.itemLabel}" a ${recipient?.name || recipientId} correctamente.`,
-        'order_approved',
-        undefined,
-        undefined,
-        {
-          ...(stockTxSeed ? { id: `notif_${stockTxSeed}_stock_sender` } : {}),
-          source: 'inventory/transfer-stock:sender'
+      } else if (result.transMovId && result.transportFee > 0) {
+        if (!db.transfers.some(t => t.id === result.transMovId)) {
+          const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
+          const transferPallets = isKgItem ? (qty / 1000) : (qty / 10000);
+          const chargedPallets = Math.max(1, Math.ceil(transferPallets));
+          db.transfers.unshift({
+            id: result.transMovId,
+            senderId: senderId,
+            senderName: sender?.name || senderId,
+            senderAccount: sender?.accountNumber || '',
+            receiverId: 'LOGISTICA_EXTERIOR',
+            receiverName: 'Servicio exterior de transporte',
+            receiverAccount: 'ES00-0000-0000-0000-LOGI',
+            amount: result.transportFee,
+            concept: `Servicio exterior de transporte - Envío de existencias a ${result.recipientId} (${chargedPallets} pal. × ${result.distanceKm} km: Base ${result.extBaseAmount.toFixed(2)} € + IVA 21% ${result.extIvaAmount.toFixed(2)} €)`,
+            timestamp: nowIso
+          });
         }
-      )
-    ]);
+      }
 
-    writeDb(db);
+      if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+      const idxSender = db.rawMaterialInventories.findIndex(i => i.studentId === senderId);
+      if (idxSender >= 0) db.rawMaterialInventories[idxSender] = result.updatedInventory;
+      else db.rawMaterialInventories.push(result.updatedInventory);
+
+      const idxRecipient = db.rawMaterialInventories.findIndex(i => i.studentId === recipientId);
+      if (idxRecipient >= 0) db.rawMaterialInventories[idxRecipient] = result.recipientInventory;
+      else db.rawMaterialInventories.push(result.recipientInventory);
+
+      if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+      if (result.transportInvoiceOrder && !db.rawMaterialOrders.some(o => o.id === result.transportInvoiceOrder.id)) {
+        db.rawMaterialOrders.unshift(result.transportInvoiceOrder);
+      }
+      if (result.fuelInvoiceOrder && !db.rawMaterialOrders.some(o => o.id === result.fuelInvoiceOrder.id)) {
+        db.rawMaterialOrders.unshift(result.fuelInvoiceOrder);
+      }
+
+      const recipient = db.users?.find(u => u.id === recipientId);
+      const stockTxSeed = result.transferNotifSeed || result.fuelMovId || result.transMovId || result.transportInvoiceOrder?.id || result.fuelInvoiceOrder?.id;
+      await Promise.all([
+        addNotificationPersist(
+          db,
+          recipientId,
+          'Envío de existencias recibido',
+          `Has recibido ${result.qty} unidades de "${result.itemLabel}" enviadas por ${sender?.name || senderId} (${result.transportMethod === 'propio' ? 'Transporte propio del remitente' : 'Servicio exterior de transporte'}).`,
+          'order_approved',
+          undefined,
+          undefined,
+          {
+            ...(stockTxSeed ? { id: `notif_${stockTxSeed}_stock_recipient` } : {}),
+            source: 'inventory/transfer-stock:recipient'
+          }
+        ),
+        addNotificationPersist(
+          db,
+          senderId,
+          'Envío de existencias realizado',
+          `Has enviado ${result.qty} unidades de "${result.itemLabel}" a ${recipient?.name || recipientId} correctamente.`,
+          'order_approved',
+          undefined,
+          undefined,
+          {
+            ...(stockTxSeed ? { id: `notif_${stockTxSeed}_stock_sender` } : {}),
+            source: 'inventory/transfer-stock:sender'
+          }
+        )
+      ]);
+
+      writeDb(db);
+    } catch (cacheErr) {
+      console.warn('[Inventory Transfer Stock Post-Commit Cache Warning]:', cacheErr);
+    }
 
     return res.json({
       success: true,
@@ -40063,47 +41528,49 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
       }
 
       return await withPostgresTransaction(async (client) => {
-        const db = readDb();
-        const student = db.users.find(u => u.id === studentId);
+        let student: any = null;
+        const accUserRes = await client.query(
+          `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+           FROM cuentas WHERE id = $1 LIMIT 1`,
+          [studentId]
+        );
+        if (accUserRes.rows && accUserRes.rows.length > 0) {
+          const row = accUserRes.rows[0];
+          student = {
+            id: String(row.id),
+            username: row.usuario ? String(row.usuario) : String(row.alumno || '').toLowerCase().replace(/[^a-z0-9]/gi, ''),
+            password: row.password ? String(row.password) : '123',
+            role: row.role ? String(row.role) : 'student',
+            name: String(row.alumno || 'Estudiante'),
+            accountNumber: row.account_number ? String(row.account_number) : generateIBAN(),
+            balance: Number(row.saldo || 0),
+            level: Number(row.level || 1)
+          };
+        }
         if (!student) {
           const err: any = new Error('Usuario no encontrado.');
           err.statusCode = 404;
           throw err;
         }
 
-        const studentNaves = (db.acquisitions || []).filter(a =>
-          String(a.studentId) === String(studentId) &&
-          (['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-           (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-           (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-           (a.propertyTitle || a.title || '').toLowerCase().includes('almacen'))
+        const acqRes = await client.query(
+          `SELECT id, inmueble_id, inmueble_titulo, inmueble_tipo, alumno_id, superficie_m2, ubicacion
+           FROM adquisiciones
+           WHERE alumno_id = $1`,
+          [studentId]
         );
-
-        let dbStudentAcqs: any[] = [];
-        try {
-          const acqRes = await client.query(
-            `SELECT id, inmueble_id, inmueble_titulo, inmueble_tipo, alumno_id, superficie_m2, ubicacion
-             FROM adquisiciones
-             WHERE alumno_id = $1`,
-            [studentId]
-          );
-          dbStudentAcqs = (acqRes.rows || []).map(r => ({
+        const allStudentNaves = ((acqRes && acqRes.rows) || [])
+          .map(r => ({
             id: r.id,
             propertyId: r.inmueble_id,
             propertyTitle: r.inmueble_titulo,
+            title: r.inmueble_titulo,
             propertyType: r.inmueble_tipo,
             studentId: r.alumno_id,
             surfaceM2: Number(r.superficie_m2),
             location: r.ubicacion
-          }));
-        } catch (e) {}
-
-        const allStudentNaves = [...studentNaves, ...dbStudentAcqs].filter(a =>
-          ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-          (a.propertyTitle || a.title || '').toLowerCase().includes('almacen')
-        );
+          }))
+          .filter(isWarehouseAcquisitionLike);
 
         const matchNave = (targetId: string) => {
           const tid = String(targetId).trim();
@@ -40131,32 +41598,15 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
         const toNaveTargetIdStr = String(toNave.id || toNaveIdStr);
         const toNavePropertyIdStr = String(toNave.propertyId || '');
 
-        const hasForkliftLocal = (db.purchasedVehicles || []).some(v =>
-          String(v.studentId) === String(studentId) &&
-          v.vehicleType === 'carretilla_elevadora' &&
-          (
-            String(v.assignedPropertyId) === toNaveTargetIdStr ||
-            (toNavePropertyIdStr && String(v.assignedPropertyId) === toNavePropertyIdStr) ||
-            (allStudentNaves.length === 1 && (v.assignedWarehouseIndex !== undefined && v.assignedWarehouseIndex !== null))
-          )
+        const fRes = await client.query(
+          `SELECT id FROM vehiculos_comprados 
+           WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
+             propiedad_asignada_id = $2 OR ($3 != '' AND propiedad_asignada_id = $3) OR ($4 = 1 AND almacen_asignado_index IS NOT NULL)
+           ) LIMIT 1`,
+          [studentId, toNaveTargetIdStr, toNavePropertyIdStr, allStudentNaves.length]
         );
-
-        let hasForkliftDb = false;
-        try {
-          const fRes = await client.query(
-            `SELECT id FROM vehiculos_comprados 
-             WHERE alumno_id = $1 AND vehiculo_tipo = 'carretilla_elevadora' AND (
-               propiedad_asignada_id = $2 OR ($3 != '' AND propiedad_asignada_id = $3) OR ($4 = 1 AND almacen_asignado_index IS NOT NULL)
-             ) LIMIT 1`,
-            [studentId, toNaveTargetIdStr, toNavePropertyIdStr, allStudentNaves.length]
-          );
-          hasForkliftDb = fRes.rows.length > 0;
-        } catch (e) {
-          // fallback
-        }
-
-        if (!hasForkliftLocal && !hasForkliftDb) {
-          const naveName = toNave ? (toNave.propertyTitle || toNave.title || 'Almacén de destino') : 'Almacén de destino';
+        if (fRes.rows.length === 0) {
+          const naveName = toNave ? (toNave.propertyTitle || 'Almacén de destino') : 'Almacén de destino';
           const err: any = new Error(`Operación rechazada: El almacén de destino "${naveName}" no tiene asignada ninguna carretilla elevadora contrapesada. Para poder recibir existencias en un traslado entre almacenes propios, la nave de destino debe disponer de una carretilla elevadora asignada.`);
           err.statusCode = 400;
           throw err;
@@ -40177,7 +41627,7 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
         // Calculate weight / pallets
         const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
         const totalWeightKg = isKgItem ? qty : roundCurrency2(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG);
-        const naveFleetData = await getTransportFleetForStudents(db, [studentId], client);
+        const naveFleetData = await getTransportFleetForStudents({ users: [] } as any, [studentId], client);
 
         if (transportMethod === 'propio') {
           const resolvedVeh = resolveStudentTransportVehicle(naveFleetData.vehicles, naveFleetData.employees, studentId, {
@@ -40238,7 +41688,7 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
           throw err;
         }
 
-        const inv = parseInventoryRow(invRes.rows[0]);
+        const inv = parseInventoryRow(invRes.rows[0], allStudentNaves as any);
 
         // 2. FINANCIAL DEDUCTION (IF ANY)
         let newStudentBalance = student.balance;
@@ -40246,13 +41696,6 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
         let movId = '';
 
         if (expense > 0) {
-          await client.query(
-            `INSERT INTO cuentas (id, alumno, saldo, usuario, password, account_number, role, level)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO NOTHING`,
-            [student.id, student.name, student.balance || 0, student.username, student.password, student.accountNumber, student.role, student.level]
-          );
-
           const accRes = await client.query(
             `SELECT id, alumno, saldo, account_number FROM cuentas WHERE id = $1 FOR UPDATE`,
             [studentId]
@@ -40637,61 +42080,67 @@ app.post('/api/inventory/transfer-nave-stock', requireAuth, async (req, res) => 
       }, key);
     });
 
-    // POST-COMMIT CACHE REFRESH (PostgreSQL -> cache)
-    const db = readDb();
-    const student = db.users?.find(u => u.id === studentId);
-    if (student) {
-      student.balance = result.newBalance;
-    }
-
-    if (!db.transfers) db.transfers = [];
-    const nowIso = new Date().toISOString();
-    if (result.movId) {
-      if (result.transportMethod === 'propio') {
-        const tripsInfo = result.fuelTripsCount > 1 ? ` (${result.fuelTripsCount} viajes)` : '';
-        const vLabel = result.fuelVehicleLabel || 'Camión';
-        db.transfers.unshift({
-          id: result.movId,
-          senderId: studentId,
-          senderName: student?.name || studentId,
-          senderAccount: student?.accountNumber || '',
-          receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
-          receiverName: 'Estación de servicio - suministro de combustible',
-          receiverAccount: 'ES00-0000-0000-0000-GASO',
-          amount: result.fuelExpense,
-          concept: `Gasto de suministro - Combustible/gasolina ${vLabel}${tripsInfo} (${result.distanceKm} km entre almacenes)`,
-          timestamp: nowIso
-        });
-      } else if (result.transportMethod === 'exterior') {
-        const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
-        const transferPallets = isKgItem ? (qty / 1000) : (qty / 10000);
-        const chargedPallets = Math.max(1, Math.ceil(transferPallets));
-        db.transfers.unshift({
-          id: result.movId,
-          senderId: studentId,
-          senderName: student?.name || studentId,
-          senderAccount: student?.accountNumber || '',
-          receiverId: 'LOGISTICA_EXTERIOR',
-          receiverName: 'Servicio exterior de transporte',
-          receiverAccount: 'ES00-0000-0000-0000-LOGI',
-          amount: result.transportFee,
-          concept: `Servicio exterior de transporte - traslado de existencias entre naves (${chargedPallets} pal. × ${result.distanceKm} km a 0,95 €/pal-km, mín. 15 €)`,
-          timestamp: nowIso
-        });
+    // POST-COMMIT CACHE REFRESH (PostgreSQL -> cache, protected against local disk failures)
+    try {
+      const db = readDb();
+      const student = db.users?.find(u => u.id === studentId);
+      if (student) {
+        student.balance = result.newBalance;
       }
+
+      if (!db.transfers) db.transfers = [];
+      const nowIso = new Date().toISOString();
+      if (result.movId && !db.transfers.some(t => t.id === result.movId)) {
+        if (result.transportMethod === 'propio') {
+          const tripsInfo = result.fuelTripsCount > 1 ? ` (${result.fuelTripsCount} viajes)` : '';
+          const vLabel = result.fuelVehicleLabel || 'Camión';
+          db.transfers.unshift({
+            id: result.movId,
+            senderId: studentId,
+            senderName: student?.name || studentId,
+            senderAccount: student?.accountNumber || '',
+            receiverId: 'SUMINISTROS_ESTACION_SERVICIO',
+            receiverName: 'Estación de servicio - suministro de combustible',
+            receiverAccount: 'ES00-0000-0000-0000-GASO',
+            amount: result.fuelExpense,
+            concept: `Gasto de suministro - Combustible/gasolina ${vLabel}${tripsInfo} (${result.distanceKm} km entre almacenes)`,
+            timestamp: nowIso
+          });
+        } else if (result.transportMethod === 'exterior') {
+          const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
+          const transferPallets = isKgItem ? (qty / 1000) : (qty / 10000);
+          const chargedPallets = Math.max(1, Math.ceil(transferPallets));
+          db.transfers.unshift({
+            id: result.movId,
+            senderId: studentId,
+            senderName: student?.name || studentId,
+            senderAccount: student?.accountNumber || '',
+            receiverId: 'LOGISTICA_EXTERIOR',
+            receiverName: 'Servicio exterior de transporte',
+            receiverAccount: 'ES00-0000-0000-0000-LOGI',
+            amount: result.transportFee,
+            concept: `Servicio exterior de transporte - traslado de existencias entre naves (${chargedPallets} pal. × ${result.distanceKm} km a 0,95 €/pal-km, mín. 15 €)`,
+            timestamp: nowIso
+          });
+        }
+      }
+
+      if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+      const idxInv = db.rawMaterialInventories.findIndex(i => i.studentId === studentId);
+      if (idxInv >= 0) db.rawMaterialInventories[idxInv] = result.updatedInventory;
+      else db.rawMaterialInventories.push(result.updatedInventory);
+
+      if (result.invoiceOrder) {
+        if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+        if (!db.rawMaterialOrders.some(o => o.id === result.invoiceOrder.id)) {
+          db.rawMaterialOrders.unshift(result.invoiceOrder);
+        }
+      }
+
+      writeDb(db);
+    } catch (cacheErr) {
+      console.warn('[Inventory Transfer Nave Stock Post-Commit Cache Warning]:', cacheErr);
     }
-
-    if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-    const idxInv = db.rawMaterialInventories.findIndex(i => i.studentId === studentId);
-    if (idxInv >= 0) db.rawMaterialInventories[idxInv] = result.updatedInventory;
-    else db.rawMaterialInventories.push(result.updatedInventory);
-
-    if (result.invoiceOrder) {
-      if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-      db.rawMaterialOrders.unshift(result.invoiceOrder);
-    }
-
-    writeDb(db);
 
     return res.json({
       success: true,
@@ -40729,9 +42178,6 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
     3: 'Nivel 3 (Distribuidor Minorista)',
     teacher: 'Profesor (Evaluador/Suministrador)'
   };
-
-  const db = readDb();
-  if (!db.marketContacts) db.marketContacts = [];
 
   if (dbPool) {
     try {
@@ -40775,13 +42221,12 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
       }
 
       if (!seenIds.has('profesor-1')) {
-        const fallbackTeacher = (db.users || []).find(u => u.id === 'profesor-1' || u.role === 'teacher');
         usersList.push({
-          id: fallbackTeacher?.id || 'profesor-1',
-          name: fallbackTeacher?.name || 'Profesor de Contabilidad',
-          username: fallbackTeacher?.username || 'pupdaniel',
+          id: 'profesor-1',
+          name: 'Profesor de Contabilidad',
+          username: 'pupdaniel',
           role: 'teacher',
-          level: fallbackTeacher?.level || 1
+          level: 1
         });
       }
 
@@ -40826,10 +42271,7 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
       // For students: if the teacher has bought from them or there is any interaction, ensure profesor-1 is accessible
       if (currentUser.role === 'student' || currentUser.level === 3) {
         const hasTeacherOrderPg = Boolean(teacherOrdersRes && teacherOrdersRes.rows && teacherOrdersRes.rows.length > 0);
-        const hasTeacherOrderLocal = (db.rawMaterialOrders || []).some(o =>
-          o.sellerId === currentUser.id && (o.studentId === 'profesor-1' || o.paymentMethod === 'pagare' || Boolean(o.promissoryNoteNumber))
-        );
-        if (hasTeacherOrderPg || hasTeacherOrderLocal) {
+        if (hasTeacherOrderPg) {
           contactedPartnerIds.add('profesor-1');
         }
       }
@@ -40896,6 +42338,9 @@ app.get('/api/market/trading-partners', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'Error consultando socios comerciales en la base de datos.' });
     }
   }
+
+  const db = readDb();
+  if (!db.marketContacts) db.marketContacts = [];
 
   const currentUser = db.users.find(u => u.id === userId);
   if (!currentUser) return res.status(404).json({ error: 'Usuario no encontrado' });
@@ -41234,9 +42679,16 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
   }
 
   {
-    const dbForContactCheck = readDb();
-    const viewerUser = await resolveMarketUserRecord(dbForContactCheck, userId);
-    const partnerUser = await resolveMarketUserRecord(dbForContactCheck, partnerId);
+    const dbForContactCheck = dbPool ? ({ users: [] } as unknown as DatabaseSchema) : readDb();
+    let viewerUser: Awaited<ReturnType<typeof resolveMarketUserRecord>> = null;
+    let partnerUser: Awaited<ReturnType<typeof resolveMarketUserRecord>> = null;
+    try {
+      viewerUser = await resolveMarketUserRecord(dbForContactCheck, userId);
+      partnerUser = await resolveMarketUserRecord(dbForContactCheck, partnerId);
+    } catch (dbErr) {
+      console.error('[Market Messages] Error verifying participants in PostgreSQL:', sanitizeDbErrorMessage(dbErr));
+      return res.status(503).json({ error: 'No se pudieron verificar los participantes de la conversación en la base de datos.' });
+    }
     if (!viewerUser || !partnerUser) {
       return res.status(404).json({ error: 'Usuario o interlocutor no encontrado.' });
     }
@@ -41258,9 +42710,12 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
          ORDER BY timestamp ASC`,
         [userId, partnerId]
       );
+      if (!qRes || !Array.isArray(qRes.rows)) {
+        return res.status(503).json({ error: 'No se pudieron recuperar los mensajes desde la base de datos.' });
+      }
 
       let hasUnreadIncoming = false;
-      const msgs: MarketMessage[] = (qRes?.rows || []).map((row: any) => {
+      const msgs: MarketMessage[] = qRes.rows.map((row: any) => {
         let parsedData: any = undefined;
         if (row.invoice_data) {
           try {
@@ -41300,48 +42755,10 @@ app.get('/api/market/messages', requireAuth, async (req, res) => {
         );
       }
 
-      // Sync local cache with authoritative PG rows using a fresh readDb() snapshot post-query
-      try {
-        const freshDb = readDb();
-        if (!freshDb.users) freshDb.users = [];
-        if (!freshDb.marketMessages) freshDb.marketMessages = [];
-
-        const hasParticipants = freshDb.users.some(u => u.id === userId || u.id === partnerId);
-        if (!hasParticipants && freshDb.users.length <= 1 && userId !== 'profesor-1' && partnerId !== 'profesor-1') {
-          console.warn('[Market Messages Post-Query db.json Sync Warning]: readDb() devolvió un estado mínimo sin participantes; se omite writeDb.');
-        } else {
-          let cacheModified = false;
-          for (const mappedMsg of msgs) {
-            const existingIdx = freshDb.marketMessages.findIndex(m => m.id === mappedMsg.id);
-            if (existingIdx >= 0) {
-              const existingMsg = freshDb.marketMessages[existingIdx];
-              const mergedMsg = { ...existingMsg, ...mappedMsg };
-              if (
-                existingMsg.read !== mergedMsg.read ||
-                existingMsg.content !== mergedMsg.content ||
-                JSON.stringify(existingMsg.invoiceData ?? null) !== JSON.stringify(mergedMsg.invoiceData ?? null) ||
-                JSON.stringify(existingMsg.promissoryNoteData ?? null) !== JSON.stringify(mergedMsg.promissoryNoteData ?? null)
-              ) {
-                freshDb.marketMessages[existingIdx] = mergedMsg;
-                cacheModified = true;
-              }
-            } else {
-              freshDb.marketMessages.push(mappedMsg);
-              cacheModified = true;
-            }
-          }
-          if (cacheModified) {
-            writeDb(freshDb);
-          }
-        }
-      } catch (localSyncErr) {
-        console.warn('[Market Messages Post-Query db.json Sync Warning]:', localSyncErr);
-      }
-
       msgs.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
       return res.json({ messages: msgs });
     } catch (dbErr) {
-      console.error('[Market Messages] Error fetching PostgreSQL messages:', dbErr);
+      console.error('[Market Messages] Error fetching PostgreSQL messages:', sanitizeDbErrorMessage(dbErr));
       return res.status(500).json({ error: 'No se pudieron recuperar los mensajes desde la base de datos.' });
     }
   }
@@ -41434,7 +42851,6 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
         .digest('hex')
     : '';
 
-  const db = readDb();
   let sender: any = undefined;
   let recipient: any = undefined;
 
@@ -41464,17 +42880,26 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'Error consultando los usuarios en la base de datos.' });
     }
 
-    if (!sender && senderId === 'profesor-1') {
-      sender = (db.users || []).find(u => u.id === 'profesor-1' || u.role === 'teacher') || {
-        id: 'profesor-1', name: 'Profesor de Contabilidad', username: 'pupdaniel', role: 'teacher', level: 1
-      };
-    }
-    if (!recipient && recipientId === 'profesor-1') {
-      recipient = (db.users || []).find(u => u.id === 'profesor-1' || u.role === 'teacher') || {
-        id: 'profesor-1', name: 'Profesor de Contabilidad', username: 'pupdaniel', role: 'teacher', level: 1
-      };
+    if ((!sender && senderId === 'profesor-1') || (!recipient && recipientId === 'profesor-1')) {
+      let localUsers: any[] = [];
+      try {
+        localUsers = readDb().users || [];
+      } catch {
+        localUsers = [];
+      }
+      if (!sender && senderId === 'profesor-1') {
+        sender = localUsers.find(u => u.id === 'profesor-1' || u.role === 'teacher') || {
+          id: 'profesor-1', name: 'Profesor de Contabilidad', username: 'pupdaniel', role: 'teacher', level: 1
+        };
+      }
+      if (!recipient && recipientId === 'profesor-1') {
+        recipient = localUsers.find(u => u.id === 'profesor-1' || u.role === 'teacher') || {
+          id: 'profesor-1', name: 'Profesor de Contabilidad', username: 'pupdaniel', role: 'teacher', level: 1
+        };
+      }
     }
   } else {
+    const db = readDb();
     sender = (db.users || []).find(u => u.id === senderId);
     recipient = (db.users || []).find(u => u.id === recipientId);
   }
@@ -41575,10 +43000,15 @@ app.post('/api/market/messages', requireAuth, async (req, res) => {
     createdNewMessage = true;
   }
 
-  if (!db.marketMessages) db.marketMessages = [];
-  if (!db.marketMessages.some(m => m.id === finalMsg.id)) {
-    db.marketMessages.push(finalMsg);
-    writeDb(db);
+  try {
+    const postDb = readDb();
+    if (!postDb.marketMessages) postDb.marketMessages = [];
+    if (!postDb.marketMessages.some(m => m.id === finalMsg.id)) {
+      postDb.marketMessages.push(finalMsg);
+      writeDb(postDb);
+    }
+  } catch (cacheErr) {
+    console.warn('[POST /api/market/messages post-commit cache warning]:', cacheErr);
   }
 
   if (createdNewMessage) {
@@ -41644,6 +43074,20 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
   const senderId = authUser.role === 'teacher' ? (requestedSenderId || authUser.id || 'profesor-1') : authUser.id;
   const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
 
+  const rawIdemHeader = req.headers['x-idempotency-key'];
+  const rawIdemBody = req.body?.idempotencyKey;
+  const rawIdemCandidate = rawIdemHeader !== undefined ? rawIdemHeader : rawIdemBody;
+  let clientIdemKey = '';
+  if (rawIdemCandidate !== undefined && rawIdemCandidate !== null && String(rawIdemCandidate).trim() !== '') {
+    if (typeof rawIdemCandidate !== 'string' || /[\r\n\u0000-\u001F\u007F]/.test(rawIdemCandidate)) {
+      return res.status(400).json({ error: 'Clave de idempotencia inválida.' });
+    }
+    clientIdemKey = rawIdemCandidate.trim();
+    if (clientIdemKey.length > 200) {
+      return res.status(400).json({ error: 'La clave de idempotencia no puede superar los 200 caracteres.' });
+    }
+  }
+
   const marketAccess = await ensureStudentMarketAccess(req, res);
   if (!marketAccess) return;
 
@@ -41660,27 +43104,6 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     }
     customTeacherSellerName = check.value;
   }
-
-  const db = readDb();
-  let sender: any = await resolveMarketUserRecord(db, String(senderId));
-  let recipient: any = await resolveMarketUserRecord(db, String(recipientId));
-
-  if (!sender || !recipient) {
-    return res.status(404).json({ error: 'Usuario o empresa no encontrada.' });
-  }
-
-  const contactCheck = canContactMarketUsers(sender, recipient);
-  if (!contactCheck.allowed) {
-    return res.status(403).json({
-      error: contactCheck.reason || 'No está permitido contactar ni emitir facturas por mensajería con este usuario.'
-    });
-  }
-
-  // Solo el profesor puede personalizar libremente el nombre comercial por factura;
-  // para alumnos se fuerza siempre su razón social oficial (ignorando cualquier valor enviado).
-  const effectiveSellerName = (authUser.role === 'teacher' && customTeacherSellerName)
-    ? customTeacherSellerName
-    : sender.name;
 
   // Validar modalidad de pago, plazo (si aplica) e IBAN introducido manualmente por el emisor
   const ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS = ['contado_transferencia', 'plazo_transferencia', 'plazo_pagare'] as const;
@@ -41743,18 +43166,6 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     validatedSellerIban = normalizedManualIban;
   }
 
-  if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-  if (!db.marketMessages) db.marketMessages = [];
-
-  const now = new Date();
-  const computedPaymentDueDate: string | null =
-    validatedPaymentTermDays !== null
-      ? new Date(now.getTime() + validatedPaymentTermDays * 24 * 60 * 60 * 1000).toISOString()
-      : null;
-  const year = now.getFullYear();
-  const randomNum = Math.floor(1000 + Math.random() * 9000);
-  const invoiceNum = `FACT-${year}-${randomNum}`;
-
   let items: Array<{ title: string; quantity: number; unitPrice: number; subtotal: number }> = [];
   if (Array.isArray(rawItems) && rawItems.length > 0) {
     items = rawItems.map(i => {
@@ -41787,39 +43198,52 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
   const vatAmount = Math.round((taxableBase * 0.21) * 100) / 100;
   const totalAmount = Math.round((taxableBase + vatAmount + insuranceFee) * 100) / 100;
 
-  let linkedOrder: any = null;
+  // Idempotency ONLY activates when the client supplies X-Idempotency-Key / idempotencyKey
+  // so legitimate repeated manual invoices without a key are never blocked.
+  const effectiveIdemKey = clientIdemKey ? `manual_invoice:${authUser.id}:${clientIdemKey}` : undefined;
+  const requestFingerprint = effectiveIdemKey
+    ? crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            senderId,
+            recipientId,
+            customTeacherSellerName,
+            concept: concept || null,
+            items,
+            discountAmount,
+            transportCost,
+            insuranceFee,
+            orderId: orderId || null,
+            effectivePaymentMethod,
+            validatedPaymentTermDays,
+            validatedSellerIban
+          }),
+          'utf8'
+        )
+        .digest('hex')
+    : '';
 
-  if (orderId) {
-    linkedOrder = db.rawMaterialOrders.find(o => o.id === orderId);
-    if (!linkedOrder && dbPool) {
-      try {
-        const pgOrd = await safeDbQuery('SELECT * FROM materias_primas_pedidos WHERE id = $1', [orderId]);
-        if (pgOrd && pgOrd.rows && pgOrd.rows.length > 0) {
-          linkedOrder = parseRawMaterialOrderRow(pgOrd.rows[0]);
-          if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
-          db.rawMaterialOrders.push(linkedOrder);
-        }
-      } catch (e) {
-        console.error('[send-manual-invoice] PG query error:', e);
-      }
-    }
+  const buildOrderAndInvoicePayload = (
+    sender: { id: string; name: string; username: string; role: 'teacher' | 'student'; level: number },
+    recipient: { id: string; name: string; username: string; role: 'teacher' | 'student'; level: number },
+    existingOrder: any | null
+  ) => {
+    const effectiveSellerName = (authUser.role === 'teacher' && customTeacherSellerName)
+      ? customTeacherSellerName
+      : sender.name;
+
+    const now = new Date();
+    const computedPaymentDueDate: string | null =
+      validatedPaymentTermDays !== null
+        ? new Date(now.getTime() + validatedPaymentTermDays * 24 * 60 * 60 * 1000).toISOString()
+        : null;
+    const year = now.getFullYear();
+    const randomNum = Math.floor(1000 + Math.random() * 9000);
+    const invoiceNum = `FACT-${year}-${randomNum}`;
+
+    let linkedOrder: any = existingOrder;
     if (linkedOrder) {
-      const isOrderSeller = linkedOrder.sellerId === senderId;
-      const isOrderBuyerMatch = linkedOrder.studentId === recipientId;
-      if (authUser.role !== 'teacher' && (!isOrderSeller || !isOrderBuyerMatch)) {
-        return res.status(403).json({
-          error: 'Acceso denegado: solo el vendedor del pedido vinculado puede emitir o modificar su factura.'
-        });
-      }
-      if (!linkedOrder.invoicedAt && dbPool) {
-        try {
-          const pgRes = await safeDbQuery('SELECT invoiced_at, invoice_number FROM materias_primas_pedidos WHERE id = $1', [linkedOrder.id]);
-          if (pgRes && pgRes.rows && pgRes.rows.length > 0) {
-            if (pgRes.rows[0].invoiced_at) linkedOrder.invoicedAt = new Date(pgRes.rows[0].invoiced_at).toISOString();
-            if (pgRes.rows[0].invoice_number) linkedOrder.invoiceNumber = String(pgRes.rows[0].invoice_number);
-          }
-        } catch (e) {}
-      }
       const finalInvoiceNum = linkedOrder.invoiceNumber || invoiceNum;
       const finalInvoicedAt = linkedOrder.invoicedAt || now.toISOString();
 
@@ -41859,159 +43283,350 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         subtotal: i.subtotal,
         totalCost: i.subtotal
       }));
-      await syncRawMaterialOrderToSupabase(linkedOrder).catch(e => console.error(e));
+    } else {
+      const totalQuantity = items.reduce((acc, i) => acc + i.quantity, 0);
+      const emissionDate = now.toISOString();
+      linkedOrder = {
+        id: generateId('ord'),
+        studentId: recipientId,
+        studentName: recipient.name,
+        sellerId: senderId,
+        sellerName: effectiveSellerName,
+        sellerLevel: sender.level || 1,
+        buyerLevel: recipient.level || 1,
+        announcementId: 'manual_invoice',
+        materialType: 'hierro',
+        materialTitle: concept || items[0]?.title || 'Factura comercial',
+        quantity: totalQuantity,
+        unitWeightKg: 1,
+        totalKg: totalQuantity,
+        basePrice: taxableBase,
+        ivaAmount: vatAmount,
+        needsTransport: Boolean(transportCost > 0),
+        unitPrice: items[0]?.unitPrice || 0,
+        items: items.map(i => ({
+          announcementId: 'manual_item',
+          materialTitle: i.title,
+          title: i.title,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          subtotal: i.subtotal,
+          totalCost: i.subtotal
+        })),
+        subtotalAmount: itemsSubtotal,
+        discountPercentage: 0,
+        discountAmount,
+        transportCost,
+        insuranceFee,
+        vatRate,
+        vatAmount,
+        totalAmount,
+        status: 'facturado',
+        invoiceNumber: invoiceNum,
+        invoicedAt: emissionDate,
+        requestedAt: emissionDate,
+        deliveryAddress: 'Dirección comercial registrada',
+        note: concept || 'Factura emitida manualmente por chat de mensajería',
+        paymentMethod: effectivePaymentMethod,
+        paymentTermDays: validatedPaymentTermDays,
+        paymentDueDate: computedPaymentDueDate,
+        sellerIban: validatedSellerIban,
+        isDirectMessageInvoice: true,
+        isChatInvoice: true,
+        source: 'chat'
+      };
     }
-  }
 
-  if (!linkedOrder) {
-    // Create new order record for custom manual invoice
-    const totalQuantity = items.reduce((acc, i) => acc + i.quantity, 0);
-    const emissionDate = now.toISOString();
-    linkedOrder = {
-      id: generateId('ord'),
-      studentId: recipientId,
-      studentName: recipient.name,
-      sellerId: senderId,
-      sellerName: effectiveSellerName,
-      sellerLevel: sender.level || 1,
-      buyerLevel: recipient.level || 1,
-      announcementId: 'manual_invoice',
-      materialType: 'hierro',
-      materialTitle: concept || items[0]?.title || 'Factura comercial',
-      quantity: totalQuantity,
-      unitWeightKg: 1,
-      totalKg: totalQuantity,
-      basePrice: taxableBase,
-      ivaAmount: vatAmount,
-      needsTransport: Boolean(transportCost > 0),
-      unitPrice: items[0]?.unitPrice || 0,
-      items: items.map(i => ({
-        announcementId: 'manual_item',
-        materialTitle: i.title,
-        title: i.title,
-        quantity: i.quantity,
-        unitPrice: i.unitPrice,
-        subtotal: i.subtotal,
-        totalCost: i.subtotal
-      })),
-      subtotalAmount: itemsSubtotal,
-      discountPercentage: 0,
-      discountAmount,
-      transportCost,
-      insuranceFee,
-      vatRate,
-      vatAmount,
-      totalAmount,
-      status: 'facturado',
-      invoiceNumber: invoiceNum,
-      invoicedAt: emissionDate,
-      requestedAt: emissionDate,
-      deliveryAddress: 'Dirección comercial registrada',
-      note: concept || 'Factura emitida manualmente por chat de mensajería',
-      paymentMethod: effectivePaymentMethod,
-      paymentTermDays: validatedPaymentTermDays,
-      paymentDueDate: computedPaymentDueDate,
-      sellerIban: validatedSellerIban,
-      isDirectMessageInvoice: true,
-      isChatInvoice: true,
-      source: 'chat'
+    const finalOrderInvoicedAt = linkedOrder.invoicedAt || now.toISOString();
+    const finalOrderInvoiceNum = linkedOrder.invoiceNumber || invoiceNum;
+    const msgContent = `📄 FACTURA EMITIDA: ${finalOrderInvoiceNum} - ${items[0]?.title || 'Productos/Servicios'} (${totalAmount.toFixed(2)} € IVA incl.)`;
+
+    const msg: MarketMessage = {
+      id: generateId('msg'),
+      chatId: [senderId, recipientId].sort().join('_'),
+      senderId,
+      senderName: effectiveSellerName,
+      recipientId,
+      recipientName: recipient.name,
+      content: msgContent,
+      timestamp: now.toISOString(),
+      read: false,
+      type: 'invoice',
+      invoiceData: {
+        id: linkedOrder.id,
+        orderId: linkedOrder.id,
+        invoiceNumber: finalOrderInvoiceNum,
+        concept: concept || items[0]?.title || 'Factura comercial',
+        items: items.map(i => ({
+          announcementId: 'manual_item',
+          materialTitle: i.title,
+          title: i.title,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          subtotal: i.subtotal,
+          totalCost: i.subtotal
+        })),
+        itemsSubtotal,
+        taxableBase,
+        discountAmount,
+        transportCost,
+        insuranceFee,
+        vatRate,
+        vatAmount,
+        totalAmount,
+        issuedAt: finalOrderInvoicedAt,
+        sellerId: senderId,
+        sellerName: effectiveSellerName,
+        sellerLevel: sender.level || 1,
+        buyerId: recipientId,
+        buyerName: recipient.name,
+        buyerLevel: recipient.level || 1,
+        deliveryAddress: 'Dirección comercial registrada',
+        paymentMethod: effectivePaymentMethod,
+        paymentTermDays: validatedPaymentTermDays,
+        paymentDueDate: computedPaymentDueDate,
+        sellerIban: validatedSellerIban,
+        status: 'facturado'
+      }
     };
-    db.rawMaterialOrders.unshift(linkedOrder);
-    await syncRawMaterialOrderToSupabase(linkedOrder).catch(e => console.error(e));
-  }
 
-  const finalOrderInvoicedAt = linkedOrder.invoicedAt || now.toISOString();
-  const finalOrderInvoiceNum = linkedOrder.invoiceNumber || invoiceNum;
+    const notif = buildAppNotification(
+      recipientId,
+      'Nueva factura recibida en chat',
+      `${effectiveSellerName} te ha enviado la factura oficial ${finalOrderInvoiceNum} por un importe total de ${totalAmount.toFixed(2)} € en mensajería directa.`,
+      'order_approved',
+      linkedOrder.id,
+      undefined,
+      `notif_${msg.id}_chat_invoice`
+    );
 
-  const msgContent = `📄 FACTURA EMITIDA: ${finalOrderInvoiceNum} - ${items[0]?.title || 'Productos/Servicios'} (${totalAmount.toFixed(2)} € IVA incl.)`;
-
-  const msg: MarketMessage = {
-    id: generateId('msg'),
-    chatId: [senderId, recipientId].sort().join('_'),
-    senderId,
-    senderName: effectiveSellerName,
-    recipientId,
-    recipientName: recipient.name,
-    content: msgContent,
-    timestamp: now.toISOString(),
-    read: false,
-    type: 'invoice',
-    invoiceData: {
-      id: linkedOrder.id,
-      orderId: linkedOrder.id,
-      invoiceNumber: finalOrderInvoiceNum,
-      concept: concept || items[0]?.title || 'Factura comercial',
-      items: items.map(i => ({
-        announcementId: 'manual_item',
-        materialTitle: i.title,
-        title: i.title,
-        quantity: i.quantity,
-        unitPrice: i.unitPrice,
-        subtotal: i.subtotal,
-        totalCost: i.subtotal
-      })),
-      itemsSubtotal,
-      taxableBase,
-      discountAmount,
-      transportCost,
-      insuranceFee,
-      vatRate,
-      vatAmount,
-      totalAmount,
-      issuedAt: finalOrderInvoicedAt,
-      sellerId: senderId,
-      sellerName: effectiveSellerName,
-      sellerLevel: sender.level || 1,
-      buyerId: recipientId,
-      buyerName: recipient.name,
-      buyerLevel: recipient.level || 1,
-      deliveryAddress: 'Dirección comercial registrada',
-      paymentMethod: effectivePaymentMethod,
-      paymentTermDays: validatedPaymentTermDays,
-      paymentDueDate: computedPaymentDueDate,
-      sellerIban: validatedSellerIban,
-      status: 'facturado'
-    }
+    return {
+      linkedOrder,
+      finalOrderInvoiceNum,
+      msg,
+      notif,
+      effectiveSellerName
+    };
   };
+
+  let createdNewInvoice = false;
+  let finalResult: any = null;
 
   if (dbPool) {
     try {
-      await syncMarketMessageToSupabase(msg);
-    } catch (dbErr) {
-      return res.status(500).json({ error: 'No se pudo guardar el mensaje de factura en la base de datos.' });
+      const txOutcome: any = await withPostgresTransaction(async (client) => {
+        const pgUserLookupContext = { users: [] } as unknown as DatabaseSchema;
+
+        const sender = await resolveMarketUserRecord(pgUserLookupContext, String(senderId), client);
+        const recipient = await resolveMarketUserRecord(pgUserLookupContext, String(recipientId), client);
+        if (!sender || !recipient) {
+          const err: any = new Error('Usuario o empresa no encontrada.');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const contactCheck = canContactMarketUsers(sender, recipient);
+        if (!contactCheck.allowed) {
+          const err: any = new Error(contactCheck.reason || 'No está permitido contactar ni emitir facturas por mensajería con este usuario.');
+          err.statusCode = 403;
+          throw err;
+        }
+
+        let existingOrder: any = null;
+        if (orderId) {
+          const pgOrd = await client.query('SELECT * FROM materias_primas_pedidos WHERE id = $1 FOR UPDATE', [orderId]);
+          if (!pgOrd || !pgOrd.rows || pgOrd.rows.length === 0) {
+            const err: any = new Error('Pedido vinculado no encontrado.');
+            err.statusCode = 404;
+            throw err;
+          }
+          existingOrder = parseRawMaterialOrderRow(pgOrd.rows[0]);
+          const isOrderSeller = existingOrder.sellerId === senderId;
+          const isOrderBuyerMatch = existingOrder.studentId === recipientId;
+          if (authUser.role !== 'teacher' && (!isOrderSeller || !isOrderBuyerMatch)) {
+            const err: any = new Error('Acceso denegado: solo el vendedor del pedido vinculado puede emitir o modificar su factura.');
+            err.statusCode = 403;
+            throw err;
+          }
+        }
+
+        const {
+          linkedOrder,
+          finalOrderInvoiceNum,
+          msg,
+          notif
+        } = buildOrderAndInvoicePayload(sender, recipient, existingOrder);
+
+        // Atomic writes inside the single PostgreSQL transaction (propagate errors for full ROLLBACK)
+        await syncRawMaterialOrderToSupabase(linkedOrder, client);
+        await syncMarketMessageToSupabase(msg, client);
+        await client.query(
+          `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id, related_announcement_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            notif.id,
+            notif.userId,
+            notif.title,
+            notif.message,
+            notif.type,
+            false,
+            parseSafeDate(notif.createdAt),
+            notif.relatedOrderId || null,
+            notif.relatedAnnouncementId || null
+          ]
+        );
+
+        createdNewInvoice = true;
+        return {
+          success: true,
+          message: msg,
+          order: linkedOrder,
+          invoiceNumber: finalOrderInvoiceNum,
+          __requestFingerprint: requestFingerprint || undefined
+        };
+      }, effectiveIdemKey);
+
+      if (effectiveIdemKey && txOutcome?.__requestFingerprint && txOutcome.__requestFingerprint !== requestFingerprint) {
+        return res.status(409).json({
+          error: 'La clave de idempotencia ya fue utilizada para una factura manual distinta.'
+        });
+      }
+
+      finalResult = {
+        success: txOutcome.success,
+        message: txOutcome.message,
+        order: txOutcome.order,
+        invoiceNumber: txOutcome.invoiceNumber
+      };
+    } catch (err: any) {
+      const status = err?.statusCode || 500;
+      return res.status(status).json({ error: err?.message || 'No se pudo guardar la factura manual en la base de datos.' });
+    }
+
+    // Post-COMMIT local cache update (never fails an already committed HTTP 200)
+    if (finalResult && finalResult.success) {
+      try {
+        const postDb = readDb();
+        if (!postDb.rawMaterialOrders) postDb.rawMaterialOrders = [];
+        const ordIdx = postDb.rawMaterialOrders.findIndex(o => o.id === finalResult.order.id);
+        if (ordIdx !== -1) {
+          postDb.rawMaterialOrders[ordIdx] = finalResult.order;
+        } else {
+          postDb.rawMaterialOrders.unshift(finalResult.order);
+        }
+
+        if (!postDb.marketMessages) postDb.marketMessages = [];
+        if (!postDb.marketMessages.some(m => m.id === finalResult.message.id)) {
+          postDb.marketMessages.push(finalResult.message);
+        }
+
+        writeDb(postDb);
+      } catch (cacheErr) {
+        console.warn('[send-manual-invoice post-commit cache warning]:', cacheErr);
+      }
+    }
+  } else {
+    // Fallback local (!dbPool)
+    if (effectiveIdemKey) {
+      const existingMem = inMemoryMarketMessageIdemCache.get(effectiveIdemKey);
+      if (existingMem) {
+        if (existingMem.fingerprint !== requestFingerprint) {
+          return res.status(409).json({
+            error: 'La clave de idempotencia ya fue utilizada para una factura manual distinta.'
+          });
+        }
+        return res.json(existingMem.response);
+      }
+    }
+
+    const db = readDb();
+    const sender = await resolveMarketUserRecord(db, String(senderId));
+    const recipient = await resolveMarketUserRecord(db, String(recipientId));
+    if (!sender || !recipient) {
+      return res.status(404).json({ error: 'Usuario o empresa no encontrada.' });
+    }
+
+    const contactCheck = canContactMarketUsers(sender, recipient);
+    if (!contactCheck.allowed) {
+      return res.status(403).json({
+        error: contactCheck.reason || 'No está permitido contactar ni emitir facturas por mensajería con este usuario.'
+      });
+    }
+
+    if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
+    if (!db.marketMessages) db.marketMessages = [];
+
+    let existingOrder: any = null;
+    if (orderId) {
+      existingOrder = db.rawMaterialOrders.find(o => o.id === orderId) || null;
+      if (existingOrder) {
+        const isOrderSeller = existingOrder.sellerId === senderId;
+        const isOrderBuyerMatch = existingOrder.studentId === recipientId;
+        if (authUser.role !== 'teacher' && (!isOrderSeller || !isOrderBuyerMatch)) {
+          return res.status(403).json({
+            error: 'Acceso denegado: solo el vendedor del pedido vinculado puede emitir o modificar su factura.'
+          });
+        }
+      }
+    }
+
+    const isNewOrder = !existingOrder;
+    const {
+      linkedOrder,
+      finalOrderInvoiceNum,
+      msg
+    } = buildOrderAndInvoicePayload(sender, recipient, existingOrder);
+
+    if (isNewOrder) {
+      db.rawMaterialOrders.unshift(linkedOrder);
+    }
+    db.marketMessages.push(msg);
+
+    addNotification(
+      db,
+      recipientId,
+      'Nueva factura recibida en chat',
+      `${msg.senderName} te ha enviado la factura oficial ${finalOrderInvoiceNum} por un importe total de ${totalAmount.toFixed(2)} € en mensajería directa.`,
+      'order_approved',
+      linkedOrder.id,
+      undefined,
+      { id: `notif_${msg.id}_chat_invoice`, source: 'market/messages/send-invoice' }
+    );
+
+    writeDb(db);
+    createdNewInvoice = true;
+    finalResult = {
+      success: true,
+      message: msg,
+      order: linkedOrder,
+      invoiceNumber: finalOrderInvoiceNum
+    };
+
+    if (effectiveIdemKey) {
+      if (inMemoryMarketMessageIdemCache.size >= 2000) {
+        const firstKey = inMemoryMarketMessageIdemCache.keys().next().value;
+        if (firstKey) inMemoryMarketMessageIdemCache.delete(firstKey);
+      }
+      inMemoryMarketMessageIdemCache.set(effectiveIdemKey, {
+        fingerprint: requestFingerprint,
+        response: finalResult
+      });
     }
   }
 
-  db.marketMessages.push(msg);
+  if (createdNewInvoice && finalResult?.message) {
+    dispatchDirectMessageEmailNotification({
+      messageId: finalResult.message.id,
+      senderId,
+      senderName: finalResult.message.senderName,
+      recipientId,
+      messageType: 'invoice',
+      isManualAction: true,
+    });
+  }
 
-  await addNotificationPersist(
-    db,
-    recipientId,
-    'Nueva factura recibida en chat',
-    `${effectiveSellerName} te ha enviado la factura oficial ${finalOrderInvoiceNum} por un importe total de ${totalAmount.toFixed(2)} € en mensajería directa.`,
-    'order_approved',
-    linkedOrder.id,
-    undefined,
-    { id: `notif_${msg.id}_chat_invoice`, source: 'market/messages/send-invoice' }
-  );
-
-  writeDb(db);
-
-  dispatchDirectMessageEmailNotification({
-    messageId: msg.id,
-    senderId,
-    senderName: effectiveSellerName,
-    recipientId,
-    messageType: 'invoice',
-    isManualAction: true,
-  });
-
-  res.json({
-    success: true,
-    message: msg,
-    order: linkedOrder,
-    invoiceNumber: finalOrderInvoiceNum
-  });
+  return res.json(finalResult);
 });
 
 app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, res) => {
@@ -42078,8 +43693,8 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
     return res.status(400).json({ error: 'La fecha de vencimiento indicada no es válida.' });
   }
 
-  {
-    const dbCheck = readDb();
+  try {
+    const dbCheck = dbPool ? ({ users: [] } as unknown as DatabaseSchema) : readDb();
     const senderMeta = await resolveMarketUserRecord(dbCheck, String(senderId));
     const recipientMeta = await resolveMarketUserRecord(dbCheck, String(recipientId));
     if (senderMeta && recipientMeta) {
@@ -42090,18 +43705,27 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
         });
       }
     }
+  } catch (preCheckErr: any) {
+    console.error('[Sign Promissory Note Contact Precheck Error]:', preCheckErr);
+    return res.status(preCheckErr?.statusCode || 500).json({
+      error: preCheckErr?.message || 'Error al verificar los usuarios del pagaré en la base de datos.'
+    });
   }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const explicitDocRef = String(req.body?.messageId || req.body?.promissoryId || req.body?.promissoryNoteNumber || '').trim();
+  const effectiveIdemKey = cleanRawIdem || (explicitDocRef ? `pn_sign_${senderId}_${explicitDocRef}` : `pn_sign_${senderId}_${generateId('req')}`);
 
-  // Early check: si la operación ya se completó con esta clave de idempotencia, retornar la respuesta guardada
-  if (dbPool && rawIdemKey) {
+  // Early check: si la operación ya se completó con esta clave de idempotencia o referencia explícita, retornar la respuesta guardada
+  if (dbPool && (cleanRawIdem || explicitDocRef)) {
     try {
-      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [rawIdemKey]);
+      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [effectiveIdemKey]);
       if (existing && existing.rows && existing.rows.length > 0) {
         const resp = existing.rows[0].respuesta;
         if (resp && resp.__status !== 'pending') {
-          return res.json(resp);
+          const { _meta: _ignoredEarlyMeta, ...publicEarlyResp } = resp;
+          return res.json(publicEarlyResp);
         }
       }
     } catch (e) {
@@ -42114,7 +43738,7 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
   const runSignPromissoryNote = async (idemKey?: string) => {
     if (dbPool) {
       return await withPostgresTransaction(async (client) => {
-        // 1. Obtener emisor y receptor desde PostgreSQL
+        // 1. Obtener emisor y receptor exclusivamente desde PostgreSQL
         const senderRes = authUser.role === 'teacher'
           ? await client.query(
               `SELECT id, alumno, saldo, usuario, role, account_number, level
@@ -42138,21 +43762,8 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
           [recipientId]
         );
 
-        let senderUser = senderRes.rows[0];
-        let recipientUser = recipientRes.rows[0];
-
-        // Fallback a db.json local en caso de que algún usuario solo exista en memoria
-        if (!senderUser || !recipientUser) {
-          const localDb = readDb();
-          if (!senderUser) {
-            const u = localDb.users?.find(x => x.id === senderId);
-            if (u) senderUser = { id: u.id, alumno: u.name, usuario: u.username, role: u.role, account_number: u.accountNumber, level: u.level };
-          }
-          if (!recipientUser) {
-            const u = localDb.users?.find(x => x.id === recipientId);
-            if (u) recipientUser = { id: u.id, alumno: u.name, usuario: u.username, role: u.role, account_number: u.accountNumber, level: u.level };
-          }
-        }
+        const senderUser = senderRes.rows[0];
+        const recipientUser = recipientRes.rows[0];
 
         if (!senderUser || !recipientUser) {
           const err: any = new Error('Usuario o empresa no encontrada.');
@@ -42464,30 +44075,29 @@ app.post('/api/market/messages/sign-promissory-note', requireAuth, async (req, r
   };
 
   try {
-    let result: any;
-    if (rawIdemKey) {
-      result = await executeWithIdempotency(rawIdemKey, async (key) => {
-        return await runSignPromissoryNote(key);
-      });
-    } else {
-      result = await runSignPromissoryNote(undefined);
-    }
+    const result: any = await executeWithIdempotency(effectiveIdemKey, async (key) => {
+      return await runSignPromissoryNote(key);
+    });
 
     // Post-commit cache update
     if (result && result.success) {
       try {
         const currentDb = readDb();
-        if (!currentDb.marketMessages) currentDb.marketMessages = [];
-        if (result.message && !currentDb.marketMessages.some(m => m.id === result.message.id)) {
-          currentDb.marketMessages.push(result.message);
-        }
-        if (!dbPool && result._meta?.notif) {
-          if (!currentDb.notifications) currentDb.notifications = [];
-          if (!currentDb.notifications.some(n => n.id === result._meta.notif.id)) {
-            currentDb.notifications.unshift(result._meta.notif);
+        if (isMinimalEmergencyDbState(currentDb, [senderId, recipientId])) {
+          console.warn('[Sign Promissory Note Post-Commit Cache Warning]: readDb() devolvió estado mínimo; se omite writeDb.');
+        } else {
+          if (!currentDb.marketMessages) currentDb.marketMessages = [];
+          if (result.message && !currentDb.marketMessages.some(m => m.id === result.message.id)) {
+            currentDb.marketMessages.push(result.message);
           }
+          if (!dbPool && result._meta?.notif) {
+            if (!currentDb.notifications) currentDb.notifications = [];
+            if (!currentDb.notifications.some(n => n.id === result._meta.notif.id)) {
+              currentDb.notifications.unshift(result._meta.notif);
+            }
+          }
+          writeDb(currentDb);
         }
-        writeDb(currentDb);
       } catch (cacheErr) {
         console.warn('[PostCommit Cache Update Warning]:', cacheErr);
       }
@@ -42541,6 +44151,9 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
   }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const targetNoteRef = String(messageId || noteNumber || '').trim();
+  const effectiveIdemKey = cleanRawIdem || `pn_discount_${targetNoteRef}_${beneficiaryId}`;
 
   // Core execution function
   const runDiscountOperation = async (idemKey?: string) => {
@@ -43040,49 +44653,49 @@ app.post('/api/market/messages/discount-promissory-note', requireAuth, async (re
   };
 
   try {
-    let result: any;
-    if (rawIdemKey) {
-      result = await executeWithIdempotency(rawIdemKey, async (key) => {
-        return await runDiscountOperation(key);
-      });
-    } else {
-      result = await runDiscountOperation(undefined);
-    }
+    const result: any = await executeWithIdempotency(effectiveIdemKey, async (key) => {
+      return await runDiscountOperation(key);
+    });
 
     // PASO 9: Memoria como cache postcommit (actualización DESPUÉS del commit en PostgreSQL)
     if (result && result.success) {
       try {
         const currentDb = readDb();
-        if (currentDb.marketMessages) {
-          const targetMsg = currentDb.marketMessages.find(m =>
-            m.id === result.updatedMessage?.id ||
-            m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
-            m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
-          );
-          if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
-            Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
+        if (isMinimalEmergencyDbState(currentDb, [result._meta?.beneficiaryId, beneficiaryId])) {
+          console.warn('[Discount Promissory Note Post-Commit Cache Warning]: readDb() devolvió estado mínimo; se omite writeDb.');
+        } else {
+          if (currentDb.marketMessages) {
+            const targetMsg = currentDb.marketMessages.find(m =>
+              m.id === result.updatedMessage?.id ||
+              m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
+              m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
+            );
+            if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
+              Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
+            }
           }
-        }
-        if (result._meta?.discountChatMsg && currentDb.marketMessages) {
-          if (!currentDb.marketMessages.some(m => m.id === result._meta.discountChatMsg.id)) {
-            currentDb.marketMessages.push(result._meta.discountChatMsg);
+          if (result._meta?.discountChatMsg && currentDb.marketMessages) {
+            if (!currentDb.marketMessages.some(m => m.id === result._meta.discountChatMsg.id)) {
+              currentDb.marketMessages.push(result._meta.discountChatMsg);
+            }
           }
-        }
-        if (result.transfer && currentDb.transfers) {
-          if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
-            currentDb.transfers.unshift(result.transfer);
+          if (result.transfer && currentDb.transfers) {
+            if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
+              currentDb.transfers.unshift(result.transfer);
+            }
           }
-        }
-        if (currentDb.users && result._meta?.beneficiaryId) {
-          const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
-          if (benUser) {
-            benUser.balance = result.newBalance;
+          if (currentDb.users && result._meta?.beneficiaryId) {
+            const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
+            if (benUser) {
+              benUser.balance = result.newBalance;
+            }
           }
+          writeDb(currentDb);
         }
-        delete result._meta;
       } catch (cacheErr) {
         console.warn('[PostCommit Cache Update Warning]:', cacheErr);
       }
+      delete result._meta;
     }
 
     return res.json(result);
@@ -43121,6 +44734,9 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
   }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const targetNoteRef = String(messageId || noteNumber || '').trim();
+  const effectiveIdemKey = cleanRawIdem || `pn_collection_mgmt_${targetNoteRef}_${beneficiaryId}`;
 
   // Core execution function
   const runCollectionOperation = async (idemKey?: string) => {
@@ -43254,13 +44870,9 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
             payerName = payerRes.rows[0].alumno || payerName;
           }
         } else {
-          const currentDb = readDb();
-          const payerInDb = (currentDb.users || []).find(u => u.id === pn.issuerId || u.name?.toLowerCase() === pn.issuerName?.toLowerCase());
-          if (!payerInDb && !pn.issuerId) {
-            const err: any = new Error('Empresa libradora (comprador deudor) no encontrada.');
-            err.statusCode = 404;
-            throw err;
-          }
+          const err: any = new Error('Empresa libradora (comprador deudor) no encontrada.');
+          err.statusCode = 404;
+          throw err;
         }
 
         const amount = Number(pn.amount);
@@ -43591,50 +45203,49 @@ const handleCollectionManagementPromissoryNote = async (req: express.Request, re
   };
 
   try {
-    let result: any;
-    if (rawIdemKey) {
-      result = await executeWithIdempotency(rawIdemKey, async (key) => {
-        return await runCollectionOperation(key);
-      });
-    } else {
-      result = await runCollectionOperation(undefined);
-    }
+    const result: any = await executeWithIdempotency(effectiveIdemKey, async (key) => {
+      return await runCollectionOperation(key);
+    });
 
     // Post-commit cache update
     if (result && result.success) {
       try {
         const currentDb = readDb();
-        if (currentDb.marketMessages) {
-          const targetMsg = currentDb.marketMessages.find(m =>
-            m.id === result.updatedMessage?.id ||
-            m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
-            m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
-          );
-          if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
-            Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
+        if (isMinimalEmergencyDbState(currentDb, [result._meta?.beneficiaryId, beneficiaryId])) {
+          console.warn('[Collection Promissory Note Post-Commit Cache Warning]: readDb() devolvió estado mínimo; se omite writeDb.');
+        } else {
+          if (currentDb.marketMessages) {
+            const targetMsg = currentDb.marketMessages.find(m =>
+              m.id === result.updatedMessage?.id ||
+              m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
+              m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
+            );
+            if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
+              Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
+            }
           }
-        }
-        if (result._meta?.collectionChatMsg && currentDb.marketMessages) {
-          if (!currentDb.marketMessages.some(m => m.id === result._meta.collectionChatMsg.id)) {
-            currentDb.marketMessages.push(result._meta.collectionChatMsg);
+          if (result._meta?.collectionChatMsg && currentDb.marketMessages) {
+            if (!currentDb.marketMessages.some(m => m.id === result._meta.collectionChatMsg.id)) {
+              currentDb.marketMessages.push(result._meta.collectionChatMsg);
+            }
           }
-        }
-        if (result.transfer && currentDb.transfers) {
-          if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
-            currentDb.transfers.unshift(result.transfer);
+          if (result.transfer && currentDb.transfers) {
+            if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
+              currentDb.transfers.unshift(result.transfer);
+            }
           }
-        }
-        if (currentDb.users && result._meta?.beneficiaryId) {
-          const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
-          if (benUser) {
-            benUser.balance = result.newBalance;
+          if (currentDb.users && result._meta?.beneficiaryId) {
+            const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
+            if (benUser) {
+              benUser.balance = result.newBalance;
+            }
           }
+          writeDb(currentDb);
         }
-        delete result._meta;
-        writeDb(currentDb);
       } catch (cacheErr) {
         console.warn('[PostCommit Cache Update Warning]:', cacheErr);
       }
+      delete result._meta;
     }
 
     return res.json(result);
@@ -43676,6 +45287,9 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
   }
 
   const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const targetNoteRef = String(messageId || noteNumber || '').trim();
+  const effectiveIdemKey = cleanRawIdem || `pn_collect_${targetNoteRef}_${beneficiaryId}`;
 
   // Core execution function
   const runCollectOperation = async (idemKey?: string) => {
@@ -44283,65 +45897,64 @@ app.post('/api/market/messages/collect-promissory-note', requireAuth, async (req
   };
 
   try {
-    let result: any;
-    if (rawIdemKey) {
-      result = await executeWithIdempotency(rawIdemKey, async (key) => {
-        return await runCollectOperation(key);
-      });
-    } else {
-      result = await runCollectOperation(undefined);
-    }
+    const result: any = await executeWithIdempotency(effectiveIdemKey, async (key) => {
+      return await runCollectOperation(key);
+    });
 
     // Actualización de memoria como caché postcommit
     if (result && result.updatedMessage) {
       try {
         const currentDb = readDb();
-        if (currentDb.marketMessages) {
-          const targetMsg = currentDb.marketMessages.find(m =>
-            m.id === result.updatedMessage?.id ||
-            m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
-            m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
-          );
-          if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
-            Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
-          } else if (result.updatedMessage) {
-            currentDb.marketMessages.push(result.updatedMessage);
-          }
-        }
-        if (result._meta?.successChatMsg && currentDb.marketMessages) {
-          if (!currentDb.marketMessages.some(m => m.id === result._meta.successChatMsg.id)) {
-            currentDb.marketMessages.push(result._meta.successChatMsg);
-          }
-        }
-        if (result._meta?.protestChatMsg && currentDb.marketMessages) {
-          if (!currentDb.marketMessages.some(m => m.id === result._meta.protestChatMsg.id)) {
-            currentDb.marketMessages.push(result._meta.protestChatMsg);
-          }
-        }
-        if (result.transfer && currentDb.transfers) {
-          if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
-            currentDb.transfers.unshift(result.transfer);
-          }
-        }
-        if (currentDb.users) {
-          if (result._meta?.beneficiaryId && result._meta.newBeneficiaryBal !== undefined) {
-            const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
-            if (benUser) {
-              benUser.balance = result._meta.newBeneficiaryBal;
+        if (isMinimalEmergencyDbState(currentDb, [result._meta?.beneficiaryId, result._meta?.payerId, beneficiaryId])) {
+          console.warn('[PostCommit Cache Update Warning (Collect)]: readDb() devolvió estado mínimo; se omite writeDb.');
+        } else {
+          if (currentDb.marketMessages) {
+            const targetMsg = currentDb.marketMessages.find(m =>
+              m.id === result.updatedMessage?.id ||
+              m.promissoryNoteData?.id === result.updatedMessage?.promissoryNoteData?.id ||
+              m.promissoryNoteData?.promissoryNoteNumber === result.updatedMessage?.promissoryNoteData?.promissoryNoteNumber
+            );
+            if (targetMsg && targetMsg.promissoryNoteData && result.updatedMessage?.promissoryNoteData) {
+              Object.assign(targetMsg.promissoryNoteData, result.updatedMessage.promissoryNoteData);
+            } else if (result.updatedMessage) {
+              currentDb.marketMessages.push(result.updatedMessage);
             }
           }
-          if (result._meta?.payerId && result._meta.newPayerBal !== undefined) {
-            const payerUser = currentDb.users.find(u => u.id === result._meta.payerId);
-            if (payerUser) {
-              payerUser.balance = result._meta.newPayerBal;
+          if (result._meta?.successChatMsg && currentDb.marketMessages) {
+            if (!currentDb.marketMessages.some(m => m.id === result._meta.successChatMsg.id)) {
+              currentDb.marketMessages.push(result._meta.successChatMsg);
             }
           }
+          if (result._meta?.protestChatMsg && currentDb.marketMessages) {
+            if (!currentDb.marketMessages.some(m => m.id === result._meta.protestChatMsg.id)) {
+              currentDb.marketMessages.push(result._meta.protestChatMsg);
+            }
+          }
+          if (result.transfer && currentDb.transfers) {
+            if (!currentDb.transfers.some(t => t.id === result.transfer.id)) {
+              currentDb.transfers.unshift(result.transfer);
+            }
+          }
+          if (currentDb.users) {
+            if (result._meta?.beneficiaryId && result._meta.newBeneficiaryBal !== undefined) {
+              const benUser = currentDb.users.find(u => u.id === result._meta.beneficiaryId);
+              if (benUser) {
+                benUser.balance = result._meta.newBeneficiaryBal;
+              }
+            }
+            if (result._meta?.payerId && result._meta.newPayerBal !== undefined) {
+              const payerUser = currentDb.users.find(u => u.id === result._meta.payerId);
+              if (payerUser) {
+                payerUser.balance = result._meta.newPayerBal;
+              }
+            }
+          }
+          writeDb(currentDb);
         }
-        writeDb(currentDb);
-        delete result._meta;
       } catch (cacheErr) {
         console.warn('[PostCommit Cache Update Warning (Collect)]:', cacheErr);
       }
+      delete result._meta;
     }
 
     return res.json(result);
@@ -44456,10 +46069,11 @@ app.post('/api/raw-materials/rod-production-mode', requireAuth, async (req, res)
   const idemKey = rawIdemKey || `rod_mode_${studentId}_${mode}_${Math.floor(Date.now() / 3000)}`;
 
   try {
-    const result = await executeWithIdempotency(idemKey, async () => {
+    const result = await executeWithIdempotency(idemKey, async (key) => {
       if (dbPool) {
         const { inventory: inv } = await calculateAndPersistStudentProductionPg(studentId, {
-          rodModeOverride: mode
+          rodModeOverride: mode,
+          idempotencyKey: key
         });
         return {
           success: true,
@@ -45022,10 +46636,62 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
     }
   }
 
-  const preDb = readDb();
-  const preUsers = preDb.users || [];
-  const plaintiffMeta = preUsers.find(u => u.id === plaintiffId);
-  const defendantMeta = preUsers.find(u => u.id === defendantId);
+  let plaintiffMeta: User | undefined;
+  let defendantMeta: User | undefined;
+  let judgeUserMeta: { id: string } | undefined;
+
+  if (dbPool) {
+    try {
+      const partyIds = Array.from(new Set([plaintiffId, defendantId]));
+      const partyLowers = Array.from(new Set(partyIds.map(s => s.toLowerCase())));
+      const uRes = await safeDbQuery(
+        `SELECT id, alumno, saldo, usuario, password, account_number, role, level
+         FROM cuentas
+         WHERE id = ANY($1::text[]) OR LOWER(usuario) = ANY($2::text[])`,
+        [partyIds, partyLowers]
+      );
+      if (!uRes || !Array.isArray(uRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
+      }
+      const pRow = uRes.rows.find((r: any) => String(r.id) === plaintiffId)
+        || uRes.rows.find((r: any) => String(r.usuario || '').toLowerCase() === plaintiffId.toLowerCase());
+      const dRow = uRes.rows.find((r: any) => String(r.id) === defendantId)
+        || uRes.rows.find((r: any) => String(r.usuario || '').toLowerCase() === defendantId.toLowerCase());
+
+      if (pRow) {
+        plaintiffMeta = {
+          id: String(pRow.id),
+          name: String(pRow.alumno || pRow.id),
+          username: String(pRow.usuario || pRow.id),
+          password: String(pRow.password || 'password123'),
+          balance: Number(pRow.saldo || 0),
+          accountNumber: String(pRow.account_number || 'ES0000000000'),
+          role: (pRow.role || 'student') as any,
+          level: (Number(pRow.level || 1) as 1 | 2 | 3)
+        };
+      }
+      if (dRow) {
+        defendantMeta = {
+          id: String(dRow.id),
+          name: String(dRow.alumno || dRow.id),
+          username: String(dRow.usuario || dRow.id),
+          password: String(dRow.password || 'password123'),
+          balance: Number(dRow.saldo || 0),
+          accountNumber: String(dRow.account_number || 'ES0000000000'),
+          role: (dRow.role || 'student') as any,
+          level: (Number(dRow.level || 1) as 1 | 2 | 3)
+        };
+      }
+    } catch (e) {
+      console.error('[Court Lawsuit] Error querying parties from PG:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
+    }
+  } else {
+    const preDb = readDb();
+    const preUsers = preDb.users || [];
+    plaintiffMeta = preUsers.find(u => u.id === plaintiffId);
+    defendantMeta = preUsers.find(u => u.id === defendantId);
+  }
 
   if (!plaintiffMeta) return res.status(404).json({ error: 'Demandante no encontrado en el sistema.' });
   if (!defendantMeta) return res.status(404).json({ error: 'Demandado no encontrado en el sistema.' });
@@ -45036,20 +46702,63 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
 
   // El juicio cambiario es independiente de la mensajería: el pagaré impagado se aporta manualmente en PDF.
 
-  if (relatedOrderId && Array.isArray(preDb.rawMaterialOrders)) {
-    const linkedOrder = preDb.rawMaterialOrders.find(o => o.id === relatedOrderId);
-    if (
-      linkedOrder &&
-      authUser.role !== 'teacher' &&
-      linkedOrder.studentId !== plaintiffMeta.id &&
-      linkedOrder.sellerId !== plaintiffMeta.id
-    ) {
-      console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pedido ajeno ${relatedOrderId} en demanda`);
-      return res.status(403).json({ error: 'Acceso denegado: no puedes vincular un pedido comercial en el que no participas.' });
+  if (relatedOrderId) {
+    if (dbPool) {
+      try {
+        const orderCheckRes = await safeDbQuery(
+          `SELECT id, alumno_id, seller_id FROM materias_primas_pedidos WHERE id = $1 LIMIT 1`,
+          [String(relatedOrderId)]
+        );
+        if (!orderCheckRes || !Array.isArray(orderCheckRes.rows)) {
+          return res.status(503).json({ error: 'Error al validar el pedido comercial relacionado en la base de datos.' });
+        }
+        const linkedOrderRow = orderCheckRes.rows[0];
+        if (
+          linkedOrderRow &&
+          authUser.role !== 'teacher' &&
+          String(linkedOrderRow.alumno_id || '') !== plaintiffMeta.id &&
+          String(linkedOrderRow.seller_id || '') !== plaintiffMeta.id
+        ) {
+          console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pedido ajeno ${relatedOrderId} en demanda`);
+          return res.status(403).json({ error: 'Acceso denegado: no puedes vincular un pedido comercial en el que no participas.' });
+        }
+      } catch (e) {
+        console.error('[Court Lawsuit] Error querying related order from PG:', sanitizeDbErrorMessage(e));
+        return res.status(503).json({ error: 'Error al validar el pedido comercial relacionado en la base de datos.' });
+      }
+    } else {
+      const preDb = readDb();
+      if (Array.isArray(preDb.rawMaterialOrders)) {
+        const linkedOrder = preDb.rawMaterialOrders.find(o => o.id === relatedOrderId);
+        if (
+          linkedOrder &&
+          authUser.role !== 'teacher' &&
+          linkedOrder.studentId !== plaintiffMeta.id &&
+          linkedOrder.sellerId !== plaintiffMeta.id
+        ) {
+          console.warn(`[Security Alert B3.6] Usuario ${authUser.id} intentó vincular el pedido ajeno ${relatedOrderId} en demanda`);
+          return res.status(403).json({ error: 'Acceso denegado: no puedes vincular un pedido comercial en el que no participas.' });
+        }
+      }
     }
   }
 
-  const judgeUserMeta = preUsers.find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
+  if (dbPool) {
+    try {
+      const judgeRes = await safeDbQuery(
+        `SELECT id FROM cuentas WHERE LOWER(usuario) = 'pupdaniel' OR role = 'teacher' OR id = 'pupdaniel' LIMIT 1`
+      );
+      if (judgeRes?.rows?.[0]?.id) {
+        judgeUserMeta = { id: String(judgeRes.rows[0].id) };
+      }
+    } catch (e) {
+      console.warn('[Court Lawsuit] Error querying judge user from PG:', sanitizeDbErrorMessage(e));
+    }
+  } else {
+    const preDb = readDb();
+    const jUser = (preDb.users || []).find(u => u.username?.toLowerCase() === 'pupdaniel' || u.role === 'teacher' || u.id === 'pupdaniel');
+    if (jUser) judgeUserMeta = { id: jUser.id };
+  }
 
   // Calculate interest and costs (30% in juicio cambiario per Art. 821 LEC, or standard legal interest 5% in ordinaria)
   const interestAndCostsAmount = type === 'cambiaria' 
@@ -45093,11 +46802,11 @@ app.post('/api/court/lawsuits', requireAuth, async (req, res) => {
         courtName: 'Juzgado de 1ª Instancia e Instrucción Nº 1 (Sede Electrónica)',
         type,
         subtype,
-        plaintiffId,
+        plaintiffId: plaintiffMeta.id,
         plaintiffName: plaintiffMeta.name,
         plaintiffNif: plaintiffMeta.username?.toUpperCase() + '-ES',
         plaintiffIban: plaintiffMeta.accountNumber,
-        defendantId,
+        defendantId: defendantMeta.id,
         defendantName: defendantMeta.name,
         defendantNif: defendantMeta.username?.toUpperCase() + '-ES',
         defendantIban: defendantMeta.accountNumber,
@@ -45650,215 +47359,249 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
     return res.status(403).json({ error: 'Acceso denegado: solo el profesor o magistrado-juez puede decretar embargos preventivos.' });
   }
   const { id } = req.params;
-  const { notes, judgeId } = req.body || {};
+  const { notes } = req.body || {};
 
-  const preDb = readDb();
-  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
-  if (!lawsuitMeta && dbPool) {
-    try {
-      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
-      if (qRes && qRes.rows.length > 0) {
-        const r = qRes.rows[0];
-        const atts = r.archivos_adjuntos
-          ? (typeof r.archivos_adjuntos === 'string' ? JSON.parse(r.archivos_adjuntos) : r.archivos_adjuntos)
-          : [];
-        const pnData = r.pagare_datos
-          ? (typeof r.pagare_datos === 'string' ? JSON.parse(r.pagare_datos) : r.pagare_datos)
-          : undefined;
-        lawsuitMeta = {
-          id: String(r.id),
-          caseNumber: String(r.numero_autos),
-          courtName: String(r.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
-          type: String(r.tipo) as any,
-          subtype: r.subtipo ? String(r.subtipo) as any : undefined,
-          plaintiffId: String(r.demandante_id),
-          plaintiffName: String(r.demandante_nombre),
-          plaintiffNif: r.demandante_nif ? String(r.demandante_nif) : undefined,
-          plaintiffIban: r.demandante_iban ? String(r.demandante_iban) : undefined,
-          defendantId: String(r.demandado_id),
-          defendantName: String(r.demandado_nombre),
-          defendantNif: r.demandado_nif ? String(r.demandado_nif) : undefined,
-          defendantIban: r.demandado_iban ? String(r.demandado_iban) : undefined,
-          claimedAmount: Number(r.cuantia_reclamada || 0),
-          interestAndCostsAmount: Number(r.intereses_costas || 0),
-          totalClaimAmount: Number(r.cuantia_total || r.cuantia_reclamada || 0),
-          contractDate: r.fecha_contrato ? new Date(r.fecha_contrato).toISOString() : undefined,
-          goodsDescription: String(r.descripcion_bienes || ''),
-          facts: String(r.hechos || ''),
-          legalBasis: String(r.fundamentos_derecho || ''),
-          petitum: String(r.petitum || ''),
-          evidenceSummary: String(r.resumen_prueba || ''),
-          attachments: atts,
-          relatedOrderId: r.pedido_relacionado_id ? String(r.pedido_relacionado_id) : undefined,
-          promissoryNoteNumber: r.pagare_numero ? String(r.pagare_numero) : undefined,
-          promissoryNoteId: r.pagare_id ? String(r.pagare_id) : undefined,
-          promissoryNoteDueDate: r.pagare_vencimiento ? new Date(r.pagare_vencimiento).toISOString() : undefined,
-          promissoryNoteData: pnData,
-          status: String(r.estado) as any,
-          createdAt: r.fecha_creacion ? new Date(r.fecha_creacion).toISOString() : new Date().toISOString(),
-          updatedAt: r.fecha_actualizacion ? new Date(r.fecha_actualizacion).toISOString() : new Date().toISOString()
-        };
-      }
-    } catch (e) {
-      console.warn('[Court Embargo] Error querying lawsuit from PG:', sanitizeDbErrorMessage(e));
-    }
-  }
-  if (!lawsuitMeta) {
-    return res.status(404).json({ error: 'Procedimiento judicial no encontrado' });
-  }
-
-  if (lawsuitMeta.type !== 'cambiaria') {
-    return res.status(400).json({ error: 'El embargo preventivo cautelar inmediato del Art. 821 LEC solo procede en Juicios Cambiarios.' });
-  }
-
-  if (lawsuitMeta.status === 'ejecutada' || lawsuitMeta.status === 'allanada_pagada' || lawsuitMeta.status === 'desestimada' || lawsuitMeta.status === 'inadmitida') {
-    return res.status(400).json({ error: 'El procedimiento ya está resuelto o archivado.' });
-  }
-
-  let defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
-  let plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
-
-  if ((!defendantMeta || !plaintiffMeta) && dbPool) {
-    try {
-      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]);
-      if (uRes && uRes.rows) {
-        for (const uRow of uRes.rows) {
-          const uObj: User = {
-            id: uRow.id,
-            name: uRow.alumno || uRow.id,
-            username: uRow.usuario || uRow.id,
-            password: uRow.password || 'password123',
-            balance: Number(uRow.saldo || 0),
-            accountNumber: uRow.account_number || 'ES0000000000',
-            role: uRow.role || 'student',
-            level: uRow.level || 1
-          };
-          if (uObj.id === lawsuitMeta.defendantId && !defendantMeta) defendantMeta = uObj;
-          if (uObj.id === lawsuitMeta.plaintiffId && !plaintiffMeta) plaintiffMeta = uObj;
-        }
-      }
-    } catch (e) {
-      console.warn('[Court Embargo] Error querying missing users from PG:', sanitizeDbErrorMessage(e));
-    }
-  }
-
-  if (!defendantMeta || !plaintiffMeta) {
-    return res.status(404).json({ error: 'Partes procesales no encontradas' });
-  }
-
-  const totalToEmbargo = lawsuitMeta.totalClaimAmount || Number((lawsuitMeta.claimedAmount * 1.30).toFixed(2));
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `court_embargo_${id}_${totalToEmbargo}_${Math.floor(Date.now() / 4000)}`;
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
+  const cleanRawIdem = typeof rawIdemKey === 'string' ? rawIdemKey.trim() : '';
+  const idemKey = cleanRawIdem || `court_embargo_${id}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
       const nowIso = now.toISOString();
-      const embargoTxId = generateId('tx');
-      const embargoConcept = `Traba de Embargo Preventivo Cautelar (Art. 821 LEC) - Autos Cambiarios ${lawsuitMeta!.caseNumber}`;
-
-      const escrowTransfer: Transfer = {
-        id: embargoTxId,
-        senderId: defendantMeta!.id,
-        senderName: defendantMeta!.name,
-        senderAccount: defendantMeta!.accountNumber,
-        receiverId: 'corp-deposito-judicial',
-        receiverName: 'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
-        receiverAccount: 'ES990001009988776655',
-        amount: totalToEmbargo,
-        concept: embargoConcept,
-        timestamp: nowIso
-      };
-
-      const updatedLawsuit: CourtLawsuit = {
-        ...lawsuitMeta!,
-        status: 'embargo_preventivo',
-        embargoDate: nowIso,
-        embargoAmount: totalToEmbargo,
-        embargoTransferId: embargoTxId,
-        embargoNotes: notes || `Auto Judicial de Embargo Preventivo Cautelar decretado y trabado sobre las cuentas y saldos bancarios del demandado (${defendantMeta!.name}) por importe de ${formatNumber(totalToEmbargo)} € (Principal + Intereses de demora procesal y costas) conforme al Art. 821 de la LEC.`,
-        updatedAt: nowIso
-      };
 
       if (dbPool) {
-        let newDefendantBalance = defendantMeta!.balance;
-        await withPostgresTransaction(async (client) => {
+        return await withPostgresTransaction(async (client) => {
+          // 1. Bloqueo exclusivo de la demanda en PostgreSQL (fuente única de verdad)
           const lawsuitLockRes = await client.query(
-            `SELECT id, estado, tipo, subtipo, pagare_numero, pagare_id, pagare_datos
+            `SELECT id, numero_autos, juzgado, tipo, subtipo,
+                    demandante_id, demandante_nombre, demandante_nif, demandante_iban,
+                    demandado_id, demandado_nombre, demandado_nif, demandado_iban,
+                    cuantia_reclamada, intereses_costas, cuantia_total, fecha_contrato,
+                    descripcion_bienes, hechos, fundamentos_derecho, petitum, resumen_prueba,
+                    archivos_adjuntos, pedido_relacionado_id, pagare_numero, pagare_id,
+                    pagare_vencimiento, pagare_datos, estado, fecha_creacion, fecha_actualizacion,
+                    fecha_admision, notas_admision, fecha_resolucion, notas_resolucion,
+                    comentarios_juez, transferencia_ejecucion_id, minuta_abogado, minuta_iva,
+                    minuta_total, minuta_factura_num, embargo_fecha, embargo_importe,
+                    embargo_transfer_id, embargo_notas, contestacion_realizada, contestacion_fecha,
+                    contestacion_tipo, contestacion_hechos, contestacion_adjuntos,
+                    plazo_limite_contestacion, minuta_demandado_base, minuta_demandado_iva,
+                    minuta_demandado_total, minuta_demandado_factura_num
              FROM demandas_judiciales
              WHERE id = $1
              FOR UPDATE`,
             [id]
           );
+
           if (lawsuitLockRes.rows.length === 0) {
             const err: any = new Error('Procedimiento judicial no encontrado');
             err.statusCode = 404;
             throw err;
           }
+
           const dbLawsuitRow = lawsuitLockRes.rows[0];
+          const currentStatus = String(dbLawsuitRow.estado || '');
+
           if (String(dbLawsuitRow.tipo) !== 'cambiaria') {
             const err: any = new Error('El embargo preventivo cautelar inmediato del Art. 821 LEC solo procede en Juicios Cambiarios.');
             err.statusCode = 400;
             throw err;
           }
-          if (['ejecutada', 'allanada_pagada', 'desestimada', 'inadmitida'].includes(String(dbLawsuitRow.estado))) {
+
+          if (currentStatus === 'pendiente_admision') {
+            const err: any = new Error('No es posible trabar un embargo preventivo mientras la demanda no haya sido admitida a trámite (estado actual: pendiente_admision).');
+            err.statusCode = 400;
+            throw err;
+          }
+
+          if (currentStatus === 'embargo_preventivo' || Boolean(dbLawsuitRow.embargo_transfer_id) || Boolean(dbLawsuitRow.embargo_fecha)) {
+            const err: any = new Error('El embargo preventivo ya ha sido trabado previamente en este procedimiento.');
+            err.statusCode = 400;
+            throw err;
+          }
+
+          if (['ejecutada', 'allanada_pagada', 'desestimada', 'inadmitida'].includes(currentStatus)) {
             const err: any = new Error('El procedimiento ya está resuelto o archivado.');
             err.statusCode = 400;
             throw err;
           }
 
-          const lockRes = await client.query(
-            `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE`,
-            [defendantMeta!.id]
+          if (currentStatus !== 'admitida' && currentStatus !== 'admitida_a_tramite') {
+            const err: any = new Error(`No procede decretar el embargo preventivo en el estado actual del procedimiento (${currentStatus}).`);
+            err.statusCode = 400;
+            throw err;
+          }
+
+          // 2. Bloqueo exclusivo de la cuenta del demandado y verificación de partes en PostgreSQL
+          const defLockRes = await client.query(
+            `SELECT id, alumno, saldo, usuario, account_number, role, level
+             FROM cuentas
+             WHERE id = $1
+             FOR UPDATE`,
+            [dbLawsuitRow.demandado_id]
           );
 
-          if (lockRes.rows.length === 0) {
-            const err: any = new Error('Cuenta del demandado no encontrada en la base de datos');
+          const plainRes = await client.query(
+            `SELECT id, alumno
+             FROM cuentas
+             WHERE id = $1
+             LIMIT 1`,
+            [dbLawsuitRow.demandante_id]
+          );
+
+          if (defLockRes.rows.length === 0 || plainRes.rows.length === 0) {
+            const err: any = new Error('Partes procesales no encontradas');
             err.statusCode = 404;
             throw err;
           }
 
-          const currentBal = Number(lockRes.rows[0].saldo);
-          newDefendantBalance = Math.round((currentBal - totalToEmbargo) * 100) / 100;
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
+          const defRow = defLockRes.rows[0];
+          const plainRow = plainRes.rows[0];
+          const defendantName = String(defRow.alumno || dbLawsuitRow.demandado_nombre || defRow.id);
+          const defendantAccount = String(defRow.account_number || dbLawsuitRow.demandado_iban || 'ES0000000000');
+
+          const claimedAmt = Number(dbLawsuitRow.cuantia_reclamada || 0);
+          const rawTotalClaim = Number(dbLawsuitRow.cuantia_total || 0);
+          const totalToEmbargo = rawTotalClaim > 0
+            ? Number(rawTotalClaim.toFixed(2))
+            : Number((claimedAmt * 1.30).toFixed(2));
+
+          if (!Number.isFinite(totalToEmbargo) || totalToEmbargo <= 0) {
+            const err: any = new Error('El importe a embargar no es válido.');
+            err.statusCode = 400;
+            throw err;
+          }
+
+          // 3. Validación estricta de solvencia previa al cargo (sin saldos negativos)
+          const currentBal = Number(defRow.saldo);
+          if (!Number.isFinite(currentBal) || currentBal < totalToEmbargo) {
+            const err: any = new Error(
+              `Saldo bancario insuficiente del demandado (${formatNumber(Number.isFinite(currentBal) ? currentBal : 0)} € disponibles). Se requieren ${formatNumber(totalToEmbargo)} € para trabar el embargo preventivo (Art. 821 LEC).`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
+
+          const newDefendantBalance = Math.round((currentBal - totalToEmbargo) * 100) / 100;
+          const embargoTxId = generateId('tx');
+          const caseNumber = String(dbLawsuitRow.numero_autos || id);
+          const embargoConcept = `Traba de Embargo Preventivo Cautelar (Art. 821 LEC) - Autos Cambiarios ${caseNumber}`;
+          const embargoNotes = notes || `Auto Judicial de Embargo Preventivo Cautelar decretado y trabado sobre las cuentas y saldos bancarios del demandado (${defendantName}) por importe de ${formatNumber(totalToEmbargo)} € (Principal + Intereses de demora procesal y costas) conforme al Art. 821 de la LEC.`;
+
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defRow.id]);
 
           await client.query(
             `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
              VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               embargoTxId + '-out',
-              defendantMeta!.id,
+              defRow.id,
               totalToEmbargo,
               nowIso,
               embargoConcept,
-              defendantMeta!.id,
-              defendantMeta!.name,
-              lockRes.rows[0].account_number,
+              defRow.id,
+              defendantName,
+              defendantAccount,
               'corp-deposito-judicial',
               'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
               'ES990001009988776655'
             ]
           );
 
-          await syncCourtLawsuitToSupabase(updatedLawsuit, client);
-        }, key);
+          // 4. Actualización dirigida exclusivamente a columnas de embargo sin sobrescribir columnas ajenas
+          const updatedLawsuitRes = await client.query(
+            `UPDATE demandas_judiciales
+             SET estado = 'embargo_preventivo',
+                 embargo_fecha = $2,
+                 embargo_importe = $3,
+                 embargo_transfer_id = $4,
+                 embargo_notas = $5,
+                 fecha_actualizacion = $2
+             WHERE id = $1
+             RETURNING *`,
+            [id, now, totalToEmbargo, embargoTxId, embargoNotes]
+          );
 
-        return {
-          success: true,
-          message: `Embargo preventivo de ${formatNumber(totalToEmbargo)} € trabado sobre las cuentas de ${defendantMeta!.name} con éxito (Art. 821 LEC).`,
-          lawsuit: updatedLawsuit,
-          transfer: escrowTransfer,
-          _postCommitData: {
-            confirmedAtIso: nowIso,
-            defendantId: defendantMeta!.id,
-            defendantName: defendantMeta!.name,
-            plaintiffId: plaintiffMeta!.id,
-            newDefendantBalance,
-            totalToEmbargo,
-            updatedLawsuit,
-            escrowTransfer
-          }
-        };
+          const updatedLawsuit = mapCourtLawsuitRowFromPg(updatedLawsuitRes.rows[0]);
+
+          // 5. Notificaciones atómicas dentro de la misma transacción PostgreSQL
+          const notifDefId = `notif_${embargoTxId}_embargo_def`;
+          const notifDefTitle = '⚖️ Auto de embargo preventivo cautelar';
+          const notifDefMsg = `El Magistrado-Juez ha decretado el embargo preventivo inmediato de ${formatNumber(totalToEmbargo)} € en tus cuentas bancarias en los Autos Cambiarios ${caseNumber} (Art. 821 LEC).`;
+
+          const notifPlainId = `notif_${embargoTxId}_embargo_plain`;
+          const notifPlainTitle = '⚖️ Embargo preventivo trabado con éxito';
+          const notifPlainMsg = `Se ha ejecutado la traba de embargo preventivo cautelar por ${formatNumber(totalToEmbargo)} € sobre los saldos del demandado ${defendantName} en el Juicio Cambiario ${caseNumber} (Art. 821 LEC).`;
+
+          await client.query(
+            `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
+             VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
+             ON CONFLICT (id) DO NOTHING`,
+            [notifDefId, defRow.id, notifDefTitle, notifDefMsg, now, embargoTxId]
+          );
+
+          await client.query(
+            `INSERT INTO notificaciones (id, user_id, title, message, type, read, created_at, related_order_id)
+             VALUES ($1, $2, $3, $4, 'transfer_received', false, $5, $6)
+             ON CONFLICT (id) DO NOTHING`,
+            [notifPlainId, plainRow.id, notifPlainTitle, notifPlainMsg, now, embargoTxId]
+          );
+
+          const escrowTransfer: Transfer = {
+            id: embargoTxId,
+            senderId: String(defRow.id),
+            senderName: defendantName,
+            senderAccount: defendantAccount,
+            receiverId: 'corp-deposito-judicial',
+            receiverName: 'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
+            receiverAccount: 'ES990001009988776655',
+            amount: totalToEmbargo,
+            concept: embargoConcept,
+            timestamp: nowIso
+          };
+
+          const notificationsCreated: AppNotification[] = [
+            {
+              id: notifDefId,
+              userId: String(defRow.id),
+              title: notifDefTitle,
+              message: notifDefMsg,
+              type: 'transfer_received',
+              read: false,
+              createdAt: nowIso,
+              relatedOrderId: embargoTxId
+            },
+            {
+              id: notifPlainId,
+              userId: String(plainRow.id),
+              title: notifPlainTitle,
+              message: notifPlainMsg,
+              type: 'transfer_received',
+              read: false,
+              createdAt: nowIso,
+              relatedOrderId: embargoTxId
+            }
+          ];
+
+          return {
+            success: true,
+            message: `Embargo preventivo de ${formatNumber(totalToEmbargo)} € trabado sobre las cuentas de ${defendantName} con éxito (Art. 821 LEC).`,
+            lawsuit: updatedLawsuit,
+            transfer: escrowTransfer,
+            _postCommitData: {
+              confirmedAtIso: nowIso,
+              defendantId: String(defRow.id),
+              defendantName,
+              plaintiffId: String(plainRow.id),
+              newDefendantBalance,
+              totalToEmbargo,
+              updatedLawsuit,
+              escrowTransfer,
+              notificationsCreated
+            }
+          };
+        }, key);
       } else {
         const localDb = readDb();
         if (!localDb.courtLawsuits) localDb.courtLawsuits = [];
@@ -45870,11 +47613,32 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
           err.statusCode = 404;
           throw err;
         }
+        if (localLawsuit.type !== 'cambiaria') {
+          const err: any = new Error('El embargo preventivo cautelar inmediato del Art. 821 LEC solo procede en Juicios Cambiarios.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (localLawsuit.status === 'pendiente_admision') {
+          const err: any = new Error('No es posible trabar un embargo preventivo mientras la demanda no haya sido admitida a trámite (estado actual: pendiente_admision).');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (localLawsuit.status === 'embargo_preventivo' || Boolean(localLawsuit.embargoTransferId) || Boolean(localLawsuit.embargoDate)) {
+          const err: any = new Error('El embargo preventivo ya ha sido trabado previamente en este procedimiento.');
+          err.statusCode = 400;
+          throw err;
+        }
         if (localLawsuit.status === 'ejecutada' || localLawsuit.status === 'allanada_pagada' || localLawsuit.status === 'desestimada' || localLawsuit.status === 'inadmitida') {
           const err: any = new Error('El procedimiento ya está resuelto o archivado.');
           err.statusCode = 400;
           throw err;
         }
+        if (localLawsuit.status !== 'admitida' && (localLawsuit.status as any) !== 'admitida_a_tramite') {
+          const err: any = new Error(`No procede decretar el embargo preventivo en el estado actual del procedimiento (${localLawsuit.status}).`);
+          err.statusCode = 400;
+          throw err;
+        }
+
         const localDefendant = (localDb.users || []).find(u => u.id === localLawsuit.defendantId);
         const localPlaintiff = (localDb.users || []).find(u => u.id === localLawsuit.plaintiffId);
         if (!localDefendant || !localPlaintiff) {
@@ -45883,12 +47647,41 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
           throw err;
         }
 
-        localLawsuit.status = updatedLawsuit.status;
-        localLawsuit.embargoDate = updatedLawsuit.embargoDate;
-        localLawsuit.embargoAmount = updatedLawsuit.embargoAmount;
-        localLawsuit.embargoTransferId = updatedLawsuit.embargoTransferId;
-        localLawsuit.embargoNotes = updatedLawsuit.embargoNotes;
-        localLawsuit.updatedAt = updatedLawsuit.updatedAt;
+        const totalToEmbargo = localLawsuit.totalClaimAmount || Number((localLawsuit.claimedAmount * 1.30).toFixed(2));
+        if (!Number.isFinite(totalToEmbargo) || totalToEmbargo <= 0) {
+          const err: any = new Error('El importe a embargar no es válido.');
+          err.statusCode = 400;
+          throw err;
+        }
+        if (Number(localDefendant.balance || 0) < totalToEmbargo) {
+          const err: any = new Error(
+            `Saldo bancario insuficiente del demandado (${formatNumber(Number(localDefendant.balance || 0))} € disponibles). Se requieren ${formatNumber(totalToEmbargo)} € para trabar el embargo preventivo (Art. 821 LEC).`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const embargoTxId = generateId('tx');
+        const embargoConcept = `Traba de Embargo Preventivo Cautelar (Art. 821 LEC) - Autos Cambiarios ${localLawsuit.caseNumber}`;
+        const escrowTransfer: Transfer = {
+          id: embargoTxId,
+          senderId: localDefendant.id,
+          senderName: localDefendant.name,
+          senderAccount: localDefendant.accountNumber,
+          receiverId: 'corp-deposito-judicial',
+          receiverName: 'Cuenta General de Consignaciones y Depósitos Judiciales (Juzgado)',
+          receiverAccount: 'ES990001009988776655',
+          amount: totalToEmbargo,
+          concept: embargoConcept,
+          timestamp: nowIso
+        };
+
+        localLawsuit.status = 'embargo_preventivo';
+        localLawsuit.embargoDate = nowIso;
+        localLawsuit.embargoAmount = totalToEmbargo;
+        localLawsuit.embargoTransferId = embargoTxId;
+        localLawsuit.embargoNotes = notes || `Auto Judicial de Embargo Preventivo Cautelar decretado y trabado sobre las cuentas y saldos bancarios del demandado (${localDefendant.name}) por importe de ${formatNumber(totalToEmbargo)} € (Principal + Intereses de demora procesal y costas) conforme al Art. 821 de la LEC.`;
+        localLawsuit.updatedAt = nowIso;
         localDefendant.balance = Number((localDefendant.balance - totalToEmbargo).toFixed(2));
         localDb.transfers.unshift(escrowTransfer);
 
@@ -45962,33 +47755,19 @@ app.post('/api/court/lawsuits/:id/preventative-embargo', requireTeacher, async (
             dbDirty = true;
           }
 
+          if (Array.isArray(postCommit.notificationsCreated)) {
+            for (const notif of postCommit.notificationsCreated) {
+              if (!freshDb.notifications.some(n => n.id === notif.id)) {
+                freshDb.notifications.unshift(notif);
+                dbDirty = true;
+              }
+            }
+          }
+
           if (dbDirty) {
             writeDb(freshDb);
           }
         }
-
-        await Promise.all([
-          addNotificationPersist(
-            freshDb,
-            postCommit.defendantId,
-            '⚖️ Auto de embargo preventivo cautelar',
-            `El Magistrado-Juez ha decretado el embargo preventivo inmediato de ${formatNumber(postCommit.totalToEmbargo)} € en tus cuentas bancarias en los Autos Cambiarios ${postCommit.updatedLawsuit.caseNumber} (Art. 821 LEC).`,
-            'transfer_received',
-            postCommit.escrowTransfer.id,
-            undefined,
-            { id: `notif_${postCommit.escrowTransfer.id}_embargo_def`, source: 'court/preventative-embargo:defendant' }
-          ),
-          addNotificationPersist(
-            freshDb,
-            postCommit.plaintiffId,
-            '⚖️ Embargo preventivo trabado con éxito',
-            `Se ha ejecutado la traba de embargo preventivo cautelar por ${formatNumber(postCommit.totalToEmbargo)} € sobre los saldos del demandado ${postCommit.defendantName} en el Juicio Cambiario ${postCommit.updatedLawsuit.caseNumber} (Art. 821 LEC).`,
-            'transfer_received',
-            postCommit.escrowTransfer.id,
-            undefined,
-            { id: `notif_${postCommit.escrowTransfer.id}_embargo_plain`, source: 'court/preventative-embargo:plaintiff' }
-          )
-        ]);
       } catch (localSyncErr) {
         console.error('[Court Embargo Post-COMMIT db.json Sync Warning]:', localSyncErr);
       }
@@ -46027,80 +47806,28 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
     return res.status(400).json({ error: 'payerId es requerido' });
   }
 
-  const preDb = readDb();
-  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
-  if (!lawsuitMeta && dbPool) {
+  let lawsuitMeta: CourtLawsuit | undefined;
+  let defendantMeta: User | undefined;
+  let plaintiffMeta: User | undefined;
+
+  if (dbPool) {
     try {
-      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
-      if (qRes && qRes.rows.length > 0) {
-        const r = qRes.rows[0];
-        const atts = r.archivos_adjuntos
-          ? (typeof r.archivos_adjuntos === 'string' ? JSON.parse(r.archivos_adjuntos) : r.archivos_adjuntos)
-          : [];
-        const pnData = r.pagare_datos
-          ? (typeof r.pagare_datos === 'string' ? JSON.parse(r.pagare_datos) : r.pagare_datos)
-          : undefined;
-        lawsuitMeta = {
-          id: String(r.id),
-          caseNumber: String(r.numero_autos),
-          courtName: String(r.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
-          type: String(r.tipo) as any,
-          subtype: r.subtipo ? String(r.subtipo) as any : undefined,
-          plaintiffId: String(r.demandante_id),
-          plaintiffName: String(r.demandante_nombre),
-          plaintiffNif: r.demandante_nif ? String(r.demandante_nif) : undefined,
-          plaintiffIban: r.demandante_iban ? String(r.demandante_iban) : undefined,
-          defendantId: String(r.demandado_id),
-          defendantName: String(r.demandado_nombre),
-          defendantNif: r.demandado_nif ? String(r.demandado_nif) : undefined,
-          defendantIban: r.demandado_iban ? String(r.demandado_iban) : undefined,
-          claimedAmount: Number(r.cuantia_reclamada || 0),
-          interestAndCostsAmount: Number(r.intereses_costas || 0),
-          totalClaimAmount: Number(r.cuantia_total || r.cuantia_reclamada || 0),
-          contractDate: r.fecha_contrato ? new Date(r.fecha_contrato).toISOString() : undefined,
-          goodsDescription: String(r.descripcion_bienes || ''),
-          facts: String(r.hechos || ''),
-          legalBasis: String(r.fundamentos_derecho || ''),
-          petitum: String(r.petitum || ''),
-          evidenceSummary: String(r.resumen_prueba || ''),
-          attachments: atts,
-          relatedOrderId: r.pedido_relacionado_id ? String(r.pedido_relacionado_id) : undefined,
-          promissoryNoteNumber: r.pagare_numero ? String(r.pagare_numero) : undefined,
-          promissoryNoteId: r.pagare_id ? String(r.pagare_id) : undefined,
-          promissoryNoteDueDate: r.pagare_vencimiento ? new Date(r.pagare_vencimiento).toISOString() : undefined,
-          promissoryNoteData: pnData,
-          status: String(r.estado) as any,
-          createdAt: r.fecha_creacion ? new Date(r.fecha_creacion).toISOString() : new Date().toISOString(),
-          updatedAt: r.fecha_actualizacion ? new Date(r.fecha_actualizacion).toISOString() : new Date().toISOString(),
-          admissionDate: r.fecha_admision ? new Date(r.fecha_admision).toISOString() : undefined,
-          admissionNotes: r.notas_admision ? String(r.notas_admision) : undefined,
-          resolutionDate: r.fecha_resolucion ? new Date(r.fecha_resolucion).toISOString() : undefined,
-          resolutionNotes: r.notas_resolucion ? String(r.notas_resolucion) : undefined,
-          judgeComments: r.comentarios_juez ? String(r.comentarios_juez) : undefined,
-          executionTransferId: r.transferencia_ejecucion_id ? String(r.transferencia_ejecucion_id) : undefined,
-          lawyerFeeAmount: r.minuta_abogado ? Number(r.minuta_abogado) : undefined,
-          lawyerFeeIva: r.minuta_iva ? Number(r.minuta_iva) : undefined,
-          lawyerFeeTotal: r.minuta_total ? Number(r.minuta_total) : undefined,
-          lawyerFeeInvoiceNumber: r.minuta_factura_num ? String(r.minuta_factura_num) : undefined,
-          embargoDate: r.embargo_fecha ? new Date(r.embargo_fecha).toISOString() : undefined,
-          embargoAmount: r.embargo_importe ? Number(r.embargo_importe) : undefined,
-          embargoTransferId: r.embargo_transfer_id ? String(r.embargo_transfer_id) : undefined,
-          embargoNotes: r.embargo_notas ? String(r.embargo_notas) : undefined,
-          defendantAnswered: Boolean(r.contestacion_realizada),
-          defendantAnswerDate: r.contestacion_fecha ? new Date(r.contestacion_fecha).toISOString() : undefined,
-          defendantAnswerType: r.contestacion_tipo ? String(r.contestacion_tipo) as any : undefined,
-          defendantAnswerFacts: r.contestacion_hechos ? String(r.contestacion_hechos) : undefined,
-          defendantDeadlineDate: r.plazo_limite_contestacion ? new Date(r.plazo_limite_contestacion).toISOString() : undefined,
-          defendantLawyerFeeAmount: r.minuta_demandado_base ? Number(r.minuta_demandado_base) : undefined,
-          defendantLawyerFeeIva: r.minuta_demandado_iva ? Number(r.minuta_demandado_iva) : undefined,
-          defendantLawyerFeeTotal: r.minuta_demandado_total ? Number(r.minuta_demandado_total) : undefined,
-          defendantLawyerFeeInvoiceNumber: r.minuta_demandado_factura_num ? String(r.minuta_demandado_factura_num) : undefined
-        };
+      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1 LIMIT 1', [id]);
+      if (!qRes || !Array.isArray(qRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
+      }
+      if (qRes.rows.length > 0) {
+        lawsuitMeta = mapCourtLawsuitRowFromPg(qRes.rows[0]);
       }
     } catch (e) {
-      console.warn('[Court Pay Settle] Error querying lawsuit from PG:', sanitizeDbErrorMessage(e));
+      console.error('[Court Pay Settle] Error querying lawsuit from PG:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    lawsuitMeta = (preDb.courtLawsuits || []).find(l => l.id === id);
   }
+
   if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado.' });
   }
@@ -46109,79 +47836,74 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
     return res.status(403).json({ error: 'Solo la parte demandada puede allanarse y liquidar la deuda procesal.' });
   }
 
+  const amountToPay = lawsuitMeta.claimedAmount;
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const idemKey = rawIdemKey || `court_pay_settle_${id}_${amountToPay}_${Math.floor(Date.now() / 4000)}`;
+
+  if (dbPool && rawIdemKey) {
+    try {
+      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [idemKey]);
+      if (existing && existing.rows && existing.rows.length > 0) {
+        const resp = existing.rows[0].respuesta;
+        if (resp && resp.__status !== 'pending') {
+          const { _postCommitData: _ignoredEarly, ...publicResp } = resp;
+          return res.status(200).json(publicResp);
+        }
+      }
+    } catch (e) {
+      // Continuar ejecución normal
+    }
+  }
+
   if (lawsuitMeta.status === 'allanada_pagada' || lawsuitMeta.status === 'ejecutada' || lawsuitMeta.status === 'inadmitida' || lawsuitMeta.status === 'desestimada') {
     return res.status(400).json({ error: 'Este procedimiento judicial ya ha sido satisfecho o cerrado previamente.' });
   }
 
-  let defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
-  let plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
-
-  if ((!defendantMeta || !plaintiffMeta) && dbPool) {
+  if (dbPool) {
     try {
-      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]);
-      if (uRes && uRes.rows) {
-        for (const uRow of uRes.rows) {
-          const uObj: User = {
-            id: uRow.id,
-            name: uRow.alumno || uRow.id,
-            username: uRow.usuario || uRow.id,
-            password: uRow.password || 'password123',
-            balance: Number(uRow.saldo || 0),
-            accountNumber: uRow.account_number || 'ES0000000000',
-            role: uRow.role || 'student',
-            level: uRow.level || 1
-          };
-          if (uObj.id === lawsuitMeta.defendantId && !defendantMeta) defendantMeta = uObj;
-          if (uObj.id === lawsuitMeta.plaintiffId && !plaintiffMeta) plaintiffMeta = uObj;
-        }
+      const uRes = await safeDbQuery(
+        'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1::text[])',
+        [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]
+      );
+      if (!uRes || !Array.isArray(uRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
+      }
+      for (const uRow of uRes.rows) {
+        const uObj: User = {
+          id: String(uRow.id),
+          name: String(uRow.alumno || uRow.id),
+          username: String(uRow.usuario || uRow.id),
+          password: String(uRow.password || 'password123'),
+          balance: Number(uRow.saldo || 0),
+          accountNumber: String(uRow.account_number || 'ES0000000000'),
+          role: (uRow.role || 'student') as any,
+          level: (Number(uRow.level || 1) as 1 | 2 | 3)
+        };
+        if (uObj.id === lawsuitMeta.defendantId) defendantMeta = uObj;
+        if (uObj.id === lawsuitMeta.plaintiffId) plaintiffMeta = uObj;
       }
     } catch (e) {
-      console.warn('[Court Pay Settle] Error querying missing users from PG:', sanitizeDbErrorMessage(e));
+      console.error('[Court Pay Settle] Error querying users from PG:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
+    plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
   }
 
   if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas en el sistema.' });
   }
 
-  const amountToPay = lawsuitMeta.claimedAmount;
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `court_pay_settle_${id}_${amountToPay}_${Math.floor(Date.now() / 4000)}`;
-
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       const now = new Date();
       const nowIso = now.toISOString();
       const txId = generateId('tx');
-      const concept = `Consignación y Pago Judicial - Autos ${lawsuitMeta!.caseNumber}`;
-
-      const newTransfer: Transfer = {
-        id: txId,
-        senderId: defendantMeta!.id,
-        senderName: defendantMeta!.name,
-        senderAccount: defendantMeta!.accountNumber,
-        receiverId: plaintiffMeta!.id,
-        receiverName: plaintiffMeta!.name,
-        receiverAccount: plaintiffMeta!.accountNumber,
-        amount: amountToPay,
-        concept,
-        timestamp: nowIso
-      };
-
-      const updatedLawsuit: CourtLawsuit = {
-        ...lawsuitMeta!,
-        status: 'allanada_pagada',
-        updatedAt: nowIso,
-        resolutionDate: nowIso,
-        resolutionNotes: `Allanamiento procesal íntegro del demandado (${defendantMeta!.name}) mediante consignación y abono bancario de ${formatNumber(amountToPay)} € en autos.`,
-        executionTransferId: txId
-      };
 
       if (dbPool) {
-        let newDefendantBalance = defendantMeta!.balance;
-        let newPlaintiffBalance = plaintiffMeta!.balance;
-
-        await withPostgresTransaction(async (client) => {
+        const txResult = await withPostgresTransaction(async (client) => {
           // ================= LOCK 1: DEMANDA JUDICIAL =================
           const lawsuitLockRes = await client.query(
             `SELECT id, estado, tipo, subtipo, demandado_id, demandante_id, cuantia_reclamada,
@@ -46199,7 +47921,10 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
           }
 
           const dbLawsuitRow = lawsuitLockRes.rows[0];
-          if (dbLawsuitRow.demandado_id !== payerId) {
+          const lockedDefId = String(dbLawsuitRow.demandado_id);
+          const lockedPlainId = String(dbLawsuitRow.demandante_id);
+
+          if (lockedDefId !== payerId) {
             const err: any = new Error('Solo la parte demandada puede allanarse y liquidar la deuda procesal.');
             err.statusCode = 403;
             throw err;
@@ -46212,15 +47937,18 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
             throw err;
           }
 
+          const txAmountToPay = Number(dbLawsuitRow.cuantia_reclamada || 0);
+          const txCaseNumber = String(dbLawsuitRow.numero_autos || id);
+
           // ================= LOCK 2: CUENTAS ORDENADAS LEXICOGRÁFICAMENTE =================
-          const orderedIds = [defendantMeta!.id, plaintiffMeta!.id].sort();
+          const orderedIds = [lockedDefId, lockedPlainId].sort();
           const lockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE`,
             [orderedIds]
           );
 
-          const defRow = lockRes.rows.find(r => r.id === defendantMeta!.id);
-          const plainRow = lockRes.rows.find(r => r.id === plaintiffMeta!.id);
+          const defRow = lockRes.rows.find(r => r.id === lockedDefId);
+          const plainRow = lockRes.rows.find(r => r.id === lockedPlainId);
 
           if (!defRow || !plainRow) {
             const err: any = new Error('Cuentas no encontradas en la base de datos');
@@ -46228,36 +47956,43 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
             throw err;
           }
 
+          const defName = String(defRow.alumno || lockedDefId);
+          const defAccount = String(defRow.account_number || 'ES0000000000');
+          const plainName = String(plainRow.alumno || lockedPlainId);
+          const plainAccount = String(plainRow.account_number || 'ES0000000000');
+
           const defBal = Number(defRow.saldo);
-          if (defBal < amountToPay) {
+          if (defBal < txAmountToPay) {
             const err: any = new Error(
-              `Saldo bancario insuficiente (${formatCurrency(defBal)} disponibles). Se requieren ${formatCurrency(amountToPay)} para consignar y liquidar la demanda judicial.`
+              `Saldo bancario insuficiente (${formatCurrency(defBal)} disponibles). Se requieren ${formatCurrency(txAmountToPay)} para consignar y liquidar la demanda judicial.`
             );
             err.statusCode = 400;
             throw err;
           }
 
-          newDefendantBalance = Math.round((defBal - amountToPay) * 100) / 100;
-          newPlaintiffBalance = Math.round((Number(plainRow.saldo) + amountToPay) * 100) / 100;
+          const newDefendantBalance = Math.round((defBal - txAmountToPay) * 100) / 100;
+          const newPlaintiffBalance = Math.round((Number(plainRow.saldo) + txAmountToPay) * 100) / 100;
+          const concept = `Consignación y Pago Judicial - Autos ${txCaseNumber}`;
+          const resNotes = `Allanamiento procesal íntegro del demandado (${defName}) mediante consignación y abono bancario de ${formatNumber(txAmountToPay)} € en autos.`;
 
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
-          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta!.id]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
+          await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
 
           await client.query(
             `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
              VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               txId + '-out',
-              defendantMeta!.id,
-              amountToPay,
+              lockedDefId,
+              txAmountToPay,
               nowIso,
               concept,
-              defendantMeta!.id,
-              defendantMeta!.name,
-              defRow.account_number,
-              plaintiffMeta!.id,
-              plaintiffMeta!.name,
-              plainRow.account_number
+              lockedDefId,
+              defName,
+              defAccount,
+              lockedPlainId,
+              plainName,
+              plainAccount
             ]
           );
 
@@ -46266,38 +48001,73 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
              VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
             [
               txId + '-in',
-              plaintiffMeta!.id,
-              amountToPay,
+              lockedPlainId,
+              txAmountToPay,
               nowIso,
               concept,
-              defendantMeta!.id,
-              defendantMeta!.name,
-              defRow.account_number,
-              plaintiffMeta!.id,
-              plaintiffMeta!.name,
-              plainRow.account_number
+              lockedDefId,
+              defName,
+              defAccount,
+              lockedPlainId,
+              plainName,
+              plainAccount
             ]
           );
 
-          await syncCourtLawsuitToSupabase(updatedLawsuit, client);
+          const updatedRes = await client.query(
+            `UPDATE demandas_judiciales
+             SET estado = 'allanada_pagada',
+                 fecha_actualizacion = $2,
+                 fecha_resolucion = $2,
+                 notas_resolucion = $3,
+                 transferencia_ejecucion_id = $4
+             WHERE id = $1
+             RETURNING *`,
+            [id, now, resNotes, txId]
+          );
+          const updatedLawsuit = mapCourtLawsuitRowFromPg(updatedRes.rows[0]);
+
+          const newTransfer: Transfer = {
+            id: txId,
+            senderId: lockedDefId,
+            senderName: defName,
+            senderAccount: defAccount,
+            receiverId: lockedPlainId,
+            receiverName: plainName,
+            receiverAccount: plainAccount,
+            amount: txAmountToPay,
+            concept,
+            timestamp: nowIso
+          };
+
+          return {
+            updatedLawsuit,
+            newTransfer,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            txAmountToPay,
+            defId: lockedDefId,
+            defName,
+            plainId: lockedPlainId
+          };
         }, key);
 
         return {
           success: true,
-          message: `Deuda judicial satisfecha con éxito por ${formatNumber(amountToPay)} €. Autos archivados por allanamiento.`,
-          lawsuit: updatedLawsuit,
-          transfer: newTransfer,
-          newBalance: newDefendantBalance,
+          message: `Deuda judicial satisfecha con éxito por ${formatNumber(txResult.txAmountToPay)} €. Autos archivados por allanamiento.`,
+          lawsuit: txResult.updatedLawsuit,
+          transfer: txResult.newTransfer,
+          newBalance: txResult.newDefendantBalance,
           _postCommitData: {
             confirmedAtIso: nowIso,
-            defendantId: defendantMeta!.id,
-            defendantName: defendantMeta!.name,
-            plaintiffId: plaintiffMeta!.id,
-            newDefendantBalance,
-            newPlaintiffBalance,
-            amountToPay,
-            updatedLawsuit,
-            newTransfer
+            defendantId: txResult.defId,
+            defendantName: txResult.defName,
+            plaintiffId: txResult.plainId,
+            newDefendantBalance: txResult.newDefendantBalance,
+            newPlaintiffBalance: txResult.newPlaintiffBalance,
+            amountToPay: txResult.txAmountToPay,
+            updatedLawsuit: txResult.updatedLawsuit,
+            newTransfer: txResult.newTransfer
           }
         };
       } else {
@@ -46331,15 +48101,31 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
           throw err;
         }
 
-        localLawsuit.status = updatedLawsuit.status;
-        localLawsuit.updatedAt = updatedLawsuit.updatedAt;
-        localLawsuit.resolutionDate = updatedLawsuit.resolutionDate;
-        localLawsuit.resolutionNotes = updatedLawsuit.resolutionNotes;
-        localLawsuit.executionTransferId = updatedLawsuit.executionTransferId;
+        const concept = `Consignación y Pago Judicial - Autos ${localLawsuit.caseNumber}`;
+        const resNotes = `Allanamiento procesal íntegro del demandado (${localDefendant.name}) mediante consignación y abono bancario de ${formatNumber(amountToPay)} € en autos.`;
+
+        localLawsuit.status = 'allanada_pagada';
+        localLawsuit.updatedAt = nowIso;
+        localLawsuit.resolutionDate = nowIso;
+        localLawsuit.resolutionNotes = resNotes;
+        localLawsuit.executionTransferId = txId;
+
+        const localTransfer: Transfer = {
+          id: txId,
+          senderId: localDefendant.id,
+          senderName: localDefendant.name,
+          senderAccount: localDefendant.accountNumber,
+          receiverId: localPlaintiff.id,
+          receiverName: localPlaintiff.name,
+          receiverAccount: localPlaintiff.accountNumber,
+          amount: amountToPay,
+          concept,
+          timestamp: nowIso
+        };
 
         localDefendant.balance = Number((localDefendant.balance - amountToPay).toFixed(2));
         localPlaintiff.balance = Number((localPlaintiff.balance + amountToPay).toFixed(2));
-        localDb.transfers.unshift(newTransfer);
+        localDb.transfers.unshift(localTransfer);
 
         addNotification(
           localDb,
@@ -46365,7 +48151,7 @@ app.post('/api/court/lawsuits/:id/pay-settle', requireAuth, async (req, res) => 
           success: true,
           message: `Deuda judicial satisfecha con éxito por ${formatNumber(amountToPay)} €. Autos archivados por allanamiento.`,
           lawsuit: localLawsuit,
-          transfer: newTransfer,
+          transfer: localTransfer,
           newBalance: localDefendant.balance
         };
       }
@@ -46507,76 +48293,26 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     }
   }
 
-  const preDb = readDb();
-  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
-  if (!lawsuitMeta && dbPool) {
+  let lawsuitMeta: CourtLawsuit | undefined;
+  let defendantMeta: User | undefined;
+  let plaintiffMeta: User | undefined;
+
+  if (dbPool) {
     try {
-      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
-      if (qRes && qRes.rows.length > 0) {
-        const row = qRes.rows[0];
-        const atts = row.archivos_adjuntos
-          ? (typeof row.archivos_adjuntos === 'string' ? JSON.parse(row.archivos_adjuntos) : row.archivos_adjuntos)
-          : [];
-        const pnData = row.pagare_datos
-          ? (typeof row.pagare_datos === 'string' ? JSON.parse(row.pagare_datos) : row.pagare_datos)
-          : undefined;
-        lawsuitMeta = {
-          id: String(row.id),
-          caseNumber: String(row.numero_autos),
-          courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
-          type: String(row.tipo) as any,
-          subtype: row.subtipo ? String(row.subtipo) as any : undefined,
-          plaintiffId: String(row.demandante_id),
-          plaintiffName: String(row.demandante_nombre),
-          plaintiffNif: row.demandante_nif ? String(row.demandante_nif) : undefined,
-          plaintiffIban: row.demandante_iban ? String(row.demandante_iban) : undefined,
-          defendantId: String(row.demandado_id),
-          defendantName: String(row.demandado_nombre),
-          defendantNif: row.demandado_nif ? String(row.demandado_nif) : undefined,
-          defendantIban: row.demandado_iban ? String(row.demandado_iban) : undefined,
-          claimedAmount: Number(row.cuantia_reclamada || 0),
-          interestAndCostsAmount: Number(row.intereses_costas || 0),
-          totalClaimAmount: Number(row.cuantia_total || row.cuantia_reclamada || 0),
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : undefined,
-          goodsDescription: String(row.descripcion_bienes || ''),
-          facts: String(row.hechos || ''),
-          legalBasis: String(row.fundamentos_derecho || ''),
-          petitum: String(row.petitum || ''),
-          evidenceSummary: String(row.resumen_prueba || ''),
-          attachments: atts,
-          status: String(row.estado) as any,
-          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-          updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString(),
-          admissionDate: row.fecha_admision ? new Date(row.fecha_admision).toISOString() : undefined,
-          defendantDeadlineDate: row.plazo_limite_contestacion ? new Date(row.plazo_limite_contestacion).toISOString() : undefined,
-          defendantAnswered: Boolean(row.contestacion_realizada),
-          defendantAnswerDate: row.contestacion_fecha ? new Date(row.contestacion_fecha).toISOString() : undefined,
-          defendantAnswerType: row.contestacion_tipo ? String(row.contestacion_tipo) as any : undefined,
-          defendantAnswerFacts: row.contestacion_hechos ? String(row.contestacion_hechos) : undefined,
-          promissoryNoteId: row.pagare_id ? String(row.pagare_id) : undefined,
-          promissoryNoteNumber: row.pagare_numero ? String(row.pagare_numero) : undefined,
-          promissoryNoteData: pnData,
-          embargoDate: row.embargo_fecha ? new Date(row.embargo_fecha).toISOString() : undefined,
-          embargoAmount: row.embargo_importe ? Number(row.embargo_importe) : undefined,
-          embargoTransferId: row.embargo_transfer_id ? String(row.embargo_transfer_id) : undefined,
-          embargoNotes: row.embargo_notas ? String(row.embargo_notas) : undefined,
-          lawyerFeeAmount: row.minuta_base ? Number(row.minuta_base) : undefined,
-          lawyerFeeIva: row.minuta_iva ? Number(row.minuta_iva) : undefined,
-          lawyerFeeTotal: row.minuta_total ? Number(row.minuta_total) : undefined,
-          lawyerFeeInvoiceNumber: row.minuta_factura_num ? String(row.minuta_factura_num) : undefined,
-          defendantLawyerFeeAmount: row.minuta_demandado_base ? Number(row.minuta_demandado_base) : undefined,
-          defendantLawyerFeeIva: row.minuta_demandado_iva ? Number(row.minuta_demandado_iva) : undefined,
-          defendantLawyerFeeTotal: row.minuta_demandado_total ? Number(row.minuta_demandado_total) : undefined,
-          defendantLawyerFeeInvoiceNumber: row.minuta_demandado_factura_num ? String(row.minuta_demandado_factura_num) : undefined,
-          resolutionDate: row.fecha_resolucion ? new Date(row.fecha_resolucion).toISOString() : undefined,
-          resolutionNotes: row.resolucion_notas ? String(row.resolucion_notas) : undefined,
-          judgeComments: row.comentarios_juez ? String(row.comentarios_juez) : undefined,
-          executionTransferId: row.transferencia_ejecucion_id ? String(row.transferencia_ejecucion_id) : undefined
-        };
+      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1 LIMIT 1', [id]);
+      if (!qRes || !Array.isArray(qRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
+      }
+      if (qRes.rows.length > 0) {
+        lawsuitMeta = mapCourtLawsuitRowFromPg(qRes.rows[0]);
       }
     } catch (err) {
-      console.warn('[Defendant Answer] Error reading lawsuit from PG:', err);
+      console.error('[Defendant Answer] Error reading lawsuit from PG:', sanitizeDbErrorMessage(err));
+      return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    lawsuitMeta = (preDb.courtLawsuits || []).find(l => l.id === id);
   }
 
   if (!lawsuitMeta) {
@@ -46622,32 +48358,38 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
     return res.status(400).json({ error: 'En demanda cambiaria, el demandado solo puede alegar: que ya ha pagado o que no ha pagado pero que lo hace en ese momento.' });
   }
 
-  const preUsers = preDb.users || [];
-  let defendantMeta = preUsers.find(u => u.id === lawsuitMeta!.defendantId);
-  let plaintiffMeta = preUsers.find(u => u.id === lawsuitMeta!.plaintiffId);
-
-  if ((!defendantMeta || !plaintiffMeta) && dbPool) {
+  if (dbPool) {
     try {
-      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]);
-      if (uRes && uRes.rows) {
-        for (const uRow of uRes.rows) {
-          const uObj: User = {
-            id: uRow.id,
-            name: uRow.alumno || uRow.id,
-            username: uRow.usuario || uRow.id,
-            password: uRow.password || 'password123',
-            balance: Number(uRow.saldo || 0),
-            accountNumber: uRow.account_number || 'ES0000000000',
-            role: uRow.role || 'student',
-            level: uRow.level || 1
-          };
-          if (uObj.id === lawsuitMeta.defendantId && !defendantMeta) defendantMeta = uObj;
-          if (uObj.id === lawsuitMeta.plaintiffId && !plaintiffMeta) plaintiffMeta = uObj;
-        }
+      const uRes = await safeDbQuery(
+        'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1::text[])',
+        [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]
+      );
+      if (!uRes || !Array.isArray(uRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
+      }
+      for (const uRow of uRes.rows) {
+        const uObj: User = {
+          id: String(uRow.id),
+          name: String(uRow.alumno || uRow.id),
+          username: String(uRow.usuario || uRow.id),
+          password: String(uRow.password || 'password123'),
+          balance: Number(uRow.saldo || 0),
+          accountNumber: String(uRow.account_number || 'ES0000000000'),
+          role: (uRow.role || 'student') as any,
+          level: (Number(uRow.level || 1) as 1 | 2 | 3)
+        };
+        if (uObj.id === lawsuitMeta.defendantId) defendantMeta = uObj;
+        if (uObj.id === lawsuitMeta.plaintiffId) plaintiffMeta = uObj;
       }
     } catch (e) {
-      console.warn('[Defendant Answer] Error querying missing users from PG:', e);
+      console.error('[Defendant Answer] Error querying users from PG:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    const preUsers = preDb.users || [];
+    defendantMeta = preUsers.find(u => u.id === lawsuitMeta!.defendantId);
+    plaintiffMeta = preUsers.find(u => u.id === lawsuitMeta!.plaintiffId);
   }
 
   if (!defendantMeta || !plaintiffMeta) {
@@ -46660,14 +48402,7 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
       const nowIso = now.toISOString();
 
       if (dbPool) {
-        let newDefendantBalance = defendantMeta!.balance;
-        let newPlaintiffBalance = plaintiffMeta!.balance;
-        const createdTransfers: Transfer[] = [];
-        let lawyerFeeDetails: any = null;
-        let paymentTransfer: Transfer | null = null;
-        const updatedLawsuit: CourtLawsuit = { ...lawsuitMeta! };
-
-        await withPostgresTransaction(async (client) => {
+        const txResult = await withPostgresTransaction(async (client) => {
           // ================= LOCK 1: DEMANDA JUDICIAL =================
           const lawsuitLockRes = await client.query(
             `SELECT id, estado, demandado_id, demandante_id, cuantia_reclamada, cuantia_total,
@@ -46686,8 +48421,10 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
           }
 
           const dbLawsuitRow = lawsuitLockRes.rows[0];
+          const lockedDefId = String(dbLawsuitRow.demandado_id);
+          const lockedPlainId = String(dbLawsuitRow.demandante_id);
 
-          if (dbLawsuitRow.demandado_id !== defendantId) {
+          if (lockedDefId !== defendantId) {
             const err: any = new Error('Solo la parte demandada de estos autos puede formular contestación o alegaciones.');
             err.statusCode = 403;
             throw err;
@@ -46721,8 +48458,8 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
 
           // ================= LOCK 2: CUENTAS ORDENADAS LEXICOGRÁFICAMENTE =================
           const accountIdsToLock = answerType === 'cambiaria_paga_ahora'
-            ? [defendantMeta!.id, plaintiffMeta!.id].sort()
-            : [defendantMeta!.id];
+            ? [lockedDefId, lockedPlainId].sort()
+            : [lockedDefId];
 
           const accountsLockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level
@@ -46733,28 +48470,42 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             [accountIdsToLock]
           );
 
-          const defRow = accountsLockRes.rows.find(r => r.id === defendantMeta!.id);
-          const plainRow = accountsLockRes.rows.find(r => r.id === plaintiffMeta!.id);
+          const defRow = accountsLockRes.rows.find(r => r.id === lockedDefId);
+          const plainRow = accountsLockRes.rows.find(r => r.id === lockedPlainId);
 
           if (!defRow) {
-            const err: any = new Error(`Cuenta bancaria del demandado (${defendantMeta!.id}) no encontrada en PostgreSQL.`);
+            const err: any = new Error(`Cuenta bancaria del demandado (${lockedDefId}) no encontrada en PostgreSQL.`);
             err.statusCode = 404;
             throw err;
           }
 
           if (answerType === 'cambiaria_paga_ahora' && !plainRow) {
-            const err: any = new Error(`Cuenta bancaria del demandante (${plaintiffMeta!.id}) no encontrada en PostgreSQL.`);
+            const err: any = new Error(`Cuenta bancaria del demandante (${lockedPlainId}) no encontrada en PostgreSQL.`);
             err.statusCode = 404;
             throw err;
           }
 
-          const claimedAmount = Number(dbLawsuitRow.cuantia_reclamada || updatedLawsuit.claimedAmount || 0);
+          const defName = String(defRow.alumno || lockedDefId);
+          const defAccount = String(defRow.account_number || 'ES0000000000');
+          const plainName = plainRow ? String(plainRow.alumno || lockedPlainId) : String(plaintiffMeta!.name);
+          const plainAccount = plainRow ? String(plainRow.account_number || 'ES0000000000') : String(plaintiffMeta!.accountNumber);
+
+          let newDefendantBalance = Number(defRow.saldo);
+          let newPlaintiffBalance = plainRow ? Number(plainRow.saldo) : Number(plaintiffMeta!.balance);
+          const createdTransfers: Transfer[] = [];
+          let lawyerFeeDetails: any = null;
+          let paymentTransfer: Transfer | null = null;
+          let updatedLawsuit: CourtLawsuit;
+
+          const claimedAmount = Number(dbLawsuitRow.cuantia_reclamada || 0);
+          const caseNumber = String(dbLawsuitRow.numero_autos || id);
+          const defAttachmentsJson = validAttachments.length > 0 ? JSON.stringify(validAttachments) : null;
 
           if (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado') {
             const lawyerFeeBase = Number((claimedAmount * 0.15).toFixed(2));
             const lawyerFeeIva = Number((lawyerFeeBase * 0.21).toFixed(2));
             const lawyerFeeTotal = Number((lawyerFeeBase + lawyerFeeIva).toFixed(2));
-            const invNum = `FRA-ABOG-DEF-${(updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos || '').replace(/[^0-9]/g, '').slice(0, 8)}`;
+            const invNum = `FRA-ABOG-DEF-${caseNumber.replace(/[^0-9]/g, '').slice(0, 8)}`;
 
             const defBal = Number(defRow.saldo);
             if (defBal < lawyerFeeTotal) {
@@ -46764,25 +48515,25 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             }
 
             newDefendantBalance = Number((defBal - lawyerFeeTotal).toFixed(2));
-            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
+            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
 
             const feeTxId = generateId('tx');
             const feeConcept = answerType === 'ordinaria_contestacion'
-              ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`
-              : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos} [Factura ${invNum}]`;
+              ? `Minuta Letrado Defensa (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Contestación Demanda ordinaria ${caseNumber} [Factura ${invNum}]`
+              : `Minuta Letrado Oposición Cambiaria (15% s/ ${formatNumber(claimedAmount)} €) + IVA 21% - Oposición Juicio Cambiario ${caseNumber} [Factura ${invNum}]`;
 
             await client.query(
               `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
                 feeTxId + '-out',
-                defendantMeta!.id,
+                lockedDefId,
                 lawyerFeeTotal,
                 nowIso,
                 feeConcept,
-                defendantMeta!.id,
-                defendantMeta!.name,
-                defRow.account_number || defendantMeta!.accountNumber,
+                lockedDefId,
+                defName,
+                defAccount,
                 'corp-despacho-abogados',
                 'Despacho Jurídico & Letrados Procesales S.L.P.',
                 'ES980001004455667788'
@@ -46791,9 +48542,9 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
 
             const lawyerTransfer: Transfer = {
               id: feeTxId,
-              senderId: defendantMeta!.id,
-              senderName: defendantMeta!.name,
-              senderAccount: defRow.account_number || defendantMeta!.accountNumber,
+              senderId: lockedDefId,
+              senderName: defName,
+              senderAccount: defAccount,
               receiverId: 'corp-despacho-abogados',
               receiverName: 'Despacho Jurídico & Letrados Procesales S.L.P.',
               receiverAccount: 'ES980001004455667788',
@@ -46803,18 +48554,27 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             };
             createdTransfers.push(lawyerTransfer);
 
-            updatedLawsuit.defendantAnswered = true;
-            updatedLawsuit.defendantAnswerDate = nowIso;
-            updatedLawsuit.defendantAnswerType = answerType;
-            updatedLawsuit.defendantAnswerFacts = facts || (answerType === 'ordinaria_contestacion' ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.' : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
-            updatedLawsuit.defendantAnswerAttachments = validAttachments;
-            updatedLawsuit.defendantLawyerFeeAmount = lawyerFeeBase;
-            updatedLawsuit.defendantLawyerFeeIva = lawyerFeeIva;
-            updatedLawsuit.defendantLawyerFeeTotal = lawyerFeeTotal;
-            updatedLawsuit.defendantLawyerFeeInvoiceNumber = invNum;
-            updatedLawsuit.updatedAt = nowIso;
+            const answerFactsText = facts || (answerType === 'ordinaria_contestacion'
+              ? 'Contestación a la demanda presentada por la representación procesal de la parte demandada.'
+              : 'Oposición al juicio cambiario: El demandado alega que ya ha satisfecho el pagaré reclamado.');
 
-            await syncCourtLawsuitToSupabase(updatedLawsuit, client);
+            const updRes = await client.query(
+              `UPDATE demandas_judiciales
+               SET contestacion_realizada = TRUE,
+                   contestacion_fecha = $2,
+                   contestacion_tipo = $3,
+                   contestacion_hechos = $4,
+                   contestacion_adjuntos = $5,
+                   minuta_demandado_base = $6,
+                   minuta_demandado_iva = $7,
+                   minuta_demandado_total = $8,
+                   minuta_demandado_factura_num = $9,
+                   fecha_actualizacion = $2
+               WHERE id = $1
+               RETURNING *`,
+              [id, now, answerType, answerFactsText, defAttachmentsJson, lawyerFeeBase, lawyerFeeIva, lawyerFeeTotal, invNum]
+            );
+            updatedLawsuit = mapCourtLawsuitRowFromPg(updRes.rows[0]);
 
             lawyerFeeDetails = {
               amount: lawyerFeeBase,
@@ -46826,53 +48586,53 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
             // answerType === 'cambiaria_paga_ahora'
             const amountToPay = claimedAmount;
             const payTxId = generateId('tx');
-            const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos}`;
-            const embargoTxId = updatedLawsuit.embargoTransferId || dbLawsuitRow.embargo_transfer_id;
-            const embargoAmt = Number(updatedLawsuit.embargoAmount || dbLawsuitRow.embargo_importe || 0);
+            const payConcept = `Abono y Liquidación Inmediata de Pagaré Reclamado - Autos Cambiarios ${caseNumber}`;
+            const embargoTxId = dbLawsuitRow.embargo_transfer_id ? String(dbLawsuitRow.embargo_transfer_id) : '';
+            const embargoAmt = Number(dbLawsuitRow.embargo_importe || 0);
 
             if (embargoTxId && embargoAmt > 0) {
               // Fondos ya retenidos preventivamente en depósito judicial
               newPlaintiffBalance = Number((Number(plainRow!.saldo) + amountToPay).toFixed(2));
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta!.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-in',
-                  plaintiffMeta!.id,
+                  lockedPlainId,
                   amountToPay,
                   nowIso,
                   payConcept,
                   'corp-deposito-judicial',
                   'Cuenta General de Depósitos Judiciales (Juzgado)',
                   'ES990001009988776655',
-                  plaintiffMeta!.id,
-                  plaintiffMeta!.name,
-                  plainRow!.account_number || plaintiffMeta!.accountNumber
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
 
               const excess = Number((embargoAmt - amountToPay).toFixed(2));
               if (excess > 0) {
                 newDefendantBalance = Number((Number(defRow.saldo) + excess).toFixed(2));
-                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
+                await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
 
                 await client.query(
                   `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                    VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                   [
                     payTxId + '-excess-in',
-                    defendantMeta!.id,
+                    lockedDefId,
                     excess,
                     nowIso,
-                    `Devolución de exceso de retención cautelar preventiva judicial - Autos ${updatedLawsuit.caseNumber || dbLawsuitRow.numero_autos}`,
+                    `Devolución de exceso de retención cautelar preventiva judicial - Autos ${caseNumber}`,
                     'corp-deposito-judicial',
                     'Cuenta General de Depósitos Judiciales (Juzgado)',
                     'ES990001009988776655',
-                    defendantMeta!.id,
-                    defendantMeta!.name,
-                    defRow.account_number || defendantMeta!.accountNumber
+                    lockedDefId,
+                    defName,
+                    defAccount
                   ]
                 );
               }
@@ -46882,9 +48642,9 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
                 senderId: 'corp-deposito-judicial',
                 senderName: 'Cuenta General de Depósitos Judiciales (Juzgado)',
                 senderAccount: 'ES990001009988776655',
-                receiverId: plaintiffMeta!.id,
-                receiverName: plaintiffMeta!.name,
-                receiverAccount: plainRow!.account_number || plaintiffMeta!.accountNumber,
+                receiverId: lockedPlainId,
+                receiverName: plainName,
+                receiverAccount: plainAccount,
                 amount: amountToPay,
                 concept: payConcept,
                 timestamp: nowIso
@@ -46902,24 +48662,24 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
               newDefendantBalance = Number((defBal - amountToPay).toFixed(2));
               newPlaintiffBalance = Number((Number(plainRow!.saldo) + amountToPay).toFixed(2));
 
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendantMeta!.id]);
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiffMeta!.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-out',
-                  defendantMeta!.id,
+                  lockedDefId,
                   amountToPay,
                   nowIso,
                   payConcept,
-                  defendantMeta!.id,
-                  defendantMeta!.name,
-                  defRow.account_number || defendantMeta!.accountNumber,
-                  plaintiffMeta!.id,
-                  plaintiffMeta!.name,
-                  plainRow!.account_number || plaintiffMeta!.accountNumber
+                  lockedDefId,
+                  defName,
+                  defAccount,
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
 
@@ -46928,27 +48688,27 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   payTxId + '-in',
-                  plaintiffMeta!.id,
+                  lockedPlainId,
                   amountToPay,
                   nowIso,
                   payConcept,
-                  defendantMeta!.id,
-                  defendantMeta!.name,
-                  defRow.account_number || defendantMeta!.accountNumber,
-                  plaintiffMeta!.id,
-                  plaintiffMeta!.name,
-                  plainRow!.account_number || plaintiffMeta!.accountNumber
+                  lockedDefId,
+                  defName,
+                  defAccount,
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
 
               paymentTransfer = {
                 id: payTxId,
-                senderId: defendantMeta!.id,
-                senderName: defendantMeta!.name,
-                senderAccount: defRow.account_number || defendantMeta!.accountNumber,
-                receiverId: plaintiffMeta!.id,
-                receiverName: plaintiffMeta!.name,
-                receiverAccount: plainRow!.account_number || plaintiffMeta!.accountNumber,
+                senderId: lockedDefId,
+                senderName: defName,
+                senderAccount: defAccount,
+                receiverId: lockedPlainId,
+                receiverName: plainName,
+                receiverAccount: plainAccount,
                 amount: amountToPay,
                 concept: payConcept,
                 timestamp: nowIso
@@ -46956,35 +48716,55 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
               createdTransfers.push(paymentTransfer);
             }
 
-            updatedLawsuit.defendantAnswered = true;
-            updatedLawsuit.defendantAnswerDate = nowIso;
-            updatedLawsuit.defendantAnswerType = 'cambiaria_paga_ahora';
-            updatedLawsuit.defendantAnswerFacts = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
-            updatedLawsuit.defendantAnswerAttachments = validAttachments;
-            updatedLawsuit.status = 'allanada_pagada';
-            updatedLawsuit.resolutionDate = nowIso;
-            updatedLawsuit.resolutionNotes = `Allanamiento y pago voluntario del demandado (${defendantMeta!.name}) abonando ${formatNumber(amountToPay)} € en autos.`;
-            updatedLawsuit.executionTransferId = payTxId;
-            updatedLawsuit.updatedAt = nowIso;
+            const answerFactsText = facts || 'El demandado comparece manifestando que no había pagado el pagaré y procediendo en este acto a su abono voluntario e íntegro en autos.';
+            const resNotesText = `Allanamiento y pago voluntario del demandado (${defName}) abonando ${formatNumber(amountToPay)} € en autos.`;
 
-            await syncCourtLawsuitToSupabase(updatedLawsuit, client);
+            const updRes = await client.query(
+              `UPDATE demandas_judiciales
+               SET contestacion_realizada = TRUE,
+                   contestacion_fecha = $2,
+                   contestacion_tipo = 'cambiaria_paga_ahora',
+                   contestacion_hechos = $3,
+                   contestacion_adjuntos = $4,
+                   estado = 'allanada_pagada',
+                   fecha_resolucion = $2,
+                   notas_resolucion = $5,
+                   transferencia_ejecucion_id = $6,
+                   fecha_actualizacion = $2
+               WHERE id = $1
+               RETURNING *`,
+              [id, now, answerFactsText, defAttachmentsJson, resNotesText, payTxId]
+            );
+            updatedLawsuit = mapCourtLawsuitRowFromPg(updRes.rows[0]);
           }
+
+          return {
+            updatedLawsuit,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            createdTransfers,
+            lawyerFeeDetails,
+            paymentTransfer,
+            defId: lockedDefId,
+            defName,
+            plainId: lockedPlainId
+          };
         }, key);
 
         const baseResponse = (answerType === 'ordinaria_contestacion' || answerType === 'cambiaria_ya_pagado')
           ? {
               success: true,
-              message: `Contestación formalizada con éxito en los Autos ${updatedLawsuit.caseNumber}. Minuta de abogado (${formatNumber(updatedLawsuit.defendantLawyerFeeTotal || 0)} €) abonada.`,
-              lawsuit: updatedLawsuit,
-              newBalance: newDefendantBalance,
-              lawyerFee: lawyerFeeDetails
+              message: `Contestación formalizada con éxito en los Autos ${txResult.updatedLawsuit.caseNumber}. Minuta de abogado (${formatNumber(txResult.updatedLawsuit.defendantLawyerFeeTotal || 0)} €) abonada.`,
+              lawsuit: txResult.updatedLawsuit,
+              newBalance: txResult.newDefendantBalance,
+              lawyerFee: txResult.lawyerFeeDetails
             }
           : {
               success: true,
-              message: `Pagaré abonado con éxito en los Autos ${updatedLawsuit.caseNumber}. Procedimiento archivado por allanamiento.`,
-              lawsuit: updatedLawsuit,
-              transfer: paymentTransfer,
-              newBalance: newDefendantBalance
+              message: `Pagaré abonado con éxito en los Autos ${txResult.updatedLawsuit.caseNumber}. Procedimiento archivado por allanamiento.`,
+              lawsuit: txResult.updatedLawsuit,
+              transfer: txResult.paymentTransfer,
+              newBalance: txResult.newDefendantBalance
             };
 
         return {
@@ -46992,13 +48772,13 @@ app.post('/api/court/lawsuits/:id/defendant-answer', requireAuth, async (req, re
           _postCommitData: {
             confirmedAtIso: nowIso,
             answerType,
-            defendantId: defendantMeta!.id,
-            defendantName: defendantMeta!.name,
-            plaintiffId: plaintiffMeta!.id,
-            newDefendantBalance,
-            newPlaintiffBalance,
-            createdTransfers,
-            updatedLawsuit,
+            defendantId: txResult.defId,
+            defendantName: txResult.defName,
+            plaintiffId: txResult.plainId,
+            newDefendantBalance: txResult.newDefendantBalance,
+            newPlaintiffBalance: txResult.newPlaintiffBalance,
+            createdTransfers: txResult.createdTransfers,
+            updatedLawsuit: txResult.updatedLawsuit,
             attachmentsCount: validAttachments.length
           }
         };
@@ -47409,122 +49189,90 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
     return res.status(400).json({ error: 'ruling debe ser "estimatoria" o "desestimatoria"' });
   }
 
-  const preDb = readDb();
-  let lawsuitMeta: CourtLawsuit | undefined = (preDb.courtLawsuits || []).find(l => l.id === id);
-  if (!lawsuitMeta && dbPool) {
+  let lawsuitMeta: CourtLawsuit | undefined;
+  let defendantMeta: User | undefined;
+  let plaintiffMeta: User | undefined;
+
+  if (dbPool) {
     try {
-      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1', [id]);
-      if (qRes && qRes.rows.length > 0) {
-        const row = qRes.rows[0];
-        const atts = row.archivos_adjuntos
-          ? (typeof row.archivos_adjuntos === 'string' ? JSON.parse(row.archivos_adjuntos) : row.archivos_adjuntos)
-          : [];
-        const pnData = row.pagare_datos
-          ? (typeof row.pagare_datos === 'string' ? JSON.parse(row.pagare_datos) : row.pagare_datos)
-          : undefined;
-        lawsuitMeta = {
-          id: String(row.id),
-          caseNumber: String(row.numero_autos),
-          courtName: String(row.juzgado || 'Juzgado de 1ª Instancia e Instrucción Nº 1'),
-          type: String(row.tipo) as any,
-          subtype: row.subtipo ? String(row.subtipo) as any : undefined,
-          plaintiffId: String(row.demandante_id),
-          plaintiffName: String(row.demandante_nombre),
-          plaintiffNif: row.demandante_nif ? String(row.demandante_nif) : undefined,
-          plaintiffIban: row.demandante_iban ? String(row.demandante_iban) : undefined,
-          defendantId: String(row.demandado_id),
-          defendantName: String(row.demandado_nombre),
-          defendantNif: row.demandado_nif ? String(row.demandado_nif) : undefined,
-          defendantIban: row.demandado_iban ? String(row.demandado_iban) : undefined,
-          claimedAmount: Number(row.cuantia_reclamada || 0),
-          interestAndCostsAmount: Number(row.intereses_costas || 0),
-          totalClaimAmount: Number(row.cuantia_total || row.cuantia_reclamada || 0),
-          contractDate: row.fecha_contrato ? new Date(row.fecha_contrato).toISOString() : undefined,
-          goodsDescription: String(row.descripcion_bienes || ''),
-          facts: String(row.hechos || ''),
-          legalBasis: String(row.fundamentos_derecho || ''),
-          petitum: String(row.petitum || ''),
-          evidenceSummary: String(row.resumen_prueba || ''),
-          attachments: atts,
-          relatedOrderId: row.pedido_relacionado_id ? String(row.pedido_relacionado_id) : undefined,
-          promissoryNoteNumber: row.pagare_numero ? String(row.pagare_numero) : undefined,
-          promissoryNoteId: row.pagare_id ? String(row.pagare_id) : undefined,
-          promissoryNoteDueDate: row.pagare_vencimiento ? new Date(row.pagare_vencimiento).toISOString() : undefined,
-          promissoryNoteData: pnData,
-          status: String(row.estado) as any,
-          createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
-          updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString(),
-          admissionDate: row.fecha_admision ? new Date(row.fecha_admision).toISOString() : undefined,
-          admissionNotes: row.notas_admision ? String(row.notas_admision) : undefined,
-          resolutionDate: row.fecha_resolucion ? new Date(row.fecha_resolucion).toISOString() : undefined,
-          resolutionNotes: row.notas_resolucion ? String(row.notas_resolucion) : undefined,
-          judgeComments: row.comentarios_juez ? String(row.comentarios_juez) : undefined,
-          executionTransferId: row.transferencia_ejecucion_id ? String(row.transferencia_ejecucion_id) : undefined,
-          lawyerFeeAmount: row.minuta_abogado ? Number(row.minuta_abogado) : undefined,
-          lawyerFeeIva: row.minuta_iva ? Number(row.minuta_iva) : undefined,
-          lawyerFeeTotal: row.minuta_total ? Number(row.minuta_total) : undefined,
-          lawyerFeeInvoiceNumber: row.minuta_factura_num ? String(row.minuta_factura_num) : undefined,
-          embargoDate: row.embargo_fecha ? new Date(row.embargo_fecha).toISOString() : undefined,
-          embargoAmount: row.embargo_importe ? Number(row.embargo_importe) : undefined,
-          embargoTransferId: row.embargo_transfer_id ? String(row.embargo_transfer_id) : undefined,
-          embargoNotes: row.embargo_notas ? String(row.embargo_notas) : undefined,
-          defendantAnswered: Boolean(row.contestacion_realizada),
-          defendantAnswerDate: row.contestacion_fecha ? new Date(row.contestacion_fecha).toISOString() : undefined,
-          defendantAnswerType: row.contestacion_tipo ? String(row.contestacion_tipo) as any : undefined,
-          defendantAnswerFacts: row.contestacion_hechos ? String(row.contestacion_hechos) : undefined,
-          defendantDeadlineDate: row.plazo_limite_contestacion ? new Date(row.plazo_limite_contestacion).toISOString() : undefined,
-          defendantLawyerFeeAmount: row.minuta_demandado_base ? Number(row.minuta_demandado_base) : undefined,
-          defendantLawyerFeeIva: row.minuta_demandado_iva ? Number(row.minuta_demandado_iva) : undefined,
-          defendantLawyerFeeTotal: row.minuta_demandado_total ? Number(row.minuta_demandado_total) : undefined,
-          defendantLawyerFeeInvoiceNumber: row.minuta_demandado_factura_num ? String(row.minuta_demandado_factura_num) : undefined
-        };
+      const qRes = await safeDbQuery('SELECT * FROM demandas_judiciales WHERE id = $1 LIMIT 1', [id]);
+      if (!qRes || !Array.isArray(qRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
+      }
+      if (qRes.rows.length > 0) {
+        lawsuitMeta = mapCourtLawsuitRowFromPg(qRes.rows[0]);
       }
     } catch (e) {
-      console.error('[Judge Ruling] Error reading lawsuit from DB:', e);
+      console.error('[Judge Ruling] Error reading lawsuit from DB:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar el procedimiento judicial en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    lawsuitMeta = (preDb.courtLawsuits || []).find(l => l.id === id);
   }
 
   if (!lawsuitMeta) {
     return res.status(404).json({ error: 'Procedimiento judicial no encontrado' });
   }
 
+  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
+  const idemKey = rawIdemKey || `court_judge_ruling_${id}_${ruling}_${Math.floor(Date.now() / 4000)}`;
+
+  if (dbPool && rawIdemKey) {
+    try {
+      const existing = await safeDbQuery('SELECT respuesta FROM operaciones_idempotencia WHERE clave = $1', [idemKey]);
+      if (existing && existing.rows && existing.rows.length > 0) {
+        const resp = existing.rows[0].respuesta;
+        if (resp && resp.__status !== 'pending') {
+          const { _postCommitData: _ignoredEarly, ...publicResp } = resp;
+          return res.status(200).json(publicResp);
+        }
+      }
+    } catch (e) {
+      // Continuar ejecución normal
+    }
+  }
+
   if (lawsuitMeta.status === 'ejecutada' || lawsuitMeta.status === 'desestimada' || lawsuitMeta.status === 'allanada_pagada') {
     return res.status(400).json({ error: `Este procedimiento judicial ya ha sido resuelto y ejecutado previamente (estado actual: ${lawsuitMeta.status}).` });
   }
 
-  let defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
-  let plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
-
-  if ((!defendantMeta || !plaintiffMeta) && dbPool) {
+  if (dbPool) {
     try {
-      const uRes = await safeDbQuery('SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1)', [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]);
-      if (uRes && uRes.rows) {
-        for (const uRow of uRes.rows) {
-          const uObj: User = {
-            id: uRow.id,
-            name: uRow.alumno || uRow.id,
-            username: uRow.usuario || uRow.id,
-            password: uRow.password || 'password123',
-            balance: Number(uRow.saldo || 0),
-            accountNumber: uRow.account_number || 'ES0000000000',
-            role: uRow.role || 'student',
-            level: uRow.level || 1
-          };
-          if (uObj.id === lawsuitMeta.defendantId && !defendantMeta) defendantMeta = uObj;
-          if (uObj.id === lawsuitMeta.plaintiffId && !plaintiffMeta) plaintiffMeta = uObj;
-        }
+      const uRes = await safeDbQuery(
+        'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = ANY($1::text[])',
+        [[lawsuitMeta.defendantId, lawsuitMeta.plaintiffId]]
+      );
+      if (!uRes || !Array.isArray(uRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
+      }
+      for (const uRow of uRes.rows) {
+        const uObj: User = {
+          id: String(uRow.id),
+          name: String(uRow.alumno || uRow.id),
+          username: String(uRow.usuario || uRow.id),
+          password: String(uRow.password || 'password123'),
+          balance: Number(uRow.saldo || 0),
+          accountNumber: String(uRow.account_number || 'ES0000000000'),
+          role: (uRow.role || 'student') as any,
+          level: (Number(uRow.level || 1) as 1 | 2 | 3)
+        };
+        if (uObj.id === lawsuitMeta.defendantId) defendantMeta = uObj;
+        if (uObj.id === lawsuitMeta.plaintiffId) plaintiffMeta = uObj;
       }
     } catch (e) {
-      console.warn('[Judge Ruling] Error querying missing users from PG:', sanitizeDbErrorMessage(e));
+      console.error('[Judge Ruling] Error querying users from PG:', sanitizeDbErrorMessage(e));
+      return res.status(503).json({ error: 'Error al consultar las cuentas de las partes en la base de datos.' });
     }
+  } else {
+    const preDb = readDb();
+    defendantMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.defendantId);
+    plaintiffMeta = (preDb.users || []).find(u => u.id === lawsuitMeta!.plaintiffId);
   }
 
   if (!defendantMeta || !plaintiffMeta) {
     return res.status(404).json({ error: 'Partes procesales no encontradas' });
   }
-
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body.idempotencyKey as string);
-  const idemKey = rawIdemKey || `court_judge_ruling_${id}_${ruling}_${Math.floor(Date.now() / 4000)}`;
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
@@ -47532,18 +49280,12 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
       const nowIso = now.toISOString();
 
       if (dbPool) {
-        let newDefendantBalance = defendantMeta.balance;
-        let newPlaintiffBalance = plaintiffMeta.balance;
-        const createdTransfers: Transfer[] = [];
-        const lawsuit: CourtLawsuit = { ...lawsuitMeta! };
-        const defendant = defendantMeta;
-        const plaintiff = plaintiffMeta;
-
-        await withPostgresTransaction(async (client) => {
+        const txResult = await withPostgresTransaction(async (client) => {
           // ================= LOCK 1: DEMANDA JUDICIAL =================
           const lawsuitLockRes = await client.query(
             `SELECT id, estado, tipo, subtipo, demandado_id, demandante_id, cuantia_reclamada, cuantia_total,
-                    embargo_transfer_id, embargo_importe, pagare_numero, pagare_id, numero_autos
+                    embargo_transfer_id, embargo_importe, pagare_numero, pagare_id, numero_autos,
+                    minuta_demandado_total
              FROM demandas_judiciales
              WHERE id = $1
              FOR UPDATE`,
@@ -47557,15 +49299,19 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
           }
 
           const dbLawsuitRow = lawsuitLockRes.rows[0];
-          const currentDbStatus = dbLawsuitRow.estado;
+          const currentDbStatus = String(dbLawsuitRow.estado);
           if (currentDbStatus === 'ejecutada' || currentDbStatus === 'desestimada' || currentDbStatus === 'allanada_pagada') {
             const err: any = new Error(`Este procedimiento judicial ya ha sido resuelto y ejecutado previamente (estado actual: ${currentDbStatus}).`);
             err.statusCode = 400;
             throw err;
           }
 
+          const lockedDefId = String(dbLawsuitRow.demandado_id);
+          const lockedPlainId = String(dbLawsuitRow.demandante_id);
+          const caseNumber = String(dbLawsuitRow.numero_autos || id);
+
           // ================= LOCK 2: CUENTAS ORDENADAS LEXICOGRÁFICAMENTE (ORDER BY id ASC FOR UPDATE) =================
-          const orderedIds = [defendant.id, plaintiff.id].sort();
+          const orderedIds = [lockedDefId, lockedPlainId].sort();
           const accountsLockRes = await client.query(
             `SELECT id, alumno, saldo, usuario, password, account_number, role, level
              FROM cuentas
@@ -47575,8 +49321,8 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
             [orderedIds]
           );
 
-          const defRow = accountsLockRes.rows.find(r => r.id === defendant.id);
-          const plainRow = accountsLockRes.rows.find(r => r.id === plaintiff.id);
+          const defRow = accountsLockRes.rows.find(r => r.id === lockedDefId);
+          const plainRow = accountsLockRes.rows.find(r => r.id === lockedPlainId);
 
           if (!defRow || !plainRow) {
             const err: any = new Error('Cuentas de las partes procesales no encontradas en la base de datos');
@@ -47584,54 +49330,65 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
             throw err;
           }
 
+          const defName = String(defRow.alumno || lockedDefId);
+          const defAccount = String(defRow.account_number || 'ES0000000000');
+          const plainName = String(plainRow.alumno || lockedPlainId);
+          const plainAccount = String(plainRow.account_number || 'ES0000000000');
+
           const currentDefBal = Number(defRow.saldo);
           const currentPlainBal = Number(plainRow.saldo);
+          let newDefendantBalance = currentDefBal;
+          let newPlaintiffBalance = currentPlainBal;
+          const createdTransfers: Transfer[] = [];
+          let updatedLawsuit: CourtLawsuit;
+
+          const embargoTxId = dbLawsuitRow.embargo_transfer_id ? String(dbLawsuitRow.embargo_transfer_id) : '';
+          const embargoAmt = Number(dbLawsuitRow.embargo_importe || 0);
+          const hasEmbargo = Boolean(embargoTxId && embargoAmt > 0);
 
           // ================= RESOLUCIÓN: ESTIMATORIA VS DESESTIMATORIA =================
           if (ruling === 'estimatoria') {
-            const totalToDebit = Number(lawsuit.totalClaimAmount || lawsuit.claimedAmount || dbLawsuitRow.cuantia_total || dbLawsuitRow.cuantia_reclamada);
+            const totalToDebit = Number(dbLawsuitRow.cuantia_total || dbLawsuitRow.cuantia_reclamada || 0);
             const txId = generateId('tx');
-            let concept = `Ejecución Judicial Forzosa - Sentencia Estimatoria Autos ${lawsuit.caseNumber}`;
+            let concept = `Ejecución Judicial Forzosa - Sentencia Estimatoria Autos ${caseNumber}`;
             let newTransfer: Transfer;
 
-            const hasEmbargo = Boolean(lawsuit.embargoTransferId && lawsuit.embargoAmount);
             if (hasEmbargo) {
               // Fondos embargados cautelarmente en depósito judicial -> entregar al actor
-              const embargoAmt = Number(lawsuit.embargoAmount);
               newPlaintiffBalance = Math.round((currentPlainBal + embargoAmt) * 100) / 100;
               newDefendantBalance = currentDefBal;
 
-              concept = `Entrega de Fondos Embargados - Sentencia Estimatoria Firme Autos ${lawsuit.caseNumber}`;
+              concept = `Entrega de Fondos Embargados - Sentencia Estimatoria Firme Autos ${caseNumber}`;
               newTransfer = {
                 id: txId,
                 senderId: 'corp-deposito-judicial',
                 senderName: 'Cuenta General de Consignaciones Judiciales (Juzgado)',
                 senderAccount: 'ES990001009988776655',
-                receiverId: plaintiff.id,
-                receiverName: plaintiff.name,
-                receiverAccount: plainRow.account_number || plaintiff.accountNumber,
+                receiverId: lockedPlainId,
+                receiverName: plainName,
+                receiverAccount: plainAccount,
                 amount: embargoAmt,
                 concept,
                 timestamp: nowIso
               };
 
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   txId + '-in',
-                  plaintiff.id,
+                  lockedPlainId,
                   embargoAmt,
                   nowIso,
                   concept,
                   'corp-deposito-judicial',
                   'Cuenta General de Consignaciones Judiciales (Juzgado)',
                   'ES990001009988776655',
-                  plaintiff.id,
-                  plaintiff.name,
-                  plainRow.account_number || plaintiff.accountNumber
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
             } else {
@@ -47649,35 +49406,35 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
 
               newTransfer = {
                 id: txId,
-                senderId: defendant.id,
-                senderName: defendant.name,
-                senderAccount: defRow.account_number || defendant.accountNumber,
-                receiverId: plaintiff.id,
-                receiverName: plaintiff.name,
-                receiverAccount: plainRow.account_number || plaintiff.accountNumber,
+                senderId: lockedDefId,
+                senderName: defName,
+                senderAccount: defAccount,
+                receiverId: lockedPlainId,
+                receiverName: plainName,
+                receiverAccount: plainAccount,
                 amount: totalToDebit,
                 concept,
                 timestamp: nowIso
               };
 
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant.id]);
-              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff.id]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
+              await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
 
               await client.query(
                 `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
                  VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   txId + '-out',
-                  defendant.id,
+                  lockedDefId,
                   totalToDebit,
                   nowIso,
                   concept,
-                  defendant.id,
-                  defendant.name,
-                  defRow.account_number || defendant.accountNumber,
-                  plaintiff.id,
-                  plaintiff.name,
-                  plainRow.account_number || plaintiff.accountNumber
+                  lockedDefId,
+                  defName,
+                  defAccount,
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
 
@@ -47686,37 +49443,44 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   txId + '-in',
-                  plaintiff.id,
+                  lockedPlainId,
                   totalToDebit,
                   nowIso,
                   concept,
-                  defendant.id,
-                  defendant.name,
-                  defRow.account_number || defendant.accountNumber,
-                  plaintiff.id,
-                  plaintiff.name,
-                  plainRow.account_number || plaintiff.accountNumber
+                  lockedDefId,
+                  defName,
+                  defAccount,
+                  lockedPlainId,
+                  plainName,
+                  plainAccount
                 ]
               );
             }
 
             createdTransfers.push(newTransfer);
 
-            // Actualizar estado de demanda
-            lawsuit.status = 'ejecutada';
-            lawsuit.updatedAt = nowIso;
-            lawsuit.resolutionDate = nowIso;
-            lawsuit.resolutionNotes = `Sentencia estimatoria firme dictada por el Magistrado-Juez del Juzgado de 1ª Instancia con ejecución forzosa por ${formatNumber(totalToDebit)} € (Principal + Intereses y Costas).`;
-            lawsuit.judgeComments = comments || 'Estimada íntegramente la demanda con imposición de costas procesales.';
-            lawsuit.executionTransferId = txId;
+            const resNotesText = `Sentencia estimatoria firme dictada por el Magistrado-Juez del Juzgado de 1ª Instancia con ejecución forzosa por ${formatNumber(totalToDebit)} € (Principal + Intereses y Costas).`;
+            const judgeCommentsText = comments || 'Estimada íntegramente la demanda con imposición de costas procesales.';
 
-            await syncCourtLawsuitToSupabase(lawsuit, client);
-
+            const updRes = await client.query(
+              `UPDATE demandas_judiciales
+               SET estado = 'ejecutada',
+                   fecha_actualizacion = $2,
+                   fecha_resolucion = $2,
+                   notas_resolucion = $3,
+                   comentarios_juez = $4,
+                   transferencia_ejecucion_id = $5
+               WHERE id = $1
+               RETURNING *`,
+              [id, now, resNotesText, judgeCommentsText, txId]
+            );
+            updatedLawsuit = mapCourtLawsuitRowFromPg(updRes.rows[0]);
           } else {
             // DESESTIMATORIA
-            const costsBase = Number((lawsuit.claimedAmount * 0.15).toFixed(2));
+            const claimedAmt = Number(dbLawsuitRow.cuantia_reclamada || 0);
+            const costsBase = Number((claimedAmt * 0.15).toFixed(2));
             const costsIva = Number((costsBase * 0.21).toFixed(2));
-            const costsTotal = lawsuit.defendantLawyerFeeTotal || Number((costsBase + costsIva).toFixed(2));
+            const costsTotal = Number(dbLawsuitRow.minuta_demandado_total || 0) || Number((costsBase + costsIva).toFixed(2));
 
             // Comprobar saldo del demandante para abonar costas
             if (currentPlainBal < costsTotal) {
@@ -47731,16 +49495,16 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
             newDefendantBalance = Math.round((currentDefBal + costsTotal) * 100) / 100;
 
             const costsTxId = generateId('tx');
-            const costsConcept = `Condena en Costas Procesales (Minuta Letrado 15% + IVA) - Sentencia Desestimatoria Autos ${lawsuit.caseNumber}`;
+            const costsConcept = `Condena en Costas Procesales (Minuta Letrado 15% + IVA) - Sentencia Desestimatoria Autos ${caseNumber}`;
 
             const costsTransfer: Transfer = {
               id: costsTxId,
-              senderId: plaintiff.id,
-              senderName: plaintiff.name,
-              senderAccount: plainRow.account_number || plaintiff.accountNumber,
-              receiverId: defendant.id,
-              receiverName: defendant.name,
-              receiverAccount: defRow.account_number || defendant.accountNumber,
+              senderId: lockedPlainId,
+              senderName: plainName,
+              senderAccount: plainAccount,
+              receiverId: lockedDefId,
+              receiverName: defName,
+              receiverAccount: defAccount,
               amount: costsTotal,
               concept: costsConcept,
               timestamp: nowIso
@@ -47752,16 +49516,16 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
                VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
                 costsTxId + '-out',
-                plaintiff.id,
+                lockedPlainId,
                 costsTotal,
                 nowIso,
                 costsConcept,
-                plaintiff.id,
-                plaintiff.name,
-                plainRow.account_number || plaintiff.accountNumber,
-                defendant.id,
-                defendant.name,
-                defRow.account_number || defendant.accountNumber
+                lockedPlainId,
+                plainName,
+                plainAccount,
+                lockedDefId,
+                defName,
+                defAccount
               ]
             );
 
@@ -47770,35 +49534,34 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
                VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
                 costsTxId + '-in',
-                defendant.id,
+                lockedDefId,
                 costsTotal,
                 nowIso,
                 costsConcept,
-                plaintiff.id,
-                plaintiff.name,
-                plainRow.account_number || plaintiff.accountNumber,
-                defendant.id,
-                defendant.name,
-                defRow.account_number || defendant.accountNumber
+                lockedPlainId,
+                plainName,
+                plainAccount,
+                lockedDefId,
+                defName,
+                defAccount
               ]
             );
 
             // Devolución de embargo cautelar si existía
-            if (lawsuit.embargoTransferId && lawsuit.embargoAmount) {
-              const refundAmt = Number(lawsuit.embargoAmount);
-              newDefendantBalance = Math.round((newDefendantBalance + refundAmt) * 100) / 100;
+            if (hasEmbargo) {
+              newDefendantBalance = Math.round((newDefendantBalance + embargoAmt) * 100) / 100;
               const refundTxId = generateId('tx');
-              const refundConcept = `Levantamiento y Devolución de Embargo Preventivo - Sentencia Desestimatoria Autos ${lawsuit.caseNumber}`;
+              const refundConcept = `Levantamiento y Devolución de Embargo Preventivo - Sentencia Desestimatoria Autos ${caseNumber}`;
 
               const refundTransfer: Transfer = {
                 id: refundTxId,
                 senderId: 'corp-deposito-judicial',
                 senderName: 'Cuenta General de Consignaciones Judiciales (Juzgado)',
                 senderAccount: 'ES990001009988776655',
-                receiverId: defendant.id,
-                receiverName: defendant.name,
-                receiverAccount: defRow.account_number || defendant.accountNumber,
-                amount: refundAmt,
+                receiverId: lockedDefId,
+                receiverName: defName,
+                receiverAccount: defAccount,
+                amount: embargoAmt,
                 concept: refundConcept,
                 timestamp: nowIso
               };
@@ -47809,50 +49572,70 @@ app.post('/api/court/lawsuits/:id/judge-ruling', requireTeacher, async (req, res
                  VALUES ($1, $2, 'TRANSFER_IN', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
                 [
                   refundTxId + '-in',
-                  defendant.id,
-                  refundAmt,
+                  lockedDefId,
+                  embargoAmt,
                   nowIso,
                   refundConcept,
                   'corp-deposito-judicial',
                   'Cuenta General de Consignaciones Judiciales (Juzgado)',
                   'ES990001009988776655',
-                  defendant.id,
-                  defendant.name,
-                  defRow.account_number || defendant.accountNumber
+                  lockedDefId,
+                  defName,
+                  defAccount
                 ]
               );
             }
 
-            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, plaintiff.id]);
-            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, defendant.id]);
+            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newPlaintiffBalance, lockedPlainId]);
+            await client.query('UPDATE cuentas SET saldo = $1 WHERE id = $2', [newDefendantBalance, lockedDefId]);
 
-            lawsuit.status = 'desestimada';
-            lawsuit.updatedAt = nowIso;
-            lawsuit.resolutionDate = nowIso;
-            lawsuit.costsPaid = costsTotal;
-            lawsuit.costsTransferId = costsTxId;
-            lawsuit.resolutionNotes = `Sentencia desestimatoria dictada por el Magistrado-Juez del Juzgado de 1ª Instancia con expresa imposición de costas al demandante por ${formatNumber(costsTotal)} € (minuta letrada del 15% + IVA).`;
-            lawsuit.judgeComments = comments || 'Desestimada íntegramente la demanda con expresa condena en costas a la parte actora.';
-            lawsuit.executionTransferId = costsTxId;
+            const resNotesText = `Sentencia desestimatoria dictada por el Magistrado-Juez del Juzgado de 1ª Instancia con expresa imposición de costas al demandante por ${formatNumber(costsTotal)} € (minuta letrada del 15% + IVA).`;
+            const judgeCommentsText = comments || 'Desestimada íntegramente la demanda con expresa condena en costas a la parte actora.';
 
-            await syncCourtLawsuitToSupabase(lawsuit, client);
+            const updRes = await client.query(
+              `UPDATE demandas_judiciales
+               SET estado = 'desestimada',
+                   fecha_actualizacion = $2,
+                   fecha_resolucion = $2,
+                   notas_resolucion = $3,
+                   comentarios_juez = $4,
+                   transferencia_ejecucion_id = $5
+               WHERE id = $1
+               RETURNING *`,
+              [id, now, resNotesText, judgeCommentsText, costsTxId]
+            );
+            updatedLawsuit = {
+              ...mapCourtLawsuitRowFromPg(updRes.rows[0]),
+              costsPaid: costsTotal,
+              costsTransferId: costsTxId
+            };
           }
+
+          return {
+            updatedLawsuit,
+            newDefendantBalance,
+            newPlaintiffBalance,
+            createdTransfers,
+            defId: lockedDefId,
+            defName,
+            plainId: lockedPlainId
+          };
         }, key);
 
         return {
           success: true,
-          message: `Resolución judicial dictada con éxito en los Autos ${lawsuit.caseNumber}.`,
-          lawsuit,
+          message: `Resolución judicial dictada con éxito en los Autos ${txResult.updatedLawsuit.caseNumber}.`,
+          lawsuit: txResult.updatedLawsuit,
           _postCommitData: {
             confirmedAtIso: nowIso,
             ruling,
-            defendantId: defendant.id,
-            defendantName: defendant.name,
-            plaintiffId: plaintiff.id,
-            newDefendantBalance,
-            newPlaintiffBalance,
-            createdTransfers,
-            updatedLawsuit: lawsuit
+            defendantId: txResult.defId,
+            defendantName: txResult.defName,
+            plaintiffId: txResult.plainId,
+            newDefendantBalance: txResult.newDefendantBalance,
+            newPlaintiffBalance: txResult.newPlaintiffBalance,
+            createdTransfers: txResult.createdTransfers,
+            updatedLawsuit: txResult.updatedLawsuit
           }
         };
       } else {
@@ -48218,7 +50001,7 @@ async function startServer() {
 
     console.log('[Banco Escolar] Restaurando datos desde Supabase antes de aceptar peticiones...');
     const restoreRes = await restoreFromSupabase();
-    console.log(`[Banco Escolar] Restauración inicial completada con éxito. Cuentas: ${restoreRes.restoredUsers}, Movimientos: ${restoreRes.restoredMovements}`);
+    console.log(`[Banco Escolar] Restauración inicial completada con éxito. Cuentas: ${restoreRes.restoredUsers} (movimientos no precargados en caché local ordinaria; se consultan directamente en PostgreSQL).`);
 
     if (serverInitError) {
       throw new Error(serverInitError);
@@ -48288,12 +50071,34 @@ export {
   bumpAllStudentMarketGateRevisions,
   clearStudentMarketGateCache,
   clearAllSessionCaches,
+  isEmployeePayrollPaid,
+  isEmployeePayrollPaidPg,
+  normalizeAndFixTaxObligations,
+  normalizeAndFixTaxObligationsPg,
+  checkAndProcessAutomatedPayrollAndTaxes,
+  calculateEmployeeFiniquito,
+  calculateEmployeeFiniquitoAsync,
   restoreFromSupabase,
   restoreFullLocalCacheFromSupabase,
   loadLocalAuxiliaryBaseForRestore,
-  syncAllToSupabase,
-  scheduleDebouncedSyncAll,
   syncNotificationToSupabase,
+  syncElectricityBillToSupabase,
+  checkAndProcessAutomatedElectricity,
+  calculateElectricityForStudent,
+  syncTelecomInvoiceToSupabase,
+  checkAndProcessAutomatedTelecom,
+  processStudentAutomaticPayments,
+  getStudentPaymentStatusAsync,
+  buildDeferredPaymentsAuditReportAsync,
+  getStudentFloorPlansAsync,
+  syncRawMaterialAnnouncementToSupabase,
+  getTransportFleetForStudents,
+  parseInventoryRow,
+  syncCompanyProfileToSupabase,
+  deleteCompanyProfileFromSupabase,
+  companyLogoBufferCache,
+  invalidateCompanyLogoBufferCache,
+  clearAllCompanyLogoBufferCache,
   addNotificationPersist,
   addNotification,
   initSupabaseTables,
