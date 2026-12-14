@@ -7,6 +7,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { User, StudentSessionData } from '../types.js';
 import { clearLoanScheduleCache } from '../lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from '../lib/orderNegotiationHistory.js';
+import { clearCourtAttachmentsCache } from '../lib/courtAttachmentsCache.js';
 import { clearStudentModuleCache, setActiveModuleCacheUser } from '../lib/studentModuleData.js';
 
 interface StudentSessionContextType {
@@ -160,6 +161,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
         prevSyncedUserBalanceRef.current = currentUser.balance;
         clearLoanScheduleCache();
         clearOrderNegotiationHistoryCache();
+        clearCourtAttachmentsCache();
         setActiveModuleCacheUser(targetId);
         setSessionData(null);
         setIsLoaded(false);
@@ -175,6 +177,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
       prevSyncedUserBalanceRef.current = undefined;
       clearLoanScheduleCache();
       clearOrderNegotiationHistoryCache();
+      clearCourtAttachmentsCache();
       clearStudentModuleCache();
       setSessionData(null);
       setIsLoaded(false);
@@ -244,6 +247,7 @@ export const StudentSessionProvider: React.FC<StudentSessionProviderProps> = ({ 
     pendingPromiseRef.current = null;
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearCourtAttachmentsCache();
     clearStudentModuleCache();
     setSessionData(null);
     setIsLoaded(false);

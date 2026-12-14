@@ -24,6 +24,7 @@ import { StudentSessionProvider } from './context/StudentSessionContext.js';
 import { authFetch } from './lib/authHeaders.js';
 import { clearLoanScheduleCache } from './lib/loanSchedule.js';
 import { clearOrderNegotiationHistoryCache } from './lib/orderNegotiationHistory.js';
+import { clearCourtAttachmentsCache } from './lib/courtAttachmentsCache.js';
 import {
   clearStudentModuleCache,
   getCachedModuleEntry,
@@ -482,6 +483,7 @@ export default function App() {
   const handleLoginSuccess = (user: User) => {
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearCourtAttachmentsCache();
     clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
     hubBootstrapSessionRef.current = null;
@@ -501,6 +503,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     clearLoanScheduleCache();
     clearOrderNegotiationHistoryCache();
+    clearCourtAttachmentsCache();
     clearStudentModuleCache();
     restoredBootstrapUserRef.current = null;
     hubBootstrapSessionRef.current = null;

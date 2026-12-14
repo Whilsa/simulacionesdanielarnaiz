@@ -13042,7 +13042,7 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
   try {
     const responseData = await executeWithIdempotency(idemKey, async (key) => {
       if (dbPool) {
-        return await withPostgresTransaction(async (client) => {
+        const txResult = await withPostgresTransaction(async (client) => {
           // Lock student account and property row atomically
           const studentLock = await client.query(
             'SELECT id, alumno, saldo, usuario, password, account_number, role, level FROM cuentas WHERE id = $1 FOR UPDATE',
@@ -13454,6 +13454,10 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
           err.statusCode = 400;
           throw err;
         }, key);
+        if (txResult && (txResult as any).success === true) {
+          delete globalCatalogCache.properties;
+        }
+        return txResult;
       } else {
         // Fallback in-memory
         const db = readDb();
@@ -13486,6 +13490,7 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
           student.balance = Number((student.balance - initialPaymentTotal).toFixed(2));
           property.status = 'rented';
           writeDb(db);
+          delete globalCatalogCache.properties;
           return { success: true, updatedBalance: student.balance };
         } else {
           if (student.balance < totalPrice) {
@@ -13496,6 +13501,7 @@ app.post('/api/properties/buy-rent', requireAuth, async (req, res) => {
           student.balance = Number((student.balance - totalPrice).toFixed(2));
           property.status = 'sold';
           writeDb(db);
+          delete globalCatalogCache.properties;
           return { success: true, updatedBalance: student.balance };
         }
       }
@@ -31378,20 +31384,120 @@ app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
 
   if (dbPool) {
     try {
-      const [resRaw, resVeh, resEmp, resAcq] = await Promise.all([
-        safeDbQuery('SELECT * FROM anuncios_materia_prima ORDER BY updated_at DESC'),
-        safeDbQuery('SELECT id, alumno_id, alumno_nombre, vehiculo_tipo, titulo, conductor_asignado_id, propiedad_asignada_id, almacen_asignado_index, estado FROM vehiculos_comprados'),
-        safeDbQuery('SELECT id, alumno_id, puesto, vehiculo_asignado_id, estado FROM empleados_contratados'),
-        safeDbQuery('SELECT id, alumno_id, inmueble_id, inmueble_tipo, inmueble_titulo, ubicacion FROM adquisiciones')
-      ]);
+      const resRaw = await safeDbQuery(
+        `SELECT
+          id,
+          material_type,
+          title,
+          presentation,
+          unit_weight_kg,
+          is_pallet,
+          price_per_unit,
+          description,
+          updated_at,
+          duration_days,
+          expiration_date,
+          stock,
+          active,
+          seller_id,
+          seller_name,
+          seller_level,
+          seller_location,
+          seller_municipality,
+          seller_province,
+          is_des_tornillo,
+          price_alert
+        FROM anuncios_materia_prima
+        ORDER BY updated_at DESC`
+      );
 
       let announcements = (resRaw?.rows || []).map(parseRawMaterialAnnouncementRow);
+
+      if (req.query.seed === 'true' && announcements.length === 0) {
+        announcements = getDefaultSeedRawMaterialAnnouncements();
+      }
+
+      const nonOfficialSellerIdSet = new Set<string>();
+      const sellerIdsMissingLocationSet = new Set<string>();
+      for (const ann of announcements) {
+        const sId = ann.sellerId;
+        if (!sId || sId === 'proveedor-materia-prima' || sId === 'profesor-1' || ann.sellerLevel === 'official') {
+          continue;
+        }
+        const sellerIdStr = String(sId);
+        nonOfficialSellerIdSet.add(sellerIdStr);
+        if (!ann.sellerLocation) {
+          sellerIdsMissingLocationSet.add(sellerIdStr);
+        }
+      }
+
+      const nonOfficialSellerIds = Array.from(nonOfficialSellerIdSet);
+      const sellerIdsMissingLocation = Array.from(sellerIdsMissingLocationSet);
+
+      const [resVeh, resEmp, resAcq] = await Promise.all([
+        nonOfficialSellerIds.length > 0
+          ? safeDbQuery(
+              `SELECT
+                id,
+                alumno_id,
+                vehiculo_tipo,
+                conductor_asignado_id,
+                estado
+              FROM vehiculos_comprados
+              WHERE alumno_id = ANY($1::varchar[])
+                AND COALESCE(estado, 'activo') <> 'inactivo'
+                AND (
+                  LOWER(COALESCE(vehiculo_tipo, '')) LIKE '%camion%'
+                  OR LOWER(COALESCE(vehiculo_tipo, '')) LIKE '%furgoneta%'
+                )`,
+              [nonOfficialSellerIds]
+            )
+          : Promise.resolve(null),
+        nonOfficialSellerIds.length > 0
+          ? safeDbQuery(
+              `SELECT
+                id,
+                alumno_id,
+                puesto,
+                vehiculo_asignado_id,
+                estado
+              FROM empleados_contratados
+              WHERE alumno_id = ANY($1::varchar[])
+                AND COALESCE(estado, 'activo') <> 'despedido'
+                AND COALESCE(puesto, 'operario') IN ('camionero', 'conductor')`,
+              [nonOfficialSellerIds]
+            )
+          : Promise.resolve(null),
+        sellerIdsMissingLocation.length > 0
+          ? safeDbQuery(
+              `SELECT
+                alumno_id,
+                inmueble_tipo,
+                inmueble_titulo,
+                ubicacion
+              FROM adquisiciones
+              WHERE alumno_id = ANY($1::varchar[])
+                AND (
+                  LOWER(COALESCE(inmueble_tipo, '')) IN (
+                    'nave_industrial',
+                    'almacen',
+                    'almacen_logistico',
+                    'industrial'
+                  )
+                  OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
+                  OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%almac%'
+                )`,
+              [sellerIdsMissingLocation]
+            )
+          : Promise.resolve(null)
+      ]);
+
       const vehicles: PurchasedVehicle[] = (resVeh?.rows || []).map((r: any) => ({
         id: String(r.id),
         studentId: String(r.alumno_id),
-        studentName: String(r.alumno_nombre || ''),
+        studentName: '',
         vehicleType: String(r.vehiculo_tipo || '') as any,
-        title: String(r.titulo || ''),
+        title: '',
         imageUrl: '',
         basePrice: 0,
         ivaAmount: 0,
@@ -31399,8 +31505,6 @@ app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
         paymentMethod: 'direct' as any,
         purchaseDate: '',
         assignedDriverId: r.conductor_asignado_id ? String(r.conductor_asignado_id) : undefined,
-        assignedPropertyId: r.propiedad_asignada_id ? String(r.propiedad_asignada_id) : undefined,
-        assignedWarehouseIndex: r.almacen_asignado_index !== null && r.almacen_asignado_index !== undefined ? Number(r.almacen_asignado_index) : undefined,
         status: (r.estado || 'activo') as any
       }));
       const employees: HiredEmployee[] = (resEmp?.rows || []).map((r: any) => ({
@@ -31419,17 +31523,13 @@ app.get('/api/raw-materials/announcements', requireAuth, async (req, res) => {
         status: (r.estado || 'activo') as any
       }));
       const acquisitions: any[] = (resAcq?.rows || []).map((r: any) => ({
-        id: String(r.id),
+        id: '',
         studentId: String(r.alumno_id),
-        propertyId: String(r.inmueble_id || ''),
+        propertyId: '',
         propertyType: String(r.inmueble_tipo || ''),
         propertyTitle: String(r.inmueble_titulo || ''),
         location: String(r.ubicacion || '')
       }));
-
-      if (req.query.seed === 'true' && announcements.length === 0) {
-        announcements = getDefaultSeedRawMaterialAnnouncements();
-      }
 
       announcements = enrichAnnouncementsWithSellerMetadata(announcements, vehicles, employees, acquisitions);
       return res.json({ success: true, announcements });
@@ -32848,12 +32948,13 @@ app.get('/api/teacher/screwdriver-listings/student', requireAuth, async (req, re
       });
     }
 
-    // 2. Fetch active listings with remainingQuantity > 0
-    let activeListings: TeacherScrewdriverListing[] = [];
+    // 2. Fetch active listings with remainingQuantity > 0 (exclude historial/history from student response)
+    let activeListings: Array<Omit<TeacherScrewdriverListing, 'history'>> = [];
     if (dbPool) {
       const q = await safeDbQuery(
-        `SELECT * FROM profesor_anuncios_destornilladores 
-         WHERE activo = true AND cantidad_restante > 0 
+        `SELECT id, titulo, descripcion, condiciones_comerciales, cantidad_inicial, cantidad_vendida, cantidad_restante, precio_unitario, coste_transporte_unitario, activo, fecha_creacion, fecha_actualizacion
+         FROM profesor_anuncios_destornilladores
+         WHERE activo = true AND cantidad_restante > 0
          ORDER BY fecha_creacion DESC`
       );
       if (q && q.rows) {
@@ -32869,7 +32970,6 @@ app.get('/api/teacher/screwdriver-listings/student', requireAuth, async (req, re
           unitTransportCost: Number(row.coste_transporte_unitario || 0),
           active: Boolean(row.activo),
           status: row.activo ? 'activo' : 'inactivo',
-          history: row.historial ? (typeof row.historial === 'string' ? JSON.parse(row.historial) : row.historial) : [],
           createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
           updatedAt: row.fecha_actualizacion ? new Date(row.fecha_actualizacion).toISOString() : new Date().toISOString()
         }));
@@ -32879,10 +32979,19 @@ app.get('/api/teacher/screwdriver-listings/student', requireAuth, async (req, re
       activeListings = (db.teacherScrewdriverListings || [])
         .filter(l => (l.active !== false || (l as any).status === 'activo') && l.remainingQuantity > 0)
         .map(l => ({
-          ...l,
+          id: String(l.id),
+          title: String(l.title),
+          description: String(l.description || ''),
+          commercialConditions: String(l.commercialConditions || ''),
+          initialQuantity: Number(l.initialQuantity || 0),
+          soldQuantity: Number(l.soldQuantity || 0),
+          remainingQuantity: Number(l.remainingQuantity || 0),
+          unitPrice: Number(l.unitPrice || 0),
           unitTransportCost: Number(l.unitTransportCost || 0),
           active: l.active !== false,
-          status: (l.active !== false ? 'activo' : 'inactivo') as 'activo' | 'inactivo'
+          status: (l.active !== false ? 'activo' : 'inactivo') as 'activo' | 'inactivo',
+          createdAt: l.createdAt,
+          updatedAt: l.updatedAt
         }));
     }
 

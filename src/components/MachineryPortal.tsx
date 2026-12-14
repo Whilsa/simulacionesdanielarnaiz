@@ -21,15 +21,86 @@ interface MachineryPortalProps {
   onUserBalanceUpdated: (newBalance: number) => void;
 }
 
+let cachedMachineryCatalog: MachineryItem[] | null = null;
+let inFlightMachineryCatalogPromise: Promise<MachineryItem[] | null> | null = null;
+
+function isValidMachineryCatalog(value: unknown): value is MachineryItem[] {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const candidate = item as MachineryItem;
+    if (typeof candidate.id !== 'string' || candidate.id.trim().length === 0) return false;
+    if (typeof candidate.title !== 'string' || candidate.title.trim().length === 0) return false;
+    if (!Array.isArray(candidate.options) || candidate.options.length === 0) return false;
+    return candidate.options.every(
+      (opt) =>
+        Boolean(opt) &&
+        typeof opt === 'object' &&
+        typeof opt.id === 'string' &&
+        opt.id.trim().length > 0 &&
+        typeof opt.basePrice === 'number' &&
+        Number.isFinite(opt.basePrice)
+    );
+  });
+}
+
+function cloneMachineryCatalog(items: MachineryItem[]): MachineryItem[] {
+  return items.map((item) => ({
+    ...item,
+    ...(Array.isArray(item.equipment) ? { equipment: [...item.equipment] } : {}),
+    ...(Array.isArray(item.equipmentList) ? { equipmentList: [...item.equipmentList] } : {}),
+    ...(Array.isArray(item.options)
+      ? { options: item.options.map((opt) => ({ ...opt })) }
+      : {})
+  }));
+}
+
+function loadMachineryCatalogOnce(sessionToken?: string): Promise<MachineryItem[] | null> {
+  if (cachedMachineryCatalog) {
+    return Promise.resolve(cloneMachineryCatalog(cachedMachineryCatalog));
+  }
+  if (inFlightMachineryCatalogPromise) {
+    return inFlightMachineryCatalogPromise.then((items) =>
+      items ? cloneMachineryCatalog(items) : null
+    );
+  }
+
+  const request = (async (): Promise<MachineryItem[] | null> => {
+    const catRes = await authFetch('/api/machinery/catalog', {}, sessionToken);
+    if (!catRes.ok) {
+      return null;
+    }
+    const catData = await catRes.json();
+    if (!catData || catData.success === false || !isValidMachineryCatalog(catData.catalog)) {
+      return null;
+    }
+    const snapshot = cloneMachineryCatalog(catData.catalog);
+    cachedMachineryCatalog = snapshot;
+    return snapshot;
+  })();
+
+  inFlightMachineryCatalogPromise = request;
+  const clearInFlight = () => {
+    if (inFlightMachineryCatalogPromise === request) {
+      inFlightMachineryCatalogPromise = null;
+    }
+  };
+  request.then(clearInFlight, clearInFlight);
+
+  return request.then((items) => (items ? cloneMachineryCatalog(items) : null));
+}
+
 export default function MachineryPortal({ currentUser, onBackToHub, onUserBalanceUpdated }: MachineryPortalProps) {
   const { sessionData, refreshSession } = useStudentSession();
 
-  const [catalog, setCatalog] = useState<MachineryItem[]>([]);
+  const [catalog, setCatalog] = useState<MachineryItem[]>(() =>
+    cachedMachineryCatalog ? cloneMachineryCatalog(cachedMachineryCatalog) : []
+  );
   const [studentAcquisitions, setStudentAcquisitions] = useState<PropertyAcquisition[]>([]);
   const [myMachinery, setMyMachinery] = useState<MachineryAcquisition[]>([]);
   const [floorPlans, setFloorPlans] = useState<NaveFloorPlan[]>([]);
   const [balance, setBalance] = useState<number>(currentUser.balance);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(() => cachedMachineryCatalog === null);
 
   // Selected purchase configuration
   const [selectedMachinery, setSelectedMachinery] = useState<MachineryItem | null>(null);
@@ -73,23 +144,38 @@ export default function MachineryPortal({ currentUser, onBackToHub, onUserBalanc
   }, [sessionData]);
 
   useEffect(() => {
-    fetchCatalog();
-  }, []);
+    let cancelled = false;
 
-  const fetchCatalog = async () => {
-    setLoading(true);
-    try {
-      const catRes = await authFetch('/api/machinery/catalog', {}, currentUser.sessionToken);
-      if (catRes.ok) {
-        const catData = await catRes.json();
-        if (catData.catalog) setCatalog(catData.catalog);
-      }
-    } catch (err) {
-      console.error('Error fetching machinery catalog:', err);
-    } finally {
+    if (cachedMachineryCatalog) {
+      setCatalog(cloneMachineryCatalog(cachedMachineryCatalog));
       setLoading(false);
+      return;
     }
-  };
+
+    const fetchCatalog = async () => {
+      setLoading(true);
+      try {
+        const items = await loadMachineryCatalogOnce(currentUser.sessionToken);
+        if (!cancelled && items) {
+          setCatalog(items);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Error fetching machinery catalog:', err);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    fetchCatalog();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Filter industrial naves owned or rented by student
   const industrialNaves = studentAcquisitions.filter(a => {

@@ -14,6 +14,13 @@ import {
 import { formatNumber } from '../lib/formatters.js';
 import { useStudentSession } from '../context/StudentSessionContext.js';
 import { authFetch } from '../lib/authHeaders.js';
+import {
+  CourtAttachmentsBundle,
+  getCachedCourtAttachments,
+  fetchCourtAttachmentsOnDemand,
+  invalidateCourtAttachments,
+  clearCourtAttachmentsCache
+} from '../lib/courtAttachmentsCache.js';
 
 interface CourtPortalProps {
   currentUser: User;
@@ -51,16 +58,14 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
   // Selected lawsuit for document modal
   const [selectedLawsuitForView, setSelectedLawsuitForView] = useState<CourtLawsuit | null>(null);
 
-  // On-demand attachment loading state (strictly in-memory for the active component session)
+  // On-demand attachment display state (caching & deduplication live in courtAttachmentsCache)
   const [loadedAttachmentsById, setLoadedAttachmentsById] = useState<
-    Record<string, { attachments: CourtAttachment[]; defendantAnswerAttachments?: CourtAttachment[] }>
+    Record<string, CourtAttachmentsBundle>
   >({});
   const [loadingAttachmentIds, setLoadingAttachmentIds] = useState<Record<string, boolean>>({});
   const [attachmentErrorsById, setAttachmentErrorsById] = useState<Record<string, string | null>>({});
-  const loadedAttachmentsRef = useRef<
-    Record<string, { attachments: CourtAttachment[]; defendantAnswerAttachments?: CourtAttachment[] }>
-  >({});
-  const inflightAttachmentsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const activeLoadTokenRef = useRef<Map<string, number>>(new Map());
+  const loadSeqRef = useRef<number>(0);
   const openExpedienteIdsRef = useRef<Set<string>>(new Set());
   const activeUserIdRef = useRef<string>(currentUser.id);
   const isMountedRef = useRef<boolean>(true);
@@ -73,9 +78,11 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
   }, []);
 
   useEffect(() => {
+    if (activeUserIdRef.current !== currentUser.id) {
+      clearCourtAttachmentsCache();
+    }
     activeUserIdRef.current = currentUser.id;
-    loadedAttachmentsRef.current = {};
-    inflightAttachmentsRef.current.clear();
+    activeLoadTokenRef.current.clear();
     openExpedienteIdsRef.current.clear();
     setLoadedAttachmentsById({});
     setLoadingAttachmentIds({});
@@ -177,18 +184,41 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       if (!targetId || !targetUserId) return;
 
       if (!force) {
-        if (loadedAttachmentsRef.current[targetId]) {
+        if (!hasMissingAttachmentData(lawsuit)) {
           return;
         }
-        if (!hasMissingAttachmentData(lawsuit)) {
+        const cached = getCachedCourtAttachments(
+          lawsuit,
+          currentUser.sessionToken,
+          targetUserId
+        );
+        if (cached) {
+          if (
+            isMountedRef.current &&
+            activeUserIdRef.current === targetUserId &&
+            openExpedienteIdsRef.current.has(targetId)
+          ) {
+            setLoadedAttachmentsById((prev) => ({
+              ...prev,
+              [targetId]: cached
+            }));
+            setAttachmentErrorsById((prev) => {
+              if (!prev[targetId]) return prev;
+              const next = { ...prev };
+              delete next[targetId];
+              return next;
+            });
+            setLoadingAttachmentIds((prev) => {
+              if (!prev[targetId]) return prev;
+              return { ...prev, [targetId]: false };
+            });
+          }
           return;
         }
       }
 
-      const existingInflight = inflightAttachmentsRef.current.get(targetId);
-      if (existingInflight) {
-        return existingInflight;
-      }
+      const loadToken = ++loadSeqRef.current;
+      activeLoadTokenRef.current.set(targetId, loadToken);
 
       setAttachmentErrorsById((prev) => {
         if (!prev[targetId]) return prev;
@@ -198,79 +228,61 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       });
       setLoadingAttachmentIds((prev) => ({ ...prev, [targetId]: true }));
 
-      const requestPromise = (async () => {
-        try {
-          const res = await authFetch(
-            `/api/court/lawsuits/${encodeURIComponent(targetId)}/attachments`,
-            {},
-            currentUser.sessionToken
-          );
-          const contentType = res.headers.get('content-type') || '';
-          const payload = contentType.includes('application/json')
-            ? await res.json().catch(() => ({}))
-            : {};
+      try {
+        const nextEntry = await fetchCourtAttachmentsOnDemand(lawsuit, {
+          sessionToken: currentUser.sessionToken,
+          userId: targetUserId,
+          force
+        });
 
-          if (!res.ok || !payload?.success) {
-            throw new Error(
-              payload?.error || 'No se pudieron descargar los documentos adjuntos del expediente.'
-            );
-          }
-
-          // Ignore late responses if unmounted, user switched, or expediente was closed
-          if (
-            !isMountedRef.current ||
-            activeUserIdRef.current !== targetUserId ||
-            !openExpedienteIdsRef.current.has(targetId)
-          ) {
-            return;
-          }
-
-          const nextEntry = {
-            attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
-            defendantAnswerAttachments: Array.isArray(payload.defendantAnswerAttachments)
-              ? payload.defendantAnswerAttachments
-              : undefined
-          };
-
-          loadedAttachmentsRef.current = {
-            ...loadedAttachmentsRef.current,
-            [targetId]: nextEntry
-          };
-          setLoadedAttachmentsById((prev) => ({
-            ...prev,
-            [targetId]: nextEntry
-          }));
-          setAttachmentErrorsById((prev) => {
-            if (!prev[targetId]) return prev;
-            const next = { ...prev };
-            delete next[targetId];
-            return next;
-          });
-        } catch (err: any) {
-          if (
-            isMountedRef.current &&
-            activeUserIdRef.current === targetUserId &&
-            openExpedienteIdsRef.current.has(targetId)
-          ) {
-            setAttachmentErrorsById((prev) => ({
-              ...prev,
-              [targetId]:
-                err?.message || 'Error al descargar los documentos PDF adjuntos del expediente.'
-            }));
-          }
-        } finally {
-          inflightAttachmentsRef.current.delete(targetId);
-          if (isMountedRef.current && activeUserIdRef.current === targetUserId) {
-            setLoadingAttachmentIds((prev) => {
-              if (!prev[targetId]) return prev;
-              return { ...prev, [targetId]: false };
-            });
-          }
+        // Update UI only if still mounted, same user, modal open, and latest load for this ID.
+        // Note: fetchCourtAttachmentsOnDemand already persists valid results into the shared
+        // memory cache (if session scope/generation still matches), even if the modal closed.
+        if (
+          !isMountedRef.current ||
+          activeUserIdRef.current !== targetUserId ||
+          !openExpedienteIdsRef.current.has(targetId) ||
+          activeLoadTokenRef.current.get(targetId) !== loadToken
+        ) {
+          return;
         }
-      })();
 
-      inflightAttachmentsRef.current.set(targetId, requestPromise);
-      return requestPromise;
+        setLoadedAttachmentsById((prev) => ({
+          ...prev,
+          [targetId]: nextEntry
+        }));
+        setAttachmentErrorsById((prev) => {
+          if (!prev[targetId]) return prev;
+          const next = { ...prev };
+          delete next[targetId];
+          return next;
+        });
+      } catch (err: any) {
+        if (
+          isMountedRef.current &&
+          activeUserIdRef.current === targetUserId &&
+          openExpedienteIdsRef.current.has(targetId) &&
+          activeLoadTokenRef.current.get(targetId) === loadToken
+        ) {
+          setAttachmentErrorsById((prev) => ({
+            ...prev,
+            [targetId]:
+              err?.message || 'Error al descargar los documentos PDF adjuntos del expediente.'
+          }));
+        }
+      } finally {
+        if (
+          isMountedRef.current &&
+          activeUserIdRef.current === targetUserId &&
+          activeLoadTokenRef.current.get(targetId) === loadToken
+        ) {
+          activeLoadTokenRef.current.delete(targetId);
+          setLoadingAttachmentIds((prev) => {
+            if (!prev[targetId]) return prev;
+            return { ...prev, [targetId]: false };
+          });
+        }
+      }
     },
     [currentUser.id, currentUser.sessionToken]
   );
@@ -492,12 +504,13 @@ export default function CourtPortal({ currentUser, onBackToHub, onUserBalanceUpd
       }
 
       const answeredLawsuitId = answeringLawsuit.id;
-      if (loadedAttachmentsRef.current[answeredLawsuitId]) {
-        const nextLoaded = { ...loadedAttachmentsRef.current };
+      invalidateCourtAttachments(answeredLawsuitId);
+      setLoadedAttachmentsById((prev) => {
+        if (!prev[answeredLawsuitId]) return prev;
+        const nextLoaded = { ...prev };
         delete nextLoaded[answeredLawsuitId];
-        loadedAttachmentsRef.current = nextLoaded;
-        setLoadedAttachmentsById(nextLoaded);
-      }
+        return nextLoaded;
+      });
 
       setAnsweringLawsuit(null);
       fetchCourtData(true);
