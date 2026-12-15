@@ -72,6 +72,8 @@ import {
   Truck,
   Package,
   Boxes,
+  Plus,
+  Trash2,
 } from "lucide-react";
 import DocumentViewerModal, {
   DocumentViewerData,
@@ -89,7 +91,8 @@ import {
   calculateRequestedPallets,
   calculateExteriorTransportAccounting,
   calculateOwnVehicleFuelAccounting,
-  FINISHED_PRODUCT_UNIT_WEIGHT_KG
+  FINISHED_PRODUCT_UNIT_WEIGHT_KG,
+  roundCurrency2,
 } from "../lib/spanishDistances.js";
 import { OFFICE_STORE_CATALOG } from "../lib/officeStoreData.js";
 import { resolveImageUrl, SVG_FALLBACK } from "../lib/imageAssets.js";
@@ -100,6 +103,260 @@ import {
   getCachedLoanSchedule,
   fetchLoanScheduleOnDemand,
 } from "../lib/loanSchedule.js";
+
+// ================= MULTI-PRODUCT STUDENT STOCK TRANSFER HELPERS (PHASE M2) =================
+
+type TransferItemLine = {
+  id: string;
+  itemKey: string;
+  quantity: string | number;
+};
+
+type TransferCatalogUnit = "kg" | "u";
+
+interface TransferCatalogOption {
+  key: string;
+  label: string;
+  unit: TransferCatalogUnit;
+  isKg: boolean;
+}
+
+const TRANSFER_LEVEL1_CATALOG: TransferCatalogOption[] = [
+  { key: "ironKg", label: "Fragmentos de hierro", unit: "kg", isKg: true },
+  { key: "plasticKg", label: "Pellets de plástico", unit: "kg", isKg: true },
+  { key: "epoxiKg", label: "Pegamento epoxi", unit: "kg", isKg: true },
+  { key: "varillas_punta_estrella", label: "Varillas con punta estrella", unit: "u", isKg: false },
+  { key: "varillas_punta_plana", label: "Varillas con punta plana", unit: "u", isKg: false },
+  { key: "destornilladores_punta_estrella", label: "Destornilladores con punta estrella", unit: "u", isKg: false },
+  { key: "destornilladores_punta_plana", label: "Destornilladores con punta plana", unit: "u", isKg: false },
+];
+
+const TRANSFER_LEVEL23_CATALOG: TransferCatalogOption[] = [
+  { key: "destornilladores_punta_estrella", label: "Destornilladores con punta estrella", unit: "u", isKg: false },
+  { key: "destornilladores_punta_plana", label: "Destornilladores con punta plana", unit: "u", isKg: false },
+];
+
+const TRANSFER_CANONICAL_ALIAS_MAP: Record<string, string> = {
+  varillas_punta_estrella: "varillas_punta_estrella",
+  varillas_hierro_punta: "varillas_punta_estrella",
+  varillas_punta_plana: "varillas_punta_plana",
+  varillas_metal_punta: "varillas_punta_plana",
+  destornilladores_punta_estrella: "destornilladores_punta_estrella",
+  destornilladores_hierro: "destornilladores_punta_estrella",
+  ironScrewdriversUnits: "destornilladores_punta_estrella",
+  destornilladores_punta_plana: "destornilladores_punta_plana",
+  destornilladores_metal: "destornilladores_punta_plana",
+  metalScrewdriversUnits: "destornilladores_punta_plana",
+  productos_ensamblados: "productos_ensamblados",
+  producedScrewdriversUnits: "productos_ensamblados",
+  ironKg: "ironKg",
+  metalKg: "metalKg",
+  plasticKg: "plasticKg",
+  epoxiKg: "epoxiKg",
+};
+
+function getTransferCatalogForLevel(level?: number): TransferCatalogOption[] {
+  return level === 1 ? TRANSFER_LEVEL1_CATALOG : TRANSFER_LEVEL23_CATALOG;
+}
+
+function normalizeTransferItemCanonicalKey(rawKey: string): string {
+  const trimmed = String(rawKey || "").trim();
+  return TRANSFER_CANONICAL_ALIAS_MAP[trimmed] || "";
+}
+
+function roundTransferKg3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function generateClientTransferIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `tstock_${crypto.randomUUID()}`;
+  }
+  let randHex = "";
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    randHex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } else {
+    randHex = Math.random().toString(36).slice(2, 12);
+  }
+  return `tstock_${Date.now().toString(36)}_${randHex}`;
+}
+
+function getStockForTransferCanonicalKey(
+  stocks: Record<string, number>,
+  canonicalKey: string
+): number {
+  return Number(stocks[canonicalKey] ?? 0) || 0;
+}
+
+interface TransferLineValidationResult {
+  id: string;
+  canonicalKey: string;
+  isEmptyKey: boolean;
+  isEmptyQty: boolean;
+  isDuplicate: boolean;
+  isIncompatibleAssembled: boolean;
+  parsedQty: number;
+  isKg: boolean;
+  unit: TransferCatalogUnit;
+  availableStock: number;
+  error: string | null;
+}
+
+interface TransferShipmentValidationSummary {
+  lineResults: TransferLineValidationResult[];
+  hasErrors: boolean;
+  hasDuplicates: boolean;
+  firstError: string | null;
+  totalKg: number;
+  finishedUnits: number;
+  totalWeightKg: number;
+  validApiItems: Array<{ itemKey: string; quantity: number }>;
+}
+
+function validateTransferItemLines(
+  lines: TransferItemLine[],
+  allowedCatalog: TransferCatalogOption[],
+  stocks: Record<string, number>
+): TransferShipmentValidationSummary {
+  const allowedKeys = new Set(allowedCatalog.map((opt) => opt.key));
+  const catalogByKey = new Map(allowedCatalog.map((opt) => [opt.key, opt]));
+  const canonicalCounts = new Map<string, number>();
+
+  for (const line of lines) {
+    const canonical = normalizeTransferItemCanonicalKey(line.itemKey);
+    if (canonical) {
+      canonicalCounts.set(canonical, (canonicalCounts.get(canonical) || 0) + 1);
+    }
+  }
+
+  const hasAssembled = (canonicalCounts.get("productos_ensamblados") || 0) > 0;
+  const hasSpecificScrewdriver =
+    (canonicalCounts.get("destornilladores_punta_estrella") || 0) > 0 ||
+    (canonicalCounts.get("destornilladores_punta_plana") || 0) > 0;
+
+  let totalKg = 0;
+  let finishedUnits = 0;
+  let hasDuplicates = false;
+  let firstError: string | null = null;
+  const validApiItems: Array<{ itemKey: string; quantity: number }> = [];
+
+  const lineResults: TransferLineValidationResult[] = lines.map((line) => {
+    const rawKey = String(line.itemKey || "").trim();
+    const isEmptyKey = !rawKey;
+    const canonicalKey = normalizeTransferItemCanonicalKey(rawKey);
+    const catalogOpt = catalogByKey.get(canonicalKey) || null;
+    const isAllowed = Boolean(canonicalKey) && allowedKeys.has(canonicalKey);
+    const isKg = catalogOpt ? catalogOpt.isKg : ["ironKg", "metalKg", "plasticKg", "epoxiKg"].includes(canonicalKey);
+    const unit: TransferCatalogUnit = isKg ? "kg" : "u";
+    const availableStock = canonicalKey ? getStockForTransferCanonicalKey(stocks, canonicalKey) : 0;
+
+    const rawQtyStr =
+      line.quantity === null || line.quantity === undefined
+        ? ""
+        : String(line.quantity).trim();
+    const isEmptyQty = rawQtyStr === "";
+    const parsedNum = isEmptyQty ? NaN : Number(rawQtyStr);
+    const isDuplicate = Boolean(canonicalKey) && (canonicalCounts.get(canonicalKey) || 0) > 1;
+    const isIncompatibleAssembled =
+      hasAssembled &&
+      hasSpecificScrewdriver &&
+      (canonicalKey === "productos_ensamblados" ||
+        canonicalKey === "destornilladores_punta_estrella" ||
+        canonicalKey === "destornilladores_punta_plana");
+
+    if (isDuplicate) hasDuplicates = true;
+
+    let error: string | null = null;
+    let parsedQty = 0;
+
+    if (isEmptyKey) {
+      error = "Selecciona un producto para esta línea.";
+    } else if (!canonicalKey || !isAllowed) {
+      error = "El producto seleccionado no está disponible para tu nivel.";
+    } else if (isDuplicate) {
+      error = `Producto duplicado (${catalogOpt?.label || canonicalKey}). Elimina la línea repetida o elige otro producto.`;
+    } else if (isIncompatibleAssembled) {
+      error = 'No se puede combinar "productos_ensamblados" con destornilladores específicos.';
+    } else if (isEmptyQty) {
+      error = "Introduce una cantidad mayor que 0.";
+    } else if (!Number.isFinite(parsedNum) || parsedNum <= 0) {
+      error = "La cantidad debe ser un número válido mayor que 0.";
+    } else if (!isKg && !Number.isInteger(parsedNum)) {
+      error = "La cantidad para productos por unidades debe ser un número entero positivo.";
+    } else if (isKg && Math.abs(parsedNum * 1000 - Math.round(parsedNum * 1000)) > 1e-6) {
+      error = "La cantidad en kg admite como máximo 3 decimales.";
+    } else {
+      parsedQty = isKg ? roundTransferKg3(parsedNum) : parsedNum;
+      if (parsedQty <= 0) {
+        error = "La cantidad debe ser mayor que 0.";
+      } else if (parsedQty > availableStock) {
+        error = isKg
+          ? `Stock insuficiente (disponibles: ${formatNumber(availableStock)} kg).`
+          : `Stock insuficiente (disponibles: ${formatNumber(availableStock, 0)} u.).`;
+      } else {
+        if (isKg) totalKg = roundTransferKg3(totalKg + parsedQty);
+        else finishedUnits += parsedQty;
+        validApiItems.push({ itemKey: canonicalKey, quantity: parsedQty });
+      }
+    }
+
+    if (error && !firstError) firstError = error;
+
+    return {
+      id: line.id,
+      canonicalKey,
+      isEmptyKey,
+      isEmptyQty,
+      isDuplicate,
+      isIncompatibleAssembled,
+      parsedQty,
+      isKg,
+      unit,
+      availableStock,
+      error,
+    };
+  });
+
+  if (lines.length === 0) {
+    firstError = "Debes incluir al menos un producto en el envío.";
+  }
+
+  const totalWeightKg = roundCurrency2(
+    totalKg + finishedUnits * FINISHED_PRODUCT_UNIT_WEIGHT_KG
+  );
+
+  return {
+    lineResults,
+    hasErrors: Boolean(firstError) || lines.length === 0,
+    hasDuplicates,
+    firstError,
+    totalKg,
+    finishedUnits,
+    totalWeightKg,
+    validApiItems,
+  };
+}
+
+function buildTransferAttemptSignature(params: {
+  senderId: string;
+  recipientId: string;
+  fromNaveId: string;
+  destinationNaveId: string;
+  transportMethod: string;
+  items: Array<{ itemKey: string; quantity: number }>;
+}): string {
+  const sortedItems = [...params.items]
+    .map((it) => ({
+      itemKey: normalizeTransferItemCanonicalKey(it.itemKey) || it.itemKey,
+      quantity: it.quantity,
+    }))
+    .sort((a, b) => a.itemKey.localeCompare(b.itemKey) || a.quantity - b.quantity)
+    .map((it) => `${it.itemKey}:${it.quantity}`)
+    .join("|");
+  return `${params.senderId}::${params.recipientId}::${params.fromNaveId}::${params.destinationNaveId}::${params.transportMethod}::${sortedItems}`;
+}
 
 interface CompanyDashboardProps {
   currentUser: User;
@@ -597,6 +854,31 @@ export default function CompanyDashboard({
   const [transferTransportMethod, setTransferTransportMethod] = useState<
     "propio" | "exterior"
   >("exterior");
+  const transferLineSeqRef = useRef(0);
+  const createEmptyTransferLine = (itemKey = ""): TransferItemLine => {
+    transferLineSeqRef.current += 1;
+    return {
+      id: `tline_${transferLineSeqRef.current}`,
+      itemKey,
+      quantity: "",
+    };
+  };
+  const [transferItems, setTransferItems] = useState<TransferItemLine[]>([
+    { id: "tline_init", itemKey: "", quantity: "" },
+  ]);
+  const [transferLinesDirty, setTransferLinesDirty] = useState<Record<string, boolean>>({});
+  const [transferAttemptedSubmit, setTransferAttemptedSubmit] = useState(false);
+  const isTransferSubmittingRef = useRef(false);
+  const transferIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  const transferCloseTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (transferCloseTimerRef.current !== null) {
+        window.clearTimeout(transferCloseTimerRef.current);
+        transferCloseTimerRef.current = null;
+      }
+    };
+  }, []);
   const [isTransferring, setIsTransferring] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [transferSuccess, setTransferSuccess] = useState<string | null>(null);
@@ -746,7 +1028,196 @@ export default function CompanyDashboard({
     }
   }, [data?.acquisitions]);
 
+  const clearTransferCloseTimer = () => {
+    if (transferCloseTimerRef.current !== null) {
+      window.clearTimeout(transferCloseTimerRef.current);
+      transferCloseTimerRef.current = null;
+    }
+  };
+
+  const resetAlumnoTransferLinesAndIdempotency = () => {
+    setTransferItems([createEmptyTransferLine("")]);
+    setTransferLinesDirty({});
+    setTransferAttemptedSubmit(false);
+    transferIdempotencyRef.current = null;
+  };
+
+  const handleCloseTransferModal = () => {
+    clearTransferCloseTimer();
+    setIsTransferModalOpen(false);
+    setTransferError(null);
+    setTransferSuccess(null);
+    resetAlumnoTransferLinesAndIdempotency();
+  };
+
+  const computeTransferStocksForOriginNave = (selectedOriginNaveId: string): Record<string, number> => {
+    const currentUserNaves = (data?.acquisitions || []).filter(a =>
+      ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
+      (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
+      (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
+      (a.propertyTitle || a.title || '').toLowerCase().includes('almacen')
+    );
+
+    const fromNaveInv = selectedOriginNaveId
+      ? (inventoryData?.inventory?.naveInventories?.[selectedOriginNaveId] || null)
+      : null;
+
+    let varillasEstrellaStock = 0;
+    let varillasPlanaStock = 0;
+    let destEstrellaStock = 0;
+    let destPlanaStock = 0;
+    let ironKgStock = 0;
+    let metalKgStock = 0;
+    let plasticKgStock = 0;
+    let epoxiKgStock = 0;
+
+    if (fromNaveInv) {
+      ironKgStock = fromNaveInv.ironKg || 0;
+      metalKgStock = fromNaveInv.metalKg || 0;
+      plasticKgStock = fromNaveInv.plasticKg || 0;
+      epoxiKgStock = fromNaveInv.epoxiKg || 0;
+      varillasEstrellaStock = (fromNaveInv as any).producedStarRodsUnits ?? (fromNaveInv as any).producedIronRodsUnits ?? 0;
+      varillasPlanaStock = (fromNaveInv as any).producedFlatRodsUnits ?? (fromNaveInv as any).producedMetalRodsUnits ?? 0;
+      destEstrellaStock = (fromNaveInv as any).starScrewdriversUnits ?? (fromNaveInv as any).ironScrewdriversUnits ?? 0;
+      destPlanaStock = (fromNaveInv as any).flatScrewdriversUnits ?? (fromNaveInv as any).metalScrewdriversUnits ?? 0;
+
+      // Fallback if individual nave breakdown shows 0 but stock exists in default_nave or producedGoods
+      if (destEstrellaStock === 0 && destPlanaStock === 0) {
+        const defInv = inventoryData?.inventory?.naveInventories?.['default_nave'];
+        if (defInv) {
+          destEstrellaStock = (defInv as any).starScrewdriversUnits ?? (defInv as any).ironScrewdriversUnits ?? 0;
+          destPlanaStock = (defInv as any).flatScrewdriversUnits ?? (defInv as any).metalScrewdriversUnits ?? 0;
+        }
+      }
+      if (destEstrellaStock === 0 && destPlanaStock === 0 && (fromNaveInv as any).producedScrewdriversUnits) {
+        destEstrellaStock = (fromNaveInv as any).producedScrewdriversUnits;
+      }
+      if (destEstrellaStock === 0 && destPlanaStock === 0 && (!currentUserNaves || currentUserNaves.length <= 1)) {
+        destEstrellaStock =
+          inventoryData?.producedGoods?.destornilladores_punta_estrella ??
+          inventoryData?.producedGoods?.destornilladores_hierro ??
+          (inventoryData?.inventory as any)?.starScrewdriversUnits ??
+          (inventoryData?.inventory as any)?.ironScrewdriversUnits ??
+          0;
+        destPlanaStock =
+          inventoryData?.producedGoods?.destornilladores_punta_plana ??
+          inventoryData?.producedGoods?.destornilladores_metal ??
+          (inventoryData?.inventory as any)?.flatScrewdriversUnits ??
+          (inventoryData?.inventory as any)?.metalScrewdriversUnits ??
+          0;
+      }
+    } else {
+      varillasEstrellaStock =
+        inventoryData?.producedGoods?.varillas_punta_estrella ??
+        inventoryData?.producedGoods?.varillas_hierro_punta ??
+        inventoryData?.inventory?.producedStarRodsUnits ??
+        inventoryData?.inventory?.producedIronRodsUnits ??
+        0;
+      varillasPlanaStock =
+        inventoryData?.producedGoods?.varillas_punta_plana ??
+        inventoryData?.producedGoods?.varillas_metal_punta ??
+        inventoryData?.inventory?.producedFlatRodsUnits ??
+        inventoryData?.inventory?.producedMetalRodsUnits ??
+        0;
+
+      if (inventoryData?.producedGoods) {
+        destEstrellaStock =
+          inventoryData.producedGoods.destornilladores_punta_estrella ??
+          inventoryData.producedGoods.destornilladores_hierro ??
+          (inventoryData.inventory as any)?.starScrewdriversUnits ??
+          (inventoryData.inventory as any)?.ironScrewdriversUnits ??
+          0;
+        destPlanaStock =
+          inventoryData.producedGoods.destornilladores_punta_plana ??
+          inventoryData.producedGoods.destornilladores_metal ??
+          (inventoryData.inventory as any)?.flatScrewdriversUnits ??
+          (inventoryData.inventory as any)?.metalScrewdriversUnits ??
+          0;
+        if (
+          inventoryData.producedGoods.producedScrewdriversUnits &&
+          destEstrellaStock === 0 &&
+          destPlanaStock === 0
+        ) {
+          destEstrellaStock =
+            inventoryData.producedGoods.producedScrewdriversUnits;
+        }
+      } else {
+        const deliveredBoughtOrders = (userOrders || []).filter(
+          (o) =>
+            o.studentId === currentUser.id &&
+            ["entregado", "finalizado", "facturado"].includes(
+              o.status,
+            ),
+        );
+
+        deliveredBoughtOrders.forEach((ord) => {
+          if (ord.items && ord.items.length > 0) {
+            ord.items.forEach((it) => {
+              const titleLower = (
+                it.materialTitle ||
+                it.title ||
+                ""
+              ).toLowerCase();
+              if (
+                titleLower.includes("plana") ||
+                titleLower.includes("metal") ||
+                it.materialType === "metal"
+              ) {
+                destPlanaStock += it.quantity || 0;
+              } else {
+                destEstrellaStock += it.quantity || 0;
+              }
+            });
+          } else {
+            const titleLower = (
+              ord.materialTitle || ""
+            ).toLowerCase();
+            if (
+              titleLower.includes("plana") ||
+              titleLower.includes("metal") ||
+              ord.materialType === "metal"
+            ) {
+              destPlanaStock += ord.quantity || 0;
+            } else {
+              destEstrellaStock += ord.quantity || 0;
+            }
+          }
+        });
+      }
+
+      ironKgStock =
+        inventoryData?.rawMaterials?.fragmentos_hierro_kg ??
+        inventoryData?.inventory?.ironKg ??
+        0;
+      metalKgStock =
+        inventoryData?.rawMaterials?.fragmentos_metal_kg ??
+        inventoryData?.inventory?.metalKg ??
+        0;
+      plasticKgStock =
+        inventoryData?.rawMaterials?.pellets_plastico_kg ??
+        inventoryData?.inventory?.plasticKg ??
+        0;
+      epoxiKgStock =
+        inventoryData?.rawMaterials?.pegamento_epoxi_kg ??
+        inventoryData?.inventory?.epoxiKg ??
+        0;
+    }
+
+    return {
+      ironKg: ironKgStock,
+      metalKg: metalKgStock,
+      plasticKg: plasticKgStock,
+      epoxiKg: epoxiKgStock,
+      varillas_punta_estrella: varillasEstrellaStock,
+      varillas_punta_plana: varillasPlanaStock,
+      destornilladores_punta_estrella: destEstrellaStock,
+      destornilladores_punta_plana: destPlanaStock,
+      productos_ensamblados: destEstrellaStock + destPlanaStock,
+    };
+  };
+
   const handleOpenTransferModal = (initialFromNaveId?: string, mode?: "alumno" | "nave") => {
+    clearTransferCloseTimer();
     const targetMode = mode || "alumno";
     if (targetMode === "alumno") {
       fetchStudentsList();
@@ -795,40 +1266,82 @@ export default function CompanyDashboard({
         setTransferItemKey("destornilladores_punta_estrella");
       }
     }
+
+    // Initialize student multi-line mode cleanly with a single empty line and fresh idempotency state
+    resetAlumnoTransferLinesAndIdempotency();
+
     setIsTransferModalOpen(true);
     setTransferError(null);
     setTransferSuccess(null);
   };
 
+  const handleAddTransferItemLine = () => {
+    const allowedCatalog = getTransferCatalogForLevel(currentUser.level);
+    if (transferItems.length >= allowedCatalog.length) return;
+    const usedCanonical = new Set(
+      transferItems.map((it) => normalizeTransferItemCanonicalKey(it.itemKey)).filter(Boolean)
+    );
+    const nextAvailable = allowedCatalog.find((opt) => !usedCanonical.has(opt.key));
+    setTransferItems((prev) => [
+      ...prev,
+      createEmptyTransferLine(nextAvailable ? nextAvailable.key : ""),
+    ]);
+    setTransferError(null);
+  };
+
+  const handleUpdateTransferItemLine = (
+    lineId: string,
+    patch: Partial<Pick<TransferItemLine, "itemKey" | "quantity">>
+  ) => {
+    setTransferItems((prev) =>
+      prev.map((line) => (line.id === lineId ? { ...line, ...patch } : line))
+    );
+    setTransferLinesDirty((prev) => ({ ...prev, [lineId]: true }));
+    setTransferError(null);
+  };
+
+  const handleRemoveTransferItemLine = (lineId: string) => {
+    setTransferItems((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((line) => line.id !== lineId);
+    });
+    setTransferLinesDirty((prev) => {
+      if (!prev[lineId]) return prev;
+      const next = { ...prev };
+      delete next[lineId];
+      return next;
+    });
+    setTransferError(null);
+  };
+
   const handleExecuteTransfer = async () => {
+    if (isTransferSubmittingRef.current || isTransferring) return;
     setTransferError(null);
     setTransferSuccess(null);
 
-    const qty = Number(transferQuantity);
-    if (isNaN(qty) || qty <= 0) {
-      setTransferError("Por favor introduce una cantidad válida mayor a 0.");
-      return;
-    }
+    if (transferMode === 'nave') {
+      const qty = Number(transferQuantity);
+      if (isNaN(qty) || qty <= 0) {
+        setTransferError("Por favor introduce una cantidad válida mayor a 0.");
+        return;
+      }
 
-    setIsTransferring(true);
-    try {
-      let res;
-      if (transferMode === 'nave') {
-        const normFrom = String(fromNaveId).trim();
-        const normTo = String(toNaveId).trim();
+      const normFrom = String(fromNaveId).trim();
+      const normTo = String(toNaveId).trim();
 
-        if (!normFrom || !normTo) {
-          setTransferError("Por favor selecciona la nave de origen y la nave de destino.");
-          setIsTransferring(false);
-          return;
-        }
-        if (normFrom === normTo) {
-          setTransferError("La nave de origen y la nave de destino deben ser diferentes.");
-          setIsTransferring(false);
-          return;
-        }
+      if (!normFrom || !normTo) {
+        setTransferError("Por favor selecciona la nave de origen y la nave de destino.");
+        return;
+      }
+      if (normFrom === normTo) {
+        setTransferError("La nave de origen y la nave de destino deben ser diferentes.");
+        return;
+      }
 
-        res = await authFetch("/api/inventory/transfer-nave-stock", {
+      isTransferSubmittingRef.current = true;
+      setIsTransferring(true);
+      try {
+        const res = await authFetch("/api/inventory/transfer-nave-stock", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -840,30 +1353,118 @@ export default function CompanyDashboard({
             transportMethod: transferTransportMethod,
           }),
         }, currentUser.sessionToken);
-      } else {
-        if (!transferRecipientId) {
-          setTransferError("Por favor selecciona el alumno destinatario.");
-          setIsTransferring(false);
-          return;
-        }
 
-        res = await authFetch("/api/inventory/transfer-stock", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            senderId: currentUser.id,
-            recipientId: transferRecipientId,
-            fromNaveId: String(fromNaveId).trim() || undefined,
-            destinationNaveId: transferDestinationNaveId || undefined,
-            itemKey: transferItemKey,
-            quantity: qty,
-            transportMethod: transferTransportMethod,
-          }),
-        });
+        const result = await res.json();
+        if (res.ok && result.success) {
+          setTransferSuccess(result.message);
+          if (sessionData && refreshSession) {
+            await refreshSession();
+          } else {
+            fetchInventoryData();
+            fetchCompanyData(true);
+          }
+          if (typeof result.newBalance === "number") {
+            onUserBalanceUpdated?.(result.newBalance);
+          }
+          clearTransferCloseTimer();
+          transferCloseTimerRef.current = window.setTimeout(() => {
+            transferCloseTimerRef.current = null;
+            setIsTransferModalOpen(false);
+            setTransferSuccess(null);
+          }, 1800);
+        } else {
+          setTransferError(
+            result.error || "Error procesando el traslado de existencias.",
+          );
+        }
+      } catch (err) {
+        setTransferError("Error de red al realizar el traslado de existencias.");
+      } finally {
+        isTransferSubmittingRef.current = false;
+        setIsTransferring(false);
       }
+      return;
+    }
+
+    // Mode 'alumno': multi-product shipment using items[] + explicit idempotency key
+    setTransferAttemptedSubmit(true);
+
+    const normRecipientId = String(transferRecipientId || "").trim();
+    if (!normRecipientId) {
+      setTransferError("Por favor selecciona el alumno destinatario.");
+      return;
+    }
+    if (normRecipientId === String(currentUser.id).trim()) {
+      setTransferError("No puedes enviarte existencias a ti mismo.");
+      return;
+    }
+    if (transferTransportMethod !== "exterior" && transferTransportMethod !== "propio") {
+      setTransferError("Por favor selecciona un método de transporte válido.");
+      return;
+    }
+
+    const normFromNave = String(fromNaveId || "").trim();
+    const normDestNave = String(transferDestinationNaveId || "").trim();
+    const allowedCatalog = getTransferCatalogForLevel(currentUser.level);
+    const originStocks = computeTransferStocksForOriginNave(normFromNave);
+    const validation = validateTransferItemLines(transferItems, allowedCatalog, originStocks);
+
+    if (validation.hasErrors) {
+      setTransferError(
+        validation.firstError || "Revisa los productos y cantidades del envío antes de confirmar."
+      );
+      return;
+    }
+
+    const attemptSignature = buildTransferAttemptSignature({
+      senderId: String(currentUser.id),
+      recipientId: normRecipientId,
+      fromNaveId: normFromNave,
+      destinationNaveId: normDestNave,
+      transportMethod: transferTransportMethod,
+      items: validation.validApiItems,
+    });
+
+    let idempotencyKey: string;
+    if (
+      transferIdempotencyRef.current &&
+      transferIdempotencyRef.current.signature === attemptSignature
+    ) {
+      // Reuse exact same key when retrying identical operation (e.g. after network error/timeout)
+      idempotencyKey = transferIdempotencyRef.current.key;
+    } else {
+      idempotencyKey = generateClientTransferIdempotencyKey();
+      transferIdempotencyRef.current = {
+        signature: attemptSignature,
+        key: idempotencyKey,
+      };
+    }
+
+    isTransferSubmittingRef.current = true;
+    setIsTransferring(true);
+    try {
+      const payload = {
+        senderId: currentUser.id,
+        recipientId: normRecipientId,
+        fromNaveId: normFromNave || undefined,
+        destinationNaveId: normDestNave || undefined,
+        transportMethod: transferTransportMethod,
+        idempotencyKey,
+        items: validation.validApiItems,
+      };
+
+      const res = await authFetch("/api/inventory/transfer-stock", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-idempotency-key": idempotencyKey,
+        },
+        body: JSON.stringify(payload),
+      }, currentUser.sessionToken);
 
       const result = await res.json();
       if (res.ok && result.success) {
+        transferIdempotencyRef.current = null;
         setTransferSuccess(result.message);
         if (sessionData && refreshSession) {
           await refreshSession();
@@ -874,18 +1475,27 @@ export default function CompanyDashboard({
         if (typeof result.newBalance === "number") {
           onUserBalanceUpdated?.(result.newBalance);
         }
-        setTimeout(() => {
+        clearTransferCloseTimer();
+        transferCloseTimerRef.current = window.setTimeout(() => {
+          transferCloseTimerRef.current = null;
           setIsTransferModalOpen(false);
           setTransferSuccess(null);
+          resetAlumnoTransferLinesAndIdempotency();
         }, 1800);
       } else {
+        // Clear key on definitive 4xx rejection; keep it on 5xx where outcome may be unknown
+        if (res.status >= 400 && res.status < 500) {
+          transferIdempotencyRef.current = null;
+        }
         setTransferError(
           result.error || "Error procesando el traslado de existencias.",
         );
       }
     } catch (err) {
-      setTransferError("Error de red al realizar el traslado de existencias.");
+      // Network error / timeout: outcome is unknown, keep transferIdempotencyRef intact for safe retry
+      setTransferError("Error de red al realizar el envío de existencias. Puedes reintentar la operación de forma segura.");
     } finally {
+      isTransferSubmittingRef.current = false;
       setIsTransferring(false);
     }
   };
@@ -8111,7 +8721,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                 </h3>
               </div>
               <button
-                onClick={() => setIsTransferModalOpen(false)}
+                onClick={handleCloseTransferModal}
                 className="text-slate-400 hover:text-slate-700 p-1 rounded-lg transition cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -8543,235 +9153,234 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                 })()
               )}
 
-              {/* Select Item */}
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">
-                  Tipo de existencia / producto a enviar
-                </label>
-                <select
-                  value={transferItemKey}
-                  onChange={(e) => setTransferItemKey(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 font-medium text-slate-900 focus:outline-none focus:border-indigo-600"
-                >
-                  {(() => {
-                    const currentUserNaves = (data?.acquisitions || []).filter(a =>
-                      ['nave_industrial', 'almacen', 'almacen_logistico', 'industrial'].includes((a.propertyType || a.type || '').toLowerCase()) ||
-                      (a.propertyTitle || a.title || '').toLowerCase().includes('nave') ||
-                      (a.propertyTitle || a.title || '').toLowerCase().includes('almacén') ||
-                      (a.propertyTitle || a.title || '').toLowerCase().includes('almacen')
-                    );
+              {/* Select Item(s) and Quantity(ies) */}
+              {transferMode === 'alumno' ? (
+                (() => {
+                  const allowedCatalog = getTransferCatalogForLevel(currentUser.level);
+                  const originStocks = computeTransferStocksForOriginNave(String(fromNaveId).trim());
+                  const validation = validateTransferItemLines(transferItems, allowedCatalog, originStocks);
+                  const canAddMore = transferItems.length < allowedCatalog.length;
 
-                    const fromNaveInv = fromNaveId
-                      ? (inventoryData?.inventory?.naveInventories?.[fromNaveId] || null)
-                      : null;
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block font-bold text-slate-700">
+                          Existencias / productos a enviar ({transferItems.length})
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleAddTransferItemLine}
+                          disabled={!canAddMore || isTransferring}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold text-[11px] transition disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Añadir producto</span>
+                        </button>
+                      </div>
 
-                    let varillasEstrellaStock = 0;
-                    let varillasPlanaStock = 0;
-                    let destEstrellaStock = 0;
-                    let destPlanaStock = 0;
-                    let ironKgStock = 0;
-                    let metalKgStock = 0;
-                    let plasticKgStock = 0;
-                    let epoxiKgStock = 0;
+                      {validation.hasDuplicates && (
+                        <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold flex items-start gap-1.5">
+                          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                          <span>
+                            Hay productos duplicados en el envío (mismo artículo o alias equivalente). Corrige o elimina la línea repetida antes de confirmar.
+                          </span>
+                        </div>
+                      )}
 
-                    if (fromNaveInv) {
-                      ironKgStock = fromNaveInv.ironKg || 0;
-                      metalKgStock = fromNaveInv.metalKg || 0;
-                      plasticKgStock = fromNaveInv.plasticKg || 0;
-                      epoxiKgStock = fromNaveInv.epoxiKg || 0;
-                      varillasEstrellaStock = (fromNaveInv as any).producedStarRodsUnits ?? (fromNaveInv as any).producedIronRodsUnits ?? 0;
-                      varillasPlanaStock = (fromNaveInv as any).producedFlatRodsUnits ?? (fromNaveInv as any).producedMetalRodsUnits ?? 0;
-                      destEstrellaStock = (fromNaveInv as any).starScrewdriversUnits ?? (fromNaveInv as any).ironScrewdriversUnits ?? 0;
-                      destPlanaStock = (fromNaveInv as any).flatScrewdriversUnits ?? (fromNaveInv as any).metalScrewdriversUnits ?? 0;
+                      <div className="space-y-2">
+                        {transferItems.map((line, idx) => {
+                          const lineVal = validation.lineResults[idx];
+                          const isDirty = Boolean(transferLinesDirty[line.id]);
+                          const showError = Boolean(
+                            lineVal?.error &&
+                              (transferAttemptedSubmit ||
+                                lineVal.isDuplicate ||
+                                lineVal.isIncompatibleAssembled ||
+                                (isDirty && !lineVal.isEmptyKey && !lineVal.isEmptyQty))
+                          );
+                          const selectedStockText = lineVal?.canonicalKey
+                            ? lineVal.isKg
+                              ? `${formatNumber(lineVal.availableStock)} kg`
+                              : `${formatNumber(lineVal.availableStock, 0)} u.`
+                            : null;
 
-                      // Fallback if individual nave breakdown shows 0 but stock exists in default_nave or producedGoods
-                      if (destEstrellaStock === 0 && destPlanaStock === 0) {
-                        const defInv = inventoryData?.inventory?.naveInventories?.['default_nave'];
-                        if (defInv) {
-                          destEstrellaStock = (defInv as any).starScrewdriversUnits ?? (defInv as any).ironScrewdriversUnits ?? 0;
-                          destPlanaStock = (defInv as any).flatScrewdriversUnits ?? (defInv as any).metalScrewdriversUnits ?? 0;
+                          return (
+                            <div
+                              key={line.id}
+                              className={`p-3 rounded-xl border space-y-2 transition ${
+                                showError
+                                  ? "bg-rose-50/50 border-rose-300"
+                                  : "bg-slate-50 border-slate-200"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold text-slate-500">
+                                  Línea {idx + 1}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  {selectedStockText && (
+                                    <span className="text-[10px] font-bold text-slate-600 bg-white border border-slate-200 px-2 py-0.5 rounded-md">
+                                      Stock en origen: {selectedStockText}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveTransferItemLine(line.id)}
+                                    disabled={transferItems.length <= 1 || isTransferring}
+                                    title={transferItems.length <= 1 ? "Debe quedar al menos un producto" : "Eliminar línea"}
+                                    aria-label={`Eliminar línea ${idx + 1}`}
+                                    className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <div className="sm:col-span-2">
+                                  <label className="sr-only">Producto de la línea {idx + 1}</label>
+                                  <select
+                                    value={line.itemKey}
+                                    onChange={(e) =>
+                                      handleUpdateTransferItemLine(line.id, { itemKey: e.target.value })
+                                    }
+                                    disabled={isTransferring}
+                                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 font-medium text-slate-900 focus:outline-none focus:border-indigo-600 disabled:opacity-60"
+                                  >
+                                    <option value="">Selecciona un producto...</option>
+                                    {allowedCatalog.map((opt) => {
+                                      const optStock = getStockForTransferCanonicalKey(originStocks, opt.key);
+                                      return (
+                                        <option key={opt.key} value={opt.key}>
+                                          {opt.label} (Stock: {opt.isKg ? `${formatNumber(optStock)} kg` : `${formatNumber(optStock, 0)} u.`})
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="sr-only">Cantidad de la línea {idx + 1}</label>
+                                  <div className="relative">
+                                    <input
+                                      type="number"
+                                      min={lineVal?.isKg ? "0.001" : "1"}
+                                      step={lineVal?.isKg ? "0.001" : "1"}
+                                      placeholder={lineVal?.isKg ? "Ej: 25.5" : "Ej: 100"}
+                                      value={line.quantity}
+                                      onChange={(e) =>
+                                        handleUpdateTransferItemLine(line.id, { quantity: e.target.value })
+                                      }
+                                      disabled={isTransferring}
+                                      className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 pr-9 font-bold text-slate-900 focus:outline-none focus:border-indigo-600 disabled:opacity-60"
+                                    />
+                                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-400 pointer-events-none">
+                                      {lineVal?.canonicalKey ? lineVal.unit : ""}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {showError && lineVal?.error && (
+                                <p className="text-[11px] font-semibold text-rose-700 flex items-center gap-1">
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>{lineVal.error}</span>
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {!canAddMore && (
+                        <p className="text-[10px] text-slate-500">
+                          Has alcanzado el máximo de productos distintos disponibles para tu nivel ({allowedCatalog.length}).
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <>
+                  {/* Mode 'nave': single-item selector & quantity preserved verbatim */}
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">
+                      Tipo de existencia / producto a enviar
+                    </label>
+                    <select
+                      value={transferItemKey}
+                      onChange={(e) => setTransferItemKey(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 font-medium text-slate-900 focus:outline-none focus:border-indigo-600"
+                    >
+                      {(() => {
+                        const originStocks = computeTransferStocksForOriginNave(String(fromNaveId).trim());
+                        const isLevel1 = currentUser.level === 1;
+
+                        if (isLevel1) {
+                          return (
+                            <>
+                              <option value="ironKg">
+                                Fragmentos de hierro (Stock:{" "}
+                                {formatNumber(originStocks.ironKg)} kg)
+                              </option>
+                              <option value="plasticKg">
+                                Pellets de plástico (Stock:{" "}
+                                {formatNumber(originStocks.plasticKg)} kg)
+                              </option>
+                              <option value="epoxiKg">
+                                Pegamento epoxi (Stock: {formatNumber(originStocks.epoxiKg)}{" "}
+                                kg)
+                              </option>
+                              <option value="varillas_punta_estrella">
+                                Varillas con punta estrella (Stock:{" "}
+                                {formatNumber(originStocks.varillas_punta_estrella, 0)} u.)
+                              </option>
+                              <option value="varillas_punta_plana">
+                                Varillas con punta plana (Stock:{" "}
+                                {formatNumber(originStocks.varillas_punta_plana, 0)} u.)
+                              </option>
+                              <option value="destornilladores_punta_estrella">
+                                Destornilladores con punta estrella (Stock:{" "}
+                                {formatNumber(originStocks.destornilladores_punta_estrella, 0)} u.)
+                              </option>
+                              <option value="destornilladores_punta_plana">
+                                Destornilladores con punta plana (Stock:{" "}
+                                {formatNumber(originStocks.destornilladores_punta_plana, 0)} u.)
+                              </option>
+                            </>
+                          );
                         }
-                      }
-                      if (destEstrellaStock === 0 && destPlanaStock === 0 && (fromNaveInv as any).producedScrewdriversUnits) {
-                        destEstrellaStock = (fromNaveInv as any).producedScrewdriversUnits;
-                      }
-                      if (destEstrellaStock === 0 && destPlanaStock === 0 && (!currentUserNaves || currentUserNaves.length <= 1)) {
-                        destEstrellaStock =
-                          inventoryData?.producedGoods?.destornilladores_punta_estrella ??
-                          inventoryData?.producedGoods?.destornilladores_hierro ??
-                          (inventoryData?.inventory as any)?.starScrewdriversUnits ??
-                          (inventoryData?.inventory as any)?.ironScrewdriversUnits ??
-                          0;
-                        destPlanaStock =
-                          inventoryData?.producedGoods?.destornilladores_punta_plana ??
-                          inventoryData?.producedGoods?.destornilladores_metal ??
-                          (inventoryData?.inventory as any)?.flatScrewdriversUnits ??
-                          (inventoryData?.inventory as any)?.metalScrewdriversUnits ??
-                          0;
-                      }
-                    } else {
-                      varillasEstrellaStock =
-                        inventoryData?.producedGoods?.varillas_punta_estrella ??
-                        inventoryData?.producedGoods?.varillas_hierro_punta ??
-                        inventoryData?.inventory?.producedStarRodsUnits ??
-                        inventoryData?.inventory?.producedIronRodsUnits ??
-                        0;
-                      varillasPlanaStock =
-                        inventoryData?.producedGoods?.varillas_punta_plana ??
-                        inventoryData?.producedGoods?.varillas_metal_punta ??
-                        inventoryData?.inventory?.producedFlatRodsUnits ??
-                        inventoryData?.inventory?.producedMetalRodsUnits ??
-                        0;
 
-                      if (inventoryData?.producedGoods) {
-                        destEstrellaStock =
-                          inventoryData.producedGoods.destornilladores_punta_estrella ??
-                          inventoryData.producedGoods.destornilladores_hierro ??
-                          (inventoryData.inventory as any)?.starScrewdriversUnits ??
-                          (inventoryData.inventory as any)?.ironScrewdriversUnits ??
-                          0;
-                        destPlanaStock =
-                          inventoryData.producedGoods.destornilladores_punta_plana ??
-                          inventoryData.producedGoods.destornilladores_metal ??
-                          (inventoryData.inventory as any)?.flatScrewdriversUnits ??
-                          (inventoryData.inventory as any)?.metalScrewdriversUnits ??
-                          0;
-                        if (
-                          inventoryData.producedGoods.producedScrewdriversUnits &&
-                          destEstrellaStock === 0 &&
-                          destPlanaStock === 0
-                        ) {
-                          destEstrellaStock =
-                            inventoryData.producedGoods.producedScrewdriversUnits;
-                        }
-                      } else {
-                        const deliveredBoughtOrders = (userOrders || []).filter(
-                          (o) =>
-                            o.studentId === currentUser.id &&
-                            ["entregado", "finalizado", "facturado"].includes(
-                              o.status,
-                            ),
+                        return (
+                          <>
+                            <option value="destornilladores_punta_estrella">
+                              Destornilladores con punta estrella (Stock:{" "}
+                              {formatNumber(originStocks.destornilladores_punta_estrella, 0)} u.)
+                            </option>
+                            <option value="destornilladores_punta_plana">
+                              Destornilladores con punta plana (Stock:{" "}
+                              {formatNumber(originStocks.destornilladores_punta_plana, 0)} u.)
+                            </option>
+                          </>
                         );
+                      })()}
+                    </select>
+                  </div>
 
-                        deliveredBoughtOrders.forEach((ord) => {
-                          if (ord.items && ord.items.length > 0) {
-                            ord.items.forEach((it) => {
-                              const titleLower = (
-                                it.materialTitle ||
-                                it.title ||
-                                ""
-                              ).toLowerCase();
-                              if (
-                                titleLower.includes("plana") ||
-                                titleLower.includes("metal") ||
-                                it.materialType === "metal"
-                              ) {
-                                destPlanaStock += it.quantity || 0;
-                              } else {
-                                destEstrellaStock += it.quantity || 0;
-                              }
-                            });
-                          } else {
-                            const titleLower = (
-                              ord.materialTitle || ""
-                            ).toLowerCase();
-                            if (
-                              titleLower.includes("plana") ||
-                              titleLower.includes("metal") ||
-                              ord.materialType === "metal"
-                            ) {
-                              destPlanaStock += ord.quantity || 0;
-                            } else {
-                              destEstrellaStock += ord.quantity || 0;
-                            }
-                          }
-                        });
-                      }
-
-                      ironKgStock =
-                        inventoryData?.rawMaterials?.fragmentos_hierro_kg ??
-                        inventoryData?.inventory?.ironKg ??
-                        0;
-                      metalKgStock =
-                        inventoryData?.rawMaterials?.fragmentos_metal_kg ??
-                        inventoryData?.inventory?.metalKg ??
-                        0;
-                      plasticKgStock =
-                        inventoryData?.rawMaterials?.pellets_plastico_kg ??
-                        inventoryData?.inventory?.plasticKg ??
-                        0;
-                      epoxiKgStock =
-                        inventoryData?.rawMaterials?.pegamento_epoxi_kg ??
-                        inventoryData?.inventory?.epoxiKg ??
-                        0;
-                    }
-
-                    const isLevel1 = currentUser.level === 1;
-
-                    if (isLevel1) {
-                      return (
-                        <>
-                          <option value="ironKg">
-                            Fragmentos de hierro (Stock:{" "}
-                            {formatNumber(ironKgStock)} kg)
-                          </option>
-                          <option value="plasticKg">
-                            Pellets de plástico (Stock:{" "}
-                            {formatNumber(plasticKgStock)} kg)
-                          </option>
-                          <option value="epoxiKg">
-                            Pegamento epoxi (Stock: {formatNumber(epoxiKgStock)}{" "}
-                            kg)
-                          </option>
-                          <option value="varillas_punta_estrella">
-                            Varillas con punta estrella (Stock:{" "}
-                            {formatNumber(varillasEstrellaStock, 0)} u.)
-                          </option>
-                          <option value="varillas_punta_plana">
-                            Varillas con punta plana (Stock:{" "}
-                            {formatNumber(varillasPlanaStock, 0)} u.)
-                          </option>
-                          <option value="destornilladores_punta_estrella">
-                            Destornilladores con punta estrella (Stock:{" "}
-                            {formatNumber(destEstrellaStock, 0)} u.)
-                          </option>
-                          <option value="destornilladores_punta_plana">
-                            Destornilladores con punta plana (Stock:{" "}
-                            {formatNumber(destPlanaStock, 0)} u.)
-                          </option>
-                        </>
-                      );
-                    }
-
-                    return (
-                      <>
-                        <option value="destornilladores_punta_estrella">
-                          Destornilladores con punta estrella (Stock:{" "}
-                          {formatNumber(destEstrellaStock, 0)} u.)
-                        </option>
-                        <option value="destornilladores_punta_plana">
-                          Destornilladores con punta plana (Stock:{" "}
-                          {formatNumber(destPlanaStock, 0)} u.)
-                        </option>
-                      </>
-                    );
-                  })()}
-                </select>
-              </div>
-
-              {/* Quantity */}
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">
-                  Cantidad a enviar
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  value={transferQuantity}
-                  onChange={(e) => setTransferQuantity(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
-                />
-              </div>
+                  {/* Quantity */}
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">
+                      Cantidad a enviar
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={transferQuantity}
+                      onChange={(e) => setTransferQuantity(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
+                    />
+                  </div>
+                </>
+              )}
 
               {/* Transport Method */}
               <div>
@@ -8911,13 +9520,39 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
 
               {/* Dynamic Transport Cost Breakdown Preview */}
               {(() => {
-                const qty = Number(transferQuantity) || 0;
-                const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(transferItemKey);
+                let totalKg = 0;
+                let finishedUnits = 0;
+                let totalWeightKg = 0;
+
+                if (transferMode === 'alumno') {
+                  const allowedCatalog = getTransferCatalogForLevel(currentUser.level);
+                  for (const line of transferItems) {
+                    const canonicalKey = normalizeTransferItemCanonicalKey(line.itemKey);
+                    const opt = allowedCatalog.find((o) => o.key === canonicalKey);
+                    if (!opt) continue;
+                    const q = Number(line.quantity);
+                    if (!Number.isFinite(q) || q <= 0) continue;
+                    if (opt.isKg) {
+                      if (Math.abs(q * 1000 - Math.round(q * 1000)) > 1e-6) continue;
+                      totalKg = roundTransferKg3(totalKg + roundTransferKg3(q));
+                    } else {
+                      if (!Number.isInteger(q)) continue;
+                      finishedUnits += q;
+                    }
+                  }
+                  totalWeightKg = roundCurrency2(totalKg + finishedUnits * FINISHED_PRODUCT_UNIT_WEIGHT_KG);
+                } else {
+                  const qty = Number(transferQuantity) || 0;
+                  const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(transferItemKey);
+                  totalKg = isKgItem ? qty : 0;
+                  finishedUnits = isKgItem ? 0 : qty;
+                  totalWeightKg = isKgItem ? qty : roundCurrency2(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG);
+                }
+
                 const pReq = calculateRequestedPallets({
-                  totalKg: isKgItem ? qty : 0,
-                  finishedUnits: isKgItem ? 0 : qty
+                  totalKg,
+                  finishedUnits
                 });
-                const totalWeightKg = isKgItem ? qty : Math.round(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG * 100) / 100;
 
                 const userVehicles = vehiclesLoaded ? modularVehicles : [];
                 const userEmployees = data?.hiredEmployees || [];
@@ -8963,6 +9598,18 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
 
                 return (
                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-1.5">
+                    {transferMode === 'alumno' && (
+                      <>
+                        <div className="flex justify-between items-center text-slate-600">
+                          <span>Carga total estimada (peso combinado):</span>
+                          <span className="font-bold text-slate-800">{formatNumber(totalWeightKg)} kg</span>
+                        </div>
+                        <div className="flex justify-between items-center text-slate-600">
+                          <span>Unidades de producto (varillas / destornilladores):</span>
+                          <span className="font-bold text-slate-800">{formatNumber(finishedUnits, 0)} u.</span>
+                        </div>
+                      </>
+                    )}
                     <div className="flex justify-between items-center text-slate-600">
                       <span>Distancia real por carretera:</span>
                       <span className="font-bold text-slate-800">{distKm} km</span>
@@ -9026,22 +9673,35 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
             <div className="flex gap-3 p-4 pt-3 border-t border-slate-100 bg-slate-50/80 shrink-0 rounded-b-2xl">
               <button
                 type="button"
-                onClick={() => setIsTransferModalOpen(false)}
-                className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 font-bold text-xs hover:bg-slate-200 transition"
+                onClick={handleCloseTransferModal}
+                className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 font-bold text-xs hover:bg-slate-200 transition cursor-pointer"
               >
                 Cancelar
               </button>
-              <button
-                type="button"
-                onClick={handleExecuteTransfer}
-                disabled={isTransferring}
-                className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5"
-              >
-                {isTransferring && (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                )}
-                <span>Confirmar y enviar existencias</span>
-              </button>
+              {(() => {
+                const alumnoHasBlockingIssues =
+                  transferMode === 'alumno' &&
+                  (() => {
+                    const allowedCatalog = getTransferCatalogForLevel(currentUser.level);
+                    const originStocks = computeTransferStocksForOriginNave(String(fromNaveId).trim());
+                    const validation = validateTransferItemLines(transferItems, allowedCatalog, originStocks);
+                    return !transferRecipientId || validation.hasErrors;
+                  })();
+
+                return (
+                  <button
+                    type="button"
+                    onClick={handleExecuteTransfer}
+                    disabled={isTransferring || alumnoHasBlockingIssues}
+                    className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {isTransferring && (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    )}
+                    <span>Confirmar y enviar existencias</span>
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>

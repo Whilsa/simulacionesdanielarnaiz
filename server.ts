@@ -1167,6 +1167,18 @@ async function initSupabaseTables(): Promise<{ success: boolean; message?: strin
       CREATE INDEX IF NOT EXISTS idx_transf_exist_receptor_fecha ON transferencias_existencias (receptor_id, fecha DESC);
       CREATE INDEX IF NOT EXISTS idx_transf_exist_producto_fecha ON transferencias_existencias (producto_key, fecha DESC);
 
+      ALTER TABLE transferencias_existencias ADD COLUMN IF NOT EXISTS envio_id VARCHAR(255);
+      ALTER TABLE transferencias_existencias ADD COLUMN IF NOT EXISTS linea_num INTEGER NOT NULL DEFAULT 1;
+      CREATE INDEX IF NOT EXISTS idx_transf_exist_envio ON transferencias_existencias (envio_id, linea_num);
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'uq_transf_exist_envio_linea'
+        ) THEN
+          ALTER TABLE transferencias_existencias ADD CONSTRAINT uq_transf_exist_envio_linea UNIQUE (envio_id, linea_num);
+        END IF;
+      END $$;
+
       CREATE TABLE IF NOT EXISTS avisos_profesor (
         id VARCHAR(100) PRIMARY KEY,
         titulo VARCHAR(160) NOT NULL,
@@ -42265,21 +42277,363 @@ function parseInventoryRow(row: any, preloadedNaves?: PropertyAcquisition[]): Ra
   };
 }
 
+const MAX_TRANSFER_STOCK_LINES = 20;
+const MAX_TRANSFER_STOCK_QTY = 99999999999; // Safe bound for NUMERIC(14, 3)
+
+type TransferStockUnit = 'kg' | 'u';
+type TransferStockCatalogKey =
+  | 'varillas_punta_estrella'
+  | 'varillas_punta_plana'
+  | 'destornilladores_punta_estrella'
+  | 'destornilladores_punta_plana'
+  | 'productos_ensamblados'
+  | 'ironKg'
+  | 'metalKg'
+  | 'plasticKg'
+  | 'epoxiKg';
+
+interface TransferStockProductDef {
+  canonicalKey: TransferStockCatalogKey;
+  aliases: string[];
+  label: string;
+  unit: TransferStockUnit;
+  materialType: 'hierro' | 'metal' | 'plastico' | 'epoxi' | 'producto_final';
+  isKg: boolean;
+  readStock: (naveInv: any) => number;
+  applyTransfer: (senderNaveInv: any, recipientNaveInv: any, currentStock: number, qty: number) => void;
+  stockErrorLabel: string;
+}
+
+interface NormalizedTransferStockItem {
+  canonicalKey: TransferStockCatalogKey;
+  label: string;
+  unit: TransferStockUnit;
+  materialType: 'hierro' | 'metal' | 'plastico' | 'epoxi' | 'producto_final';
+  isKg: boolean;
+  quantity: number;
+  def: TransferStockProductDef;
+}
+
+function roundTransferKg3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+const TRANSFER_STOCK_CATALOG: TransferStockProductDef[] = [
+  {
+    canonicalKey: 'varillas_punta_estrella',
+    aliases: ['varillas_punta_estrella', 'varillas_hierro_punta'],
+    label: 'Varillas con punta estrella',
+    unit: 'u',
+    materialType: 'producto_final',
+    isKg: false,
+    stockErrorLabel: 'varillas con punta estrella',
+    readStock: (naveInv) => naveInv.producedStarRodsUnits ?? naveInv.producedIronRodsUnits ?? 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.producedStarRodsUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedIronRodsUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedRodsUnits = Math.max(0, (senderNaveInv.producedRodsUnits || 0) - qty);
+      recipientNaveInv.producedStarRodsUnits = (recipientNaveInv.producedStarRodsUnits || 0) + qty;
+      recipientNaveInv.producedIronRodsUnits = (recipientNaveInv.producedIronRodsUnits || 0) + qty;
+      recipientNaveInv.producedRodsUnits = (recipientNaveInv.producedRodsUnits || 0) + qty;
+    }
+  },
+  {
+    canonicalKey: 'varillas_punta_plana',
+    aliases: ['varillas_punta_plana', 'varillas_metal_punta'],
+    label: 'Varillas con punta plana',
+    unit: 'u',
+    materialType: 'producto_final',
+    isKg: false,
+    stockErrorLabel: 'varillas con punta plana',
+    readStock: (naveInv) => naveInv.producedFlatRodsUnits ?? naveInv.producedMetalRodsUnits ?? 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.producedFlatRodsUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedMetalRodsUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedRodsUnits = Math.max(0, (senderNaveInv.producedRodsUnits || 0) - qty);
+      recipientNaveInv.producedFlatRodsUnits = (recipientNaveInv.producedFlatRodsUnits || 0) + qty;
+      recipientNaveInv.producedMetalRodsUnits = (recipientNaveInv.producedMetalRodsUnits || 0) + qty;
+      recipientNaveInv.producedRodsUnits = (recipientNaveInv.producedRodsUnits || 0) + qty;
+    }
+  },
+  {
+    canonicalKey: 'destornilladores_punta_estrella',
+    aliases: ['destornilladores_punta_estrella', 'destornilladores_hierro', 'ironScrewdriversUnits'],
+    label: 'Destornilladores con punta estrella',
+    unit: 'u',
+    materialType: 'producto_final',
+    isKg: false,
+    stockErrorLabel: 'destornilladores con punta estrella',
+    readStock: (naveInv) => naveInv.starScrewdriversUnits ?? naveInv.ironScrewdriversUnits ?? 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.starScrewdriversUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.ironScrewdriversUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedScrewdriversUnits = Math.max(0, (senderNaveInv.producedScrewdriversUnits || 0) - qty);
+      recipientNaveInv.starScrewdriversUnits = (recipientNaveInv.starScrewdriversUnits || 0) + qty;
+      recipientNaveInv.ironScrewdriversUnits = (recipientNaveInv.ironScrewdriversUnits || 0) + qty;
+      recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
+    }
+  },
+  {
+    canonicalKey: 'destornilladores_punta_plana',
+    aliases: ['destornilladores_punta_plana', 'destornilladores_metal', 'metalScrewdriversUnits'],
+    label: 'Destornilladores con punta plana',
+    unit: 'u',
+    materialType: 'producto_final',
+    isKg: false,
+    stockErrorLabel: 'destornilladores con punta plana',
+    readStock: (naveInv) => naveInv.flatScrewdriversUnits ?? naveInv.metalScrewdriversUnits ?? 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.flatScrewdriversUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.metalScrewdriversUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.producedScrewdriversUnits = Math.max(0, (senderNaveInv.producedScrewdriversUnits || 0) - qty);
+      recipientNaveInv.flatScrewdriversUnits = (recipientNaveInv.flatScrewdriversUnits || 0) + qty;
+      recipientNaveInv.metalScrewdriversUnits = (recipientNaveInv.metalScrewdriversUnits || 0) + qty;
+      recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
+    }
+  },
+  {
+    canonicalKey: 'productos_ensamblados',
+    aliases: ['productos_ensamblados', 'producedScrewdriversUnits'],
+    label: 'Productos ensamblados (destornilladores)',
+    unit: 'u',
+    materialType: 'producto_final',
+    isKg: false,
+    stockErrorLabel: 'productos ensamblados',
+    readStock: (naveInv) => naveInv.producedScrewdriversUnits || 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.producedScrewdriversUnits = Math.max(0, currentStock - qty);
+      senderNaveInv.starScrewdriversUnits = Math.max(0, (senderNaveInv.starScrewdriversUnits || 0) - qty);
+      senderNaveInv.ironScrewdriversUnits = Math.max(0, (senderNaveInv.ironScrewdriversUnits || 0) - qty);
+      recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
+      recipientNaveInv.starScrewdriversUnits = (recipientNaveInv.starScrewdriversUnits || 0) + qty;
+      recipientNaveInv.ironScrewdriversUnits = (recipientNaveInv.ironScrewdriversUnits || 0) + qty;
+    }
+  },
+  {
+    canonicalKey: 'ironKg',
+    aliases: ['ironKg'],
+    label: 'Fragmentos de hierro (kg)',
+    unit: 'kg',
+    materialType: 'hierro',
+    isKg: true,
+    stockErrorLabel: 'fragmentos de hierro',
+    readStock: (naveInv) => naveInv.ironKg || 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.ironKg = Math.max(0, roundTransferKg3(currentStock - qty));
+      recipientNaveInv.ironKg = roundTransferKg3((recipientNaveInv.ironKg || 0) + qty);
+    }
+  },
+  {
+    canonicalKey: 'metalKg',
+    aliases: ['metalKg'],
+    label: 'Fragmentos de metal (kg)',
+    unit: 'kg',
+    materialType: 'metal',
+    isKg: true,
+    stockErrorLabel: 'fragmentos de metal',
+    readStock: (naveInv) => naveInv.metalKg || 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.metalKg = Math.max(0, roundTransferKg3(currentStock - qty));
+      recipientNaveInv.metalKg = roundTransferKg3((recipientNaveInv.metalKg || 0) + qty);
+    }
+  },
+  {
+    canonicalKey: 'plasticKg',
+    aliases: ['plasticKg'],
+    label: 'Pellets de plástico (kg)',
+    unit: 'kg',
+    materialType: 'plastico',
+    isKg: true,
+    stockErrorLabel: 'pellets de plástico',
+    readStock: (naveInv) => naveInv.plasticKg || 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.plasticKg = Math.max(0, roundTransferKg3(currentStock - qty));
+      recipientNaveInv.plasticKg = roundTransferKg3((recipientNaveInv.plasticKg || 0) + qty);
+    }
+  },
+  {
+    canonicalKey: 'epoxiKg',
+    aliases: ['epoxiKg'],
+    label: 'Pegamento epoxi (kg)',
+    unit: 'kg',
+    materialType: 'epoxi',
+    isKg: true,
+    stockErrorLabel: 'pegamento epoxi',
+    readStock: (naveInv) => naveInv.epoxiKg || 0,
+    applyTransfer: (senderNaveInv, recipientNaveInv, currentStock, qty) => {
+      senderNaveInv.epoxiKg = Math.max(0, roundTransferKg3(currentStock - qty));
+      recipientNaveInv.epoxiKg = roundTransferKg3((recipientNaveInv.epoxiKg || 0) + qty);
+    }
+  }
+];
+
+const TRANSFER_STOCK_ALIAS_MAP = new Map<string, TransferStockProductDef>();
+for (const def of TRANSFER_STOCK_CATALOG) {
+  for (const alias of def.aliases) {
+    TRANSFER_STOCK_ALIAS_MAP.set(alias, def);
+  }
+}
+
+function parseTransferStockQuantity(rawQty: any, def: TransferStockProductDef): { ok: true; value: number } | { ok: false; error: string } {
+  if (rawQty === null || rawQty === undefined || typeof rawQty === 'boolean' || typeof rawQty === 'object') {
+    return { ok: false, error: `Cantidad inválida para "${def.label}".` };
+  }
+  const rawStr = typeof rawQty === 'string' ? rawQty.trim() : String(rawQty);
+  if (!rawStr) {
+    return { ok: false, error: `Cantidad inválida para "${def.label}".` };
+  }
+  const num = Number(rawStr);
+  if (!Number.isFinite(num) || num <= 0) {
+    return { ok: false, error: `La cantidad de "${def.label}" debe ser mayor que cero.` };
+  }
+  if (num > MAX_TRANSFER_STOCK_QTY) {
+    return { ok: false, error: `La cantidad de "${def.label}" supera el máximo permitido.` };
+  }
+  if (def.unit === 'u') {
+    if (!Number.isInteger(num)) {
+      return { ok: false, error: `La cantidad de "${def.label}" debe ser un número entero positivo.` };
+    }
+    return { ok: true, value: num };
+  }
+  // Unit is 'kg': allow up to 3 decimal places
+  const scaled = num * 1000;
+  if (Math.abs(scaled - Math.round(scaled)) > 1e-6) {
+    return { ok: false, error: `La cantidad de "${def.label}" admite como máximo 3 decimales.` };
+  }
+  const rounded = roundTransferKg3(num);
+  if (rounded <= 0) {
+    return { ok: false, error: `La cantidad de "${def.label}" debe ser mayor que cero.` };
+  }
+  return { ok: true, value: rounded };
+}
+
+function normalizeTransferStockRequestItems(body: any): { ok: true; items: NormalizedTransferStockItem[]; isLegacyFormat: boolean } | { ok: false; error: string } {
+  const safeBody = body && typeof body === 'object' ? body : {};
+  const hasItemsField = Object.prototype.hasOwnProperty.call(safeBody, 'items') && safeBody.items !== undefined;
+  const hasLegacyItemKey = Object.prototype.hasOwnProperty.call(safeBody, 'itemKey') && safeBody.itemKey !== undefined && safeBody.itemKey !== null && String(safeBody.itemKey).trim() !== '';
+  const hasLegacyQuantity = Object.prototype.hasOwnProperty.call(safeBody, 'quantity') && safeBody.quantity !== undefined && safeBody.quantity !== null && String(safeBody.quantity).trim() !== '';
+  const hasAnyLegacy = hasLegacyItemKey || hasLegacyQuantity;
+
+  if (hasItemsField && hasAnyLegacy) {
+    return { ok: false, error: 'No se puede combinar el formato antiguo (itemKey/quantity) con el array items en la misma solicitud.' };
+  }
+
+  let rawLines: any[];
+  let isLegacyFormat = false;
+  if (hasItemsField) {
+    if (!Array.isArray(safeBody.items) || safeBody.items.length === 0) {
+      return { ok: false, error: 'El campo items debe ser un array no vacío de productos.' };
+    }
+    if (safeBody.items.length > MAX_TRANSFER_STOCK_LINES) {
+      return { ok: false, error: `Un envío no puede incluir más de ${MAX_TRANSFER_STOCK_LINES} líneas de producto.` };
+    }
+    rawLines = safeBody.items;
+  } else {
+    isLegacyFormat = true;
+    if (!hasLegacyItemKey || !hasLegacyQuantity) {
+      return { ok: false, error: 'Datos de envío incompletos o cantidad inválida.' };
+    }
+    rawLines = [{ itemKey: safeBody.itemKey, quantity: safeBody.quantity }];
+  }
+
+  const normalized: NormalizedTransferStockItem[] = [];
+  const seenCanonical = new Set<TransferStockCatalogKey>();
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!line || typeof line !== 'object' || Array.isArray(line)) {
+      return { ok: false, error: `La línea ${i + 1} del envío no tiene un formato válido.` };
+    }
+    const rawKey = typeof line.itemKey === 'string' ? line.itemKey.trim() : '';
+    if (!rawKey) {
+      return { ok: false, error: `Falta itemKey en la línea ${i + 1} del envío.` };
+    }
+    const def = TRANSFER_STOCK_ALIAS_MAP.get(rawKey);
+    if (!def) {
+      return { ok: false, error: isLegacyFormat ? 'Tipo de existencia no reconocido.' : `Tipo de existencia no reconocido en la línea ${i + 1}: "${rawKey}".` };
+    }
+    if (seenCanonical.has(def.canonicalKey)) {
+      return { ok: false, error: `Producto duplicado en el envío: "${def.label}" (${def.canonicalKey}). No se permiten líneas repetidas ni alias del mismo producto.` };
+    }
+    const qtyResult = parseTransferStockQuantity(line.quantity, def);
+    if (qtyResult.ok === false) {
+      return { ok: false, error: isLegacyFormat ? qtyResult.error : `Línea ${i + 1}: ${qtyResult.error}` };
+    }
+    seenCanonical.add(def.canonicalKey);
+    normalized.push({
+      canonicalKey: def.canonicalKey,
+      label: def.label,
+      unit: def.unit,
+      materialType: def.materialType,
+      isKg: def.isKg,
+      quantity: qtyResult.value,
+      def
+    });
+  }
+
+  if (
+    seenCanonical.has('productos_ensamblados') &&
+    (seenCanonical.has('destornilladores_punta_estrella') || seenCanonical.has('destornilladores_punta_plana'))
+  ) {
+    return {
+      ok: false,
+      error: 'No se puede combinar "productos_ensamblados" con líneas de destornilladores específicos en un mismo envío.'
+    };
+  }
+
+  return { ok: true, items: normalized, isLegacyFormat };
+}
+
+function buildTransferStockIdempotencyFallback(params: {
+  senderId: string;
+  recipientId: string;
+  fromNaveId: string;
+  destinationNaveId: string;
+  transportMethod: string;
+  items: NormalizedTransferStockItem[];
+}): string {
+  const itemsSig = [...params.items]
+    .sort((a, b) => a.canonicalKey.localeCompare(b.canonicalKey) || a.quantity - b.quantity)
+    .map(it => `${it.canonicalKey}:${it.unit === 'kg' ? it.quantity.toFixed(3) : String(it.quantity)}`)
+    .join('|');
+  return `transfer_stock_${params.senderId}_${params.recipientId}_${params.fromNaveId || 'default'}_${params.destinationNaveId || 'default'}_${params.transportMethod || 'none'}_${itemsSig}`;
+}
+
+function resolveTransferStockInvoiceMaterialType(items: NormalizedTransferStockItem[]): 'hierro' | 'metal' | 'plastico' | 'epoxi' | 'producto_final' {
+  if (items.length === 0) return 'producto_final';
+  const allKg = items.every(it => it.isKg);
+  if (allKg) {
+    const firstType = items[0].materialType;
+    if (items.every(it => it.materialType === firstType) && firstType !== 'producto_final') {
+      return firstType;
+    }
+  }
+  return 'producto_final';
+}
+
+function formatTransferStockItemsSummary(items: Array<{ label: string; quantity: number; unit: TransferStockUnit }>): string {
+  return items
+    .map(it => `${it.unit === 'kg' ? `${it.quantity} kg` : `${it.quantity} u.`} de ${it.label}`)
+    .join(', ');
+}
+
 app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
   const authUser = (req as any).authUser as AuthenticatedUser | undefined;
   if (!authUser) {
     return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
   }
-  const { senderId: rawSenderId, recipientId, itemKey, quantity, transportMethod, destinationNaveId, fromNaveId } = req.body || {};
+  const { senderId: rawSenderId, recipientId: rawRecipientId, transportMethod, destinationNaveId: rawDestinationNaveId, fromNaveId: rawFromNaveId } = req.body || {};
   const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
   if (authUser.role !== 'teacher' && requestedSenderId && requestedSenderId !== authUser.id) {
     console.warn(`[Security Alert B3.2] Usuario ${authUser.id} intentó enviar existencias en nombre de ${requestedSenderId}`);
     return res.status(403).json({ error: 'Acceso denegado: no puedes enviar existencias en nombre de otra empresa.' });
   }
   const senderId = authUser.role === 'teacher' ? requestedSenderId : authUser.id;
-  const qty = Number(quantity);
+  const recipientId = rawRecipientId ? String(rawRecipientId).trim() : '';
+  const fromNaveId = rawFromNaveId ? String(rawFromNaveId).trim() : '';
+  const destinationNaveId = rawDestinationNaveId ? String(rawDestinationNaveId).trim() : '';
 
-  if (!senderId || !recipientId || !itemKey || isNaN(qty) || qty <= 0) {
+  if (!senderId || !recipientId) {
     return res.status(400).json({ error: 'Datos de envío incompletos o cantidad inválida.' });
   }
 
@@ -42287,8 +42641,21 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'No puedes enviarte existencias a ti mismo.' });
   }
 
-  const rawIdemKey = (req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string);
-  const idemKey = rawIdemKey || `transfer_stock_${senderId}_${recipientId}_${itemKey}_${qty}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const normalizedReq = normalizeTransferStockRequestItems(req.body);
+  if (normalizedReq.ok === false) {
+    return res.status(400).json({ error: normalizedReq.error });
+  }
+  const normalizedItems = normalizedReq.items;
+
+  const rawIdemKey = String((req.headers['x-idempotency-key'] as string) || (req.body?.idempotencyKey as string) || '').trim();
+  const idemKey = rawIdemKey || buildTransferStockIdempotencyFallback({
+    senderId,
+    recipientId,
+    fromNaveId,
+    destinationNaveId,
+    transportMethod: String(transportMethod || '').trim(),
+    items: normalizedItems
+  });
 
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
@@ -42297,7 +42664,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       }
 
       return await withPostgresTransaction(async (client) => {
-        const transferId = crypto.randomUUID();
+        const envioId = crypto.randomUUID();
         let sender: any = null;
         let recipient: any = null;
         const accUsersRes = await client.query(
@@ -42411,23 +42778,9 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           }
         }
 
-        // Validate transport method
-        let transportFee = 0;
-        let extBaseAmount = 0;
-        let extIvaAmount = 0;
-        let fuelExpense = 0;
-        let fuelBaseAmount = 0;
-        let fuelIvaAmount = 0;
-        let distanceKm = 0;
-        let fuelMovId = '';
-        let transMovId = '';
-
-        let fuelTripsCount = 1;
-        let fuelVehicleLabel = 'Camión';
-        let totalWeightKg = 0;
-        const isKgItemTransfer = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
+        // 3. VALIDATE TRANSPORT VEHICLE ELIGIBILITY (FOR 'propio')
         const transferFleetData = await getTransportFleetForStudents({ users: [] } as any, [senderId], client);
-
+        let resolvedSenderVehicleType: OwnTransportVehicleKind | null = null;
         if (transportMethod === 'propio') {
           const resolvedSenderVeh = resolveStudentTransportVehicle(transferFleetData.vehicles, transferFleetData.employees, senderId, {
             allowUnassignedFallbackWithDriver: false
@@ -42444,43 +42797,17 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
               throw err;
             }
           }
-
-          const senderLoc = selectedSenderNave || sender;
-          const recipientLoc = selectedRecipientNave || recipient;
-          distanceKm = calculateSpanishDistanceKm(senderLoc, recipientLoc);
-
-          totalWeightKg = isKgItemTransfer ? qty : roundCurrency2(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG);
-
-          const ownCalc = calculateOwnVehicleFuelAccounting({
-            distanceKm,
-            totalWeightKg,
-            vehicleType: resolvedSenderVeh.vehicleType
-          });
-          fuelVehicleLabel = ownCalc.vehicleLabel;
-          fuelTripsCount = ownCalc.trips;
-          fuelExpense = ownCalc.totalAmount;
-          fuelBaseAmount = ownCalc.baseAmount;
-          fuelIvaAmount = ownCalc.ivaAmount;
-        } else if (transportMethod === 'exterior') {
-          const transferPallets = calculateRequestedPallets({
-            totalKg: isKgItemTransfer ? qty : 0,
-            finishedUnits: isKgItemTransfer ? 0 : qty
-          });
-
-          const senderLoc = selectedSenderNave || sender;
-          const recipientLoc = selectedRecipientNave || recipient;
-          distanceKm = calculateSpanishDistanceKm(senderLoc, recipientLoc);
-
-          const extCalc = calculateExteriorTransportAccounting({
-            requestedPallets: transferPallets,
-            distanceKm
-          });
-          extBaseAmount = extCalc.baseAmount;
-          extIvaAmount = extCalc.ivaAmount;
-          transportFee = extCalc.totalAmount;
+          resolvedSenderVehicleType = resolvedSenderVeh.vehicleType;
         }
 
-        // 1. DETERMINISTIC LOCK ORDER FOR INVENTORIES
+        // 4. AGGREGATE WEIGHT AND FINISHED UNITS FOR THE WHOLE SHIPMENT
+        const totalKg = roundTransferKg3(
+          normalizedItems.reduce((sum, it) => sum + (it.isKg ? it.quantity : 0), 0)
+        );
+        const finishedUnits = normalizedItems.reduce((sum, it) => sum + (it.isKg ? 0 : it.quantity), 0);
+        const totalWeightKg = roundCurrency2(totalKg + finishedUnits * FINISHED_PRODUCT_UNIT_WEIGHT_KG);
+
+        // 5. DETERMINISTIC LOCK ORDER FOR INVENTORIES
         const sortedStudentIds = [senderId, recipientId].sort();
         const invMap = new Map<string, RawMaterialInventory>();
 
@@ -42508,64 +42835,6 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         const senderInv = invMap.get(senderId)!;
         const recipientInv = invMap.get(recipientId)!;
 
-        // 2. FINANCIAL DEDUCTION ON CUENTAS FOR SENDER (IF ANY)
-        let newSenderBalance = sender.balance;
-        const expense = transportMethod === 'propio' ? fuelExpense : transportFee;
-
-        if (expense > 0) {
-          const accRes = await client.query(
-            `SELECT id, alumno, saldo, account_number FROM cuentas WHERE id = $1 FOR UPDATE`,
-            [senderId]
-          );
-          if (!accRes || accRes.rows.length === 0) {
-            const err: any = new Error('Cuenta corriente del remitente no encontrada.');
-            err.statusCode = 404;
-            throw err;
-          }
-          const accountRow = accRes.rows[0];
-          const currentBalance = Number(accountRow.saldo) || 0;
-
-          if (currentBalance < expense) {
-            if (transportMethod === 'propio') {
-              const err: any = new Error(`Saldo insuficiente para cubrir el gasto de suministro de gasolina/combustible por el trayecto de ${distanceKm} km (${fuelExpense.toFixed(2)} € IVA incl.). Saldo disponible: ${currentBalance.toFixed(2)} €.`);
-              err.statusCode = 400;
-              throw err;
-            } else {
-              const transferPallets = isKgItemTransfer ? (qty / 1000) : (qty / 10000);
-              const chargedPallets = Math.max(1, Math.ceil(transferPallets));
-              const err: any = new Error(`Saldo insuficiente para contratar el servicio de transporte exterior (${transportFee.toFixed(2)} € = ${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA por ${chargedPallets} palet(s) a ${distanceKm} km). Tu saldo disponible es ${currentBalance.toFixed(2)} €.`);
-              err.statusCode = 400;
-              throw err;
-            }
-          }
-
-          newSenderBalance = roundCurrency2(currentBalance - expense);
-          await client.query(`UPDATE cuentas SET saldo = $1 WHERE id = $2`, [newSenderBalance, senderId]);
-
-          const nowIso = new Date().toISOString();
-          if (transportMethod === 'propio') {
-            fuelMovId = generateId('mov');
-            const tripsInfo = fuelTripsCount > 1 ? ` (${fuelTripsCount} viajes)` : '';
-            const concept = `Gasto de Suministro - Combustible/Gasolina ${fuelVehicleLabel}${tripsInfo} (${distanceKm} km a ${recipient.name})`;
-            await client.query(
-              `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-               VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-              [fuelMovId, sender.id, fuelExpense, nowIso, concept, sender.id, sender.name, sender.accountNumber, 'SUMINISTROS_ESTACION_SERVICIO', 'Estación de servicio - suministro de combustible', 'ES00-0000-0000-0000-GASO']
-            );
-          } else if (transportMethod === 'exterior') {
-            transMovId = generateId('mov');
-            const transferPallets = isKgItemTransfer ? (qty / 1000) : (qty / 10000);
-            const chargedPallets = Math.max(1, Math.ceil(transferPallets));
-            const concept = `Servicio exterior de transporte - Envío de existencias a ${recipient.name} (${chargedPallets} pal. × ${distanceKm} km: Base ${extBaseAmount.toFixed(2)} € + IVA 21% ${extIvaAmount.toFixed(2)} €)`;
-            await client.query(
-              `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
-               VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-              [transMovId, sender.id, transportFee, nowIso, concept, sender.id, sender.name, sender.accountNumber, 'LOGISTICA_EXTERIOR', 'Servicio exterior de transporte', 'ES00-0000-0000-0000-LOGI']
-            );
-          }
-        }
-
-        // 3. INVENTORY STOCK TRANSFER VALIDATION & UPDATE
         if (!senderInv.naveInventories) senderInv.naveInventories = {};
         if (!recipientInv.naveInventories) recipientInv.naveInventories = {};
 
@@ -42679,129 +42948,104 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         const recipientNaveInv = recipientInv.naveInventories[targetRecipientNaveId];
         const originNaveName = selectedSenderNave ? (selectedSenderNave.propertyTitle || selectedSenderNave.title || 'Almacén de origen') : 'Almacén de origen';
 
-        let itemLabel = itemKey;
+        // 6 & 7. VALIDATE STOCK FOR ALL LINES BEFORE TOUCHING ACCOUNTS OR INVENTORIES
+        const validatedLines = normalizedItems.map(item => ({
+          item,
+          currentStock: Number(item.def.readStock(senderNaveInv)) || 0
+        }));
 
-        if (itemKey === 'varillas_punta_estrella' || itemKey === 'varillas_hierro_punta') {
-          itemLabel = 'Varillas con punta estrella';
-          const currentStock = (senderNaveInv as any).producedStarRodsUnits ?? (senderNaveInv as any).producedIronRodsUnits ?? 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de varillas con punta estrella en ${originNaveName} (${currentStock} u. disponibles).`);
+        for (const entry of validatedLines) {
+          if (entry.currentStock < entry.item.quantity) {
+            const unitSuffix = entry.item.unit === 'kg' ? 'kg disponibles' : 'u. disponibles';
+            const err: any = new Error(`Stock insuficiente de ${entry.item.def.stockErrorLabel} en ${originNaveName} (${entry.currentStock} ${unitSuffix}).`);
             err.statusCode = 400;
             throw err;
           }
-          (senderNaveInv as any).producedStarRodsUnits = Math.max(0, currentStock - qty);
-          (senderNaveInv as any).producedIronRodsUnits = Math.max(0, currentStock - qty);
-          senderNaveInv.producedRodsUnits = Math.max(0, (senderNaveInv.producedRodsUnits || 0) - qty);
-
-          (recipientNaveInv as any).producedStarRodsUnits = ((recipientNaveInv as any).producedStarRodsUnits || 0) + qty;
-          (recipientNaveInv as any).producedIronRodsUnits = ((recipientNaveInv as any).producedIronRodsUnits || 0) + qty;
-          recipientNaveInv.producedRodsUnits = (recipientNaveInv.producedRodsUnits || 0) + qty;
-        } else if (itemKey === 'varillas_punta_plana' || itemKey === 'varillas_metal_punta') {
-          itemLabel = 'Varillas con punta plana';
-          const currentStock = (senderNaveInv as any).producedFlatRodsUnits ?? (senderNaveInv as any).producedMetalRodsUnits ?? 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de varillas con punta plana en ${originNaveName} (${currentStock} u. disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          (senderNaveInv as any).producedFlatRodsUnits = Math.max(0, currentStock - qty);
-          (senderNaveInv as any).producedMetalRodsUnits = Math.max(0, currentStock - qty);
-          senderNaveInv.producedRodsUnits = Math.max(0, (senderNaveInv.producedRodsUnits || 0) - qty);
-
-          (recipientNaveInv as any).producedFlatRodsUnits = ((recipientNaveInv as any).producedFlatRodsUnits || 0) + qty;
-          (recipientNaveInv as any).producedMetalRodsUnits = ((recipientNaveInv as any).producedMetalRodsUnits || 0) + qty;
-          recipientNaveInv.producedRodsUnits = (recipientNaveInv.producedRodsUnits || 0) + qty;
-        } else if (itemKey === 'destornilladores_punta_estrella' || itemKey === 'destornilladores_hierro' || itemKey === 'ironScrewdriversUnits') {
-          itemLabel = 'Destornilladores con punta estrella';
-          const currentStock = (senderNaveInv as any).starScrewdriversUnits ?? (senderNaveInv as any).ironScrewdriversUnits ?? 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de destornilladores con punta estrella en ${originNaveName} (${currentStock} u. disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          (senderNaveInv as any).starScrewdriversUnits = Math.max(0, currentStock - qty);
-          (senderNaveInv as any).ironScrewdriversUnits = Math.max(0, currentStock - qty);
-          senderNaveInv.producedScrewdriversUnits = Math.max(0, (senderNaveInv.producedScrewdriversUnits || 0) - qty);
-
-          (recipientNaveInv as any).starScrewdriversUnits = ((recipientNaveInv as any).starScrewdriversUnits || 0) + qty;
-          (recipientNaveInv as any).ironScrewdriversUnits = ((recipientNaveInv as any).ironScrewdriversUnits || 0) + qty;
-          recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
-        } else if (itemKey === 'destornilladores_punta_plana' || itemKey === 'destornilladores_metal' || itemKey === 'metalScrewdriversUnits') {
-          itemLabel = 'Destornilladores con punta plana';
-          const currentStock = (senderNaveInv as any).flatScrewdriversUnits ?? (senderNaveInv as any).metalScrewdriversUnits ?? 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de destornilladores con punta plana en ${originNaveName} (${currentStock} u. disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          (senderNaveInv as any).flatScrewdriversUnits = Math.max(0, currentStock - qty);
-          (senderNaveInv as any).metalScrewdriversUnits = Math.max(0, currentStock - qty);
-          senderNaveInv.producedScrewdriversUnits = Math.max(0, (senderNaveInv.producedScrewdriversUnits || 0) - qty);
-
-          (recipientNaveInv as any).flatScrewdriversUnits = ((recipientNaveInv as any).flatScrewdriversUnits || 0) + qty;
-          (recipientNaveInv as any).metalScrewdriversUnits = ((recipientNaveInv as any).metalScrewdriversUnits || 0) + qty;
-          recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
-        } else if (itemKey === 'productos_ensamblados' || itemKey === 'producedScrewdriversUnits') {
-          itemLabel = 'Productos ensamblados (destornilladores)';
-          const currentStock = (senderNaveInv as any).producedScrewdriversUnits || 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de productos ensamblados en ${originNaveName} (${currentStock} u. disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          senderNaveInv.producedScrewdriversUnits = Math.max(0, currentStock - qty);
-          (senderNaveInv as any).starScrewdriversUnits = Math.max(0, ((senderNaveInv as any).starScrewdriversUnits || 0) - qty);
-          (senderNaveInv as any).ironScrewdriversUnits = Math.max(0, ((senderNaveInv as any).ironScrewdriversUnits || 0) - qty);
-
-          recipientNaveInv.producedScrewdriversUnits = (recipientNaveInv.producedScrewdriversUnits || 0) + qty;
-          (recipientNaveInv as any).starScrewdriversUnits = ((recipientNaveInv as any).starScrewdriversUnits || 0) + qty;
-          (recipientNaveInv as any).ironScrewdriversUnits = ((recipientNaveInv as any).ironScrewdriversUnits || 0) + qty;
-        } else if (itemKey === 'ironKg') {
-          itemLabel = 'Fragmentos de hierro (kg)';
-          const currentStock = (senderNaveInv as any).ironKg || 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de fragmentos de hierro en ${originNaveName} (${currentStock} kg disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          senderNaveInv.ironKg = Math.max(0, Math.round((currentStock - qty) * 1000) / 1000);
-          recipientNaveInv.ironKg = Math.round(((recipientNaveInv.ironKg || 0) + qty) * 1000) / 1000;
-        } else if (itemKey === 'metalKg') {
-          itemLabel = 'Fragmentos de metal (kg)';
-          const currentStock = (senderNaveInv as any).metalKg || 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de fragmentos de metal en ${originNaveName} (${currentStock} kg disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          senderNaveInv.metalKg = Math.max(0, Math.round((currentStock - qty) * 1000) / 1000);
-          recipientNaveInv.metalKg = Math.round(((recipientNaveInv.metalKg || 0) + qty) * 1000) / 1000;
-        } else if (itemKey === 'plasticKg') {
-          itemLabel = 'Pellets de plástico (kg)';
-          const currentStock = (senderNaveInv as any).plasticKg || 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de pellets de plástico en ${originNaveName} (${currentStock} kg disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          senderNaveInv.plasticKg = Math.max(0, Math.round((currentStock - qty) * 1000) / 1000);
-          recipientNaveInv.plasticKg = Math.round(((recipientNaveInv.plasticKg || 0) + qty) * 1000) / 1000;
-        } else if (itemKey === 'epoxiKg') {
-          itemLabel = 'Pegamento epoxi (kg)';
-          const currentStock = (senderNaveInv as any).epoxiKg || 0;
-          if (currentStock < qty) {
-            const err: any = new Error(`Stock insuficiente de pegamento epoxi en ${originNaveName} (${currentStock} kg disponibles).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          senderNaveInv.epoxiKg = Math.max(0, Math.round((currentStock - qty) * 1000) / 1000);
-          recipientNaveInv.epoxiKg = Math.round(((recipientNaveInv.epoxiKg || 0) + qty) * 1000) / 1000;
-        } else {
-          const err: any = new Error('Tipo de existencia no reconocido.');
-          err.statusCode = 400;
-          throw err;
         }
 
+        // 8. CALCULATE AGGREGATED TRANSPORT COST (SINGLE LOGICAL SHIPMENT)
+        let transportFee = 0;
+        let extBaseAmount = 0;
+        let extIvaAmount = 0;
+        let extChargedPallets = 0;
+        let fuelExpense = 0;
+        let fuelBaseAmount = 0;
+        let fuelIvaAmount = 0;
+        let distanceKm = 0;
+        let fuelMovId = '';
+        let transMovId = '';
+        let fuelTripsCount = 1;
+        let fuelVehicleLabel = 'Camión';
+
+        const senderLoc = selectedSenderNave || sender;
+        const recipientLoc = selectedRecipientNave || recipient;
+
+        if (transportMethod === 'propio' && resolvedSenderVehicleType) {
+          distanceKm = calculateSpanishDistanceKm(senderLoc, recipientLoc);
+          const ownCalc = calculateOwnVehicleFuelAccounting({
+            distanceKm,
+            totalWeightKg,
+            vehicleType: resolvedSenderVehicleType
+          });
+          fuelVehicleLabel = ownCalc.vehicleLabel;
+          fuelTripsCount = ownCalc.trips;
+          fuelExpense = ownCalc.totalAmount;
+          fuelBaseAmount = ownCalc.baseAmount;
+          fuelIvaAmount = ownCalc.ivaAmount;
+        } else if (transportMethod === 'exterior') {
+          const transferPallets = calculateRequestedPallets({
+            totalKg,
+            finishedUnits
+          });
+          distanceKm = calculateSpanishDistanceKm(senderLoc, recipientLoc);
+          const extCalc = calculateExteriorTransportAccounting({
+            requestedPallets: transferPallets,
+            distanceKm
+          });
+          extBaseAmount = extCalc.baseAmount;
+          extIvaAmount = extCalc.ivaAmount;
+          extChargedPallets = extCalc.chargedPallets;
+          transportFee = extCalc.totalAmount;
+        }
+
+        // 9 & 10. LOCK SENDER ACCOUNT & VALIDATE SUFFICIENT BALANCE BEFORE MUTATING INVENTORIES
+        let newSenderBalance = sender.balance;
+        const expense = transportMethod === 'propio' ? fuelExpense : transportFee;
+        let lockedSenderAccountRow: any = null;
+
+        if (expense > 0) {
+          const accRes = await client.query(
+            `SELECT id, alumno, saldo, account_number FROM cuentas WHERE id = $1 FOR UPDATE`,
+            [senderId]
+          );
+          if (!accRes || accRes.rows.length === 0) {
+            const err: any = new Error('Cuenta corriente del remitente no encontrada.');
+            err.statusCode = 404;
+            throw err;
+          }
+          lockedSenderAccountRow = accRes.rows[0];
+          const currentBalance = Number(lockedSenderAccountRow.saldo) || 0;
+
+          if (currentBalance < expense) {
+            if (transportMethod === 'propio') {
+              const err: any = new Error(`Saldo insuficiente para cubrir el gasto de suministro de gasolina/combustible por el trayecto de ${distanceKm} km (${fuelExpense.toFixed(2)} € IVA incl.). Saldo disponible: ${currentBalance.toFixed(2)} €.`);
+              err.statusCode = 400;
+              throw err;
+            } else {
+              const err: any = new Error(`Saldo insuficiente para contratar el servicio de transporte exterior (${transportFee.toFixed(2)} € = ${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA por ${extChargedPallets} palet(s) a ${distanceKm} km). Tu saldo disponible es ${currentBalance.toFixed(2)} €.`);
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+        }
+
+        // 11 & 12. APPLY STOCK DEDUCTIONS AND ADDITIONS FOR ALL LINES
+        for (const entry of validatedLines) {
+          const latestStock = Number(entry.item.def.readStock(senderNaveInv)) || 0;
+          entry.item.def.applyTransfer(senderNaveInv, recipientNaveInv, latestStock, entry.item.quantity);
+        }
+
+        // 13 & 14. RECALCULATE TOTALS ONCE PER STUDENT & SYNC BOTH INVENTORIES
         recalculateTotalInventory(senderInv);
         recalculateTotalInventory(recipientInv);
 
@@ -42812,13 +43056,35 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         await syncInventoryToSupabase(senderInv, sender.name, client);
         await syncInventoryToSupabase(recipientInv, recipient.name, client);
 
+        // 15. APPLY SINGLE FINANCIAL CHARGE & MOVEMENT (IF ANY)
+        if (expense > 0 && lockedSenderAccountRow) {
+          const currentBalance = Number(lockedSenderAccountRow.saldo) || 0;
+          newSenderBalance = roundCurrency2(currentBalance - expense);
+          await client.query(`UPDATE cuentas SET saldo = $1 WHERE id = $2`, [newSenderBalance, senderId]);
+
+          if (transportMethod === 'propio') {
+            fuelMovId = generateId('mov');
+            const tripsInfo = fuelTripsCount > 1 ? ` (${fuelTripsCount} viajes)` : '';
+            const concept = `Gasto de Suministro - Combustible/Gasolina ${fuelVehicleLabel}${tripsInfo} (${distanceKm} km a ${recipient.name})`;
+            await client.query(
+              `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+               VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+              [fuelMovId, sender.id, fuelExpense, nowIso, concept, sender.id, sender.name, sender.accountNumber, 'SUMINISTROS_ESTACION_SERVICIO', 'Estación de servicio - suministro de combustible', 'ES00-0000-0000-0000-GASO']
+            );
+          } else if (transportMethod === 'exterior') {
+            transMovId = generateId('mov');
+            const concept = `Servicio exterior de transporte - Envío de existencias a ${recipient.name} (${extChargedPallets} pal. × ${distanceKm} km: Base ${extBaseAmount.toFixed(2)} € + IVA 21% ${extIvaAmount.toFixed(2)} €)`;
+            await client.query(
+              `INSERT INTO movimientos (id, cuenta_id, tipo, importe, fecha, concepto, sender_id, sender_name, sender_account, receiver_id, receiver_name, receiver_account)
+               VALUES ($1, $2, 'TRANSFER_OUT', $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+              [transMovId, sender.id, transportFee, nowIso, concept, sender.id, sender.name, sender.accountNumber, 'LOGISTICA_EXTERIOR', 'Servicio exterior de transporte', 'ES00-0000-0000-0000-LOGI']
+            );
+          }
+        }
+
+        // 16. CREATE AT MOST ONE SYNTHETIC TRANSPORT / FUEL INVOICE PER SHIPMENT
         // Simple stock transfer between students does NOT create a merchandise invoice/order.
-        // Transport invoices (if applicable) are handled separately below.
-        let materialType: 'hierro' | 'metal' | 'plastico' | 'epoxi' | 'producto_final' = 'producto_final';
-        if (itemKey === 'ironKg') materialType = 'hierro';
-        else if (itemKey === 'metalKg') materialType = 'metal';
-        else if (itemKey === 'plasticKg') materialType = 'plastico';
-        else if (itemKey === 'epoxiKg') materialType = 'epoxi';
+        const materialType = resolveTransferStockInvoiceMaterialType(normalizedItems);
 
         let transportInvoiceOrder: RawMaterialOrder | null = null;
         let fuelInvoiceOrder: RawMaterialOrder | null = null;
@@ -42844,7 +43110,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
             materialTitle: `Servicio exterior de transporte - Envío de existencias a ${recipient.name} — Dirección del inmueble de destino: ${recipientAddress}`,
             quantity: 1,
             unitWeightKg: 0,
-            totalKg: isKgItemTransfer ? qty : roundCurrency2(qty * FINISHED_PRODUCT_UNIT_WEIGHT_KG),
+            totalKg: totalWeightKg,
             basePrice,
             subtotalAmount: basePrice,
             unitPrice: basePrice,
@@ -42968,50 +43234,73 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           await syncRawMaterialOrderToSupabase(fuelInvoiceOrder, client);
         }
 
+        // 17. INSERT ONE ADMINISTRATIVE ROW PER LINE IN transferencias_existencias (SAME TRANSACTION, NO ON CONFLICT)
         const destinationNaveName = selectedRecipientNave ? (selectedRecipientNave.propertyTitle || selectedRecipientNave.title || 'Almacén de destino') : 'Almacén de destino';
-
         const naveOrigenId = selectedSenderNave ? String(selectedSenderNave.id) : null;
         const naveOrigenNombre = selectedSenderNave ? String(selectedSenderNave.propertyTitle || selectedSenderNave.title || originNaveName) : null;
         const naveDestinoId = selectedRecipientNave ? String(selectedRecipientNave.id) : null;
         const naveDestinoNombre = selectedRecipientNave ? String(selectedRecipientNave.propertyTitle || selectedRecipientNave.title || destinationNaveName) : null;
         const normalizedTransport = String(transportMethod || 'no_especificado').slice(0, 50);
+        const isMultiLine = normalizedItems.length > 1;
 
-        await client.query(
-          `INSERT INTO transferencias_existencias (
-             id, transfer_id, fecha,
-             emisor_id, emisor_nombre,
-             receptor_id, receptor_nombre,
-             producto, producto_key,
-             cantidad, transporte,
-             nave_origen_id, nave_origen_nombre,
-             nave_destino_id, nave_destino_nombre
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-          [
-            `texist_${transferId}`,
-            transferId,
-            nowIso,
-            sender.id,
-            String(sender.name || sender.id),
-            recipient.id,
-            String(recipient.name || recipient.id),
-            String(itemLabel).slice(0, 255),
-            String(itemKey).slice(0, 100),
-            qty,
-            normalizedTransport,
-            naveOrigenId,
-            naveOrigenNombre,
-            naveDestinoId,
-            naveDestinoNombre
-          ]
-        );
+        for (let idx = 0; idx < normalizedItems.length; idx++) {
+          const line = normalizedItems[idx];
+          const lineaNum = idx + 1;
+          const rowTransferId = isMultiLine ? `${envioId}_L${lineaNum}` : envioId;
+          const rowId = `texist_${rowTransferId}`;
 
+          await client.query(
+            `INSERT INTO transferencias_existencias (
+               id, transfer_id, envio_id, linea_num, fecha,
+               emisor_id, emisor_nombre,
+               receptor_id, receptor_nombre,
+               producto, producto_key,
+               cantidad, transporte,
+               nave_origen_id, nave_origen_nombre,
+               nave_destino_id, nave_destino_nombre
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+            [
+              rowId,
+              rowTransferId,
+              envioId,
+              lineaNum,
+              nowIso,
+              sender.id,
+              String(sender.name || sender.id),
+              recipient.id,
+              String(recipient.name || recipient.id),
+              String(line.label).slice(0, 255),
+              String(line.canonicalKey).slice(0, 100),
+              line.quantity,
+              normalizedTransport,
+              naveOrigenId,
+              naveOrigenNombre,
+              naveDestinoId,
+              naveDestinoNombre
+            ]
+          );
+        }
+
+        const processedItems = normalizedItems.map(it => ({
+          canonicalKey: it.canonicalKey,
+          label: it.label,
+          quantity: it.quantity,
+          unit: it.unit
+        }));
+        const firstLine = processedItems[0];
+        const itemsSummary = formatTransferStockItemsSummary(processedItems);
         const tripsSuccessDetail = fuelTripsCount > 1 ? ` (${fuelTripsCount} viajes requeridos por peso total de ${totalWeightKg} kg)` : '';
-        const transferSuccessMessage = transportMethod === 'propio'
-          ? `Envío directo de ${qty} de ${itemLabel} completado con éxito a ${recipient.name}. Transporte realizado con tu ${fuelVehicleLabel.toLowerCase()} y conductor asignado en plantilla${tripsSuccessDetail}. Se ha abonado un gasto de suministro de combustible de ${fuelExpense.toFixed(2)} € (IVA incluido) por el trayecto de ${distanceKm} km.`
-          : `Envío directo de ${qty} de ${itemLabel} completado con éxito a ${recipient.name}. Se han cargado ${transportFee.toFixed(2)} € (${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA 21%) por el servicio exterior de transporte.`;
 
-        const transferNotifSeed = fuelMovId || transMovId || transportInvoiceOrder?.id || fuelInvoiceOrder?.id || generateId('stx');
+        const transferSuccessMessage = isMultiLine
+          ? (transportMethod === 'propio'
+              ? `Envío directo múltiple (${itemsSummary}) completado con éxito a ${recipient.name}. Transporte realizado con tu ${fuelVehicleLabel.toLowerCase()} y conductor asignado en plantilla${tripsSuccessDetail}. Se ha abonado un gasto de suministro de combustible de ${fuelExpense.toFixed(2)} € (IVA incluido) por el trayecto de ${distanceKm} km.`
+              : `Envío directo múltiple (${itemsSummary}) completado con éxito a ${recipient.name}. Se han cargado ${transportFee.toFixed(2)} € (${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA 21%) por el servicio exterior de transporte.`)
+          : (transportMethod === 'propio'
+              ? `Envío directo de ${firstLine.quantity} de ${firstLine.label} completado con éxito a ${recipient.name}. Transporte realizado con tu ${fuelVehicleLabel.toLowerCase()} y conductor asignado en plantilla${tripsSuccessDetail}. Se ha abonado un gasto de suministro de combustible de ${fuelExpense.toFixed(2)} € (IVA incluido) por el trayecto de ${distanceKm} km.`
+              : `Envío directo de ${firstLine.quantity} de ${firstLine.label} completado con éxito a ${recipient.name}. Se han cargado ${transportFee.toFixed(2)} € (${extBaseAmount.toFixed(2)} € base + ${extIvaAmount.toFixed(2)} € IVA 21%) por el servicio exterior de transporte.`);
+
+        const transferNotifSeed = fuelMovId || transMovId || transportInvoiceOrder?.id || fuelInvoiceOrder?.id || envioId;
         return {
           success: true,
           message: transferSuccessMessage,
@@ -43024,12 +43313,16 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           transportFee,
           extBaseAmount,
           extIvaAmount,
+          extChargedPallets,
           fuelMovId,
           transMovId,
           transferNotifSeed,
           distanceKm,
-          itemLabel,
-          qty,
+          envioId,
+          processedItems,
+          itemsSummary,
+          itemLabel: firstLine.label,
+          qty: firstLine.quantity,
           originNaveName,
           destinationNaveName,
           senderId,
@@ -43070,9 +43363,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         }
       } else if (result.transMovId && result.transportFee > 0) {
         if (!db.transfers.some(t => t.id === result.transMovId)) {
-          const isKgItem = ['ironKg', 'metalKg', 'plasticKg', 'epoxiKg', 'hierro', 'plastico', 'epoxi'].includes(itemKey);
-          const transferPallets = isKgItem ? (qty / 1000) : (qty / 10000);
-          const chargedPallets = Math.max(1, Math.ceil(transferPallets));
+          const chargedPallets = result.extChargedPallets || 1;
           db.transfers.unshift({
             id: result.transMovId,
             senderId: senderId,
@@ -43106,13 +43397,24 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       }
 
       const recipient = db.users?.find(u => u.id === recipientId);
-      const stockTxSeed = result.transferNotifSeed || result.fuelMovId || result.transMovId || result.transportInvoiceOrder?.id || result.fuelInvoiceOrder?.id;
+      const stockTxSeed = result.transferNotifSeed || result.fuelMovId || result.transMovId || result.transportInvoiceOrder?.id || result.fuelInvoiceOrder?.id || result.envioId;
+      const isMulti = Array.isArray(result.processedItems) && result.processedItems.length > 1;
+      const transportDesc = result.transportMethod === 'propio' ? 'Transporte propio del remitente' : 'Servicio exterior de transporte';
+      const summaryText = result.itemsSummary || `${result.qty} de ${result.itemLabel}`;
+
+      const recipientNotifBody = isMulti
+        ? `Has recibido un envío múltiple (${summaryText}) enviado por ${sender?.name || senderId} (${transportDesc}).`
+        : `Has recibido ${result.qty} unidades de "${result.itemLabel}" enviadas por ${sender?.name || senderId} (${transportDesc}).`;
+      const senderNotifBody = isMulti
+        ? `Has enviado un envío múltiple (${summaryText}) a ${recipient?.name || recipientId} correctamente.`
+        : `Has enviado ${result.qty} unidades de "${result.itemLabel}" a ${recipient?.name || recipientId} correctamente.`;
+
       await Promise.all([
         addNotificationPersist(
           db,
           recipientId,
           'Envío de existencias recibido',
-          `Has recibido ${result.qty} unidades de "${result.itemLabel}" enviadas por ${sender?.name || senderId} (${result.transportMethod === 'propio' ? 'Transporte propio del remitente' : 'Servicio exterior de transporte'}).`,
+          recipientNotifBody,
           'order_approved',
           undefined,
           undefined,
@@ -43125,7 +43427,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
           db,
           senderId,
           'Envío de existencias realizado',
-          `Has enviado ${result.qty} unidades de "${result.itemLabel}" a ${recipient?.name || recipientId} correctamente.`,
+          senderNotifBody,
           'order_approved',
           undefined,
           undefined,
@@ -43146,7 +43448,15 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       message: result.message,
       updatedInventory: result.updatedInventory,
       newBalance: result.newBalance,
-      order: (result as any).order ?? null
+      order: (result as any).order ?? null,
+      shipmentId: result.envioId,
+      transferId: result.envioId,
+      items: (result.processedItems || []).map((it: any) => ({
+        itemKey: it.canonicalKey,
+        label: it.label,
+        quantity: it.quantity,
+        unit: it.unit
+      }))
     });
   } catch (err: any) {
     const status = err.statusCode || err.status || 500;
