@@ -1384,3 +1384,54 @@ export interface StudentSessionData {
   courtLawsuits: CourtLawsuit[];
   classmates: PublicClassmate[];
 }
+
+export type TeacherPopupType = 'informativo' | 'importante' | 'urgente';
+
+export interface TeacherPopupConfig {
+  id: string;
+  titulo: string;
+  mensaje: string;
+  tipo: TeacherPopupType;
+  textoBoton: string;
+  activo: boolean;
+  retirado: boolean;
+  todosLosNiveles: boolean;
+  paraNivel1: boolean;
+  paraNivel2: boolean;
+  paraNivel3: boolean;
+  maxApariciones: number;
+  fechaInicio: string | null;
+  fechaFin: string | null;
+  version: number;
+  creadoPor: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeacherPopupStudentItem {
+  id: string;
+  version: number;
+  titulo: string;
+  mensaje: string;
+  tipo: TeacherPopupType;
+  textoBoton: string;
+  maxApariciones: number;
+  vecesMostrado: number;
+  confirmado: boolean;
+  fechaInicio: string | null;
+  fechaFin: string | null;
+  createdAt: string;
+}
+
+export interface TeacherPopupViewStat {
+  alumnoId: string;
+  alumnoNombre: string;
+  nivel: number | null;
+  avisoVersion: number;
+  vecesMostrado: number;
+  confirmado: boolean;
+  primeraVistaAt: string | null;
+  ultimaVistaAt: string | null;
+  confirmadoAt: string | null;
+}
+

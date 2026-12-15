@@ -40,11 +40,12 @@ interface MainHubProps {
   onOpenDirectMessaging?: () => void;
   onOpenTeacherBackups?: () => void;
   marketGate?: HubMarketGate | null;
+  onModalOpenChange?: (isOpen: boolean) => void;
 }
 
 type ModuleType = 'bank' | 'company' | 'real_estate' | 'machinery' | 'jobs' | 'electricity' | 'telecom' | 'office_store' | 'vehicles' | 'raw_materials' | 'court';
 
-export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, marketGate = null }: MainHubProps) {
+export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenDirectMessaging, onOpenTeacherBackups, marketGate = null, onModalOpenChange }: MainHubProps) {
   const isTeacher = currentUser.role === 'teacher';
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [isEmailNotifModalOpen, setIsEmailNotifModalOpen] = useState(false);
@@ -154,8 +155,26 @@ export default function MainHub({ currentUser, onSelectModule, onLogout, onOpenD
   const [telecomContracts, setTelecomContracts] = useState<any[]>(() => sessionData?.telecom?.contracts || []);
   const [officeOrders, setOfficeOrders] = useState<any[]>(() => sessionData?.officeOrders || []);
   const [showMarketLockModal, setShowMarketLockModal] = useState(false);
+  const lastReportedInnerModalOpenRef = useRef<boolean | null>(null);
   const hubFallbackAttemptedRef = useRef(false);
   const vehiclesFallbackAttemptedRef = useRef(false);
+
+  const isAnyInnerModalOpen = Boolean(isPasswordModalOpen || isEmailNotifModalOpen || showMarketLockModal);
+  useEffect(() => {
+    if (!onModalOpenChange) return;
+    if (lastReportedInnerModalOpenRef.current === isAnyInnerModalOpen) return;
+    lastReportedInnerModalOpenRef.current = isAnyInnerModalOpen;
+    onModalOpenChange(isAnyInnerModalOpen);
+  }, [isAnyInnerModalOpen, onModalOpenChange]);
+
+  useEffect(() => {
+    return () => {
+      if (onModalOpenChange && lastReportedInnerModalOpenRef.current === true) {
+        lastReportedInnerModalOpenRef.current = false;
+        onModalOpenChange(false);
+      }
+    };
+  }, [onModalOpenChange]);
 
   const loadFallbackVehicles = useCallback(async (forceRefresh = false): Promise<PurchasedVehicle[] | null> => {
     const targetUserId = currentUser.id;

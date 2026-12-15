@@ -13,7 +13,7 @@ import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
 import tls from 'tls';
-import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData } from './src/types.js';
+import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData, TeacherPopupType, TeacherPopupConfig, TeacherPopupStudentItem, TeacherPopupViewStat } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
 import { TELECOM_PLANS, OFFICE_STORE_CATALOG } from './src/lib/officeStoreData.js';
@@ -1166,6 +1166,57 @@ async function initSupabaseTables(): Promise<{ success: boolean; message?: strin
       CREATE INDEX IF NOT EXISTS idx_transf_exist_emisor_fecha ON transferencias_existencias (emisor_id, fecha DESC);
       CREATE INDEX IF NOT EXISTS idx_transf_exist_receptor_fecha ON transferencias_existencias (receptor_id, fecha DESC);
       CREATE INDEX IF NOT EXISTS idx_transf_exist_producto_fecha ON transferencias_existencias (producto_key, fecha DESC);
+
+      CREATE TABLE IF NOT EXISTS avisos_profesor (
+        id VARCHAR(100) PRIMARY KEY,
+        titulo VARCHAR(160) NOT NULL,
+        mensaje TEXT NOT NULL,
+        tipo VARCHAR(20) NOT NULL CHECK (tipo IN ('informativo', 'importante', 'urgente')),
+        texto_boton VARCHAR(60) NOT NULL DEFAULT 'Entendido',
+        activo BOOLEAN NOT NULL DEFAULT FALSE,
+        retirado BOOLEAN NOT NULL DEFAULT FALSE,
+        todos_los_niveles BOOLEAN NOT NULL DEFAULT TRUE,
+        para_nivel_1 BOOLEAN NOT NULL DEFAULT TRUE,
+        para_nivel_2 BOOLEAN NOT NULL DEFAULT TRUE,
+        para_nivel_3 BOOLEAN NOT NULL DEFAULT TRUE,
+        max_apariciones INTEGER NOT NULL DEFAULT 1 CHECK (max_apariciones >= 1 AND max_apariciones <= 50),
+        fecha_inicio TIMESTAMPTZ,
+        fecha_fin TIMESTAMPTZ,
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        creado_por VARCHAR(255) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT chk_avisos_profesor_fechas CHECK (fecha_inicio IS NULL OR fecha_fin IS NULL OR fecha_fin > fecha_inicio),
+        CONSTRAINT chk_avisos_profesor_niveles CHECK (todos_los_niveles = TRUE OR para_nivel_1 = TRUE OR para_nivel_2 = TRUE OR para_nivel_3 = TRUE)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_avisos_profesor_activos
+        ON avisos_profesor (activo, retirado)
+        WHERE activo = TRUE AND retirado = FALSE;
+
+      CREATE TABLE IF NOT EXISTS avisos_profesor_vistas (
+        aviso_id VARCHAR(100) NOT NULL REFERENCES avisos_profesor(id) ON DELETE CASCADE,
+        aviso_version INTEGER NOT NULL CHECK (aviso_version >= 1),
+        alumno_id VARCHAR(255) NOT NULL,
+        veces_mostrado INTEGER NOT NULL DEFAULT 0 CHECK (veces_mostrado >= 0),
+        confirmado BOOLEAN NOT NULL DEFAULT FALSE,
+        confirmado_at TIMESTAMPTZ,
+        primera_vista_at TIMESTAMPTZ,
+        ultima_vista_at TIMESTAMPTZ,
+        PRIMARY KEY (aviso_id, aviso_version, alumno_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_avisos_vistas_alumno
+        ON avisos_profesor_vistas (alumno_id, aviso_id, aviso_version);
+
+      CREATE TABLE IF NOT EXISTS avisos_profesor_eventos (
+        aviso_id VARCHAR(100) NOT NULL REFERENCES avisos_profesor(id) ON DELETE CASCADE,
+        aviso_version INTEGER NOT NULL CHECK (aviso_version >= 1),
+        alumno_id VARCHAR(255) NOT NULL,
+        session_iat BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (aviso_id, aviso_version, alumno_id, session_iat)
+      );
     `);
     console.log('[Supabase DB] Tables verified/created.');
     return { success: true, message: 'Tablas de Supabase creadas o verificadas con éxito.' };
@@ -22477,6 +22528,7 @@ type EvaluateHubBootstrapResult =
           expiresAt?: number;
         } | null;
         pendingPriceAlerts: RawMaterialAnnouncement[];
+        pendingTeacherPopups: TeacherPopupStudentItem[];
       };
     };
 
@@ -22648,6 +22700,13 @@ async function evaluateHubBootstrap(
           hintLevel === userLevel
         );
 
+        const pendingTeacherPopups = await getPendingTeacherPopupsForStudent(
+          sId,
+          userLevel,
+          queryFn,
+          now
+        );
+
         return {
           ok: true,
           statusCode: 200,
@@ -22664,7 +22723,8 @@ async function evaluateHubBootstrap(
                   expiresAt: resolvedMeta.expiresAt
                 }
               : null,
-            pendingPriceAlerts
+            pendingPriceAlerts,
+            pendingTeacherPopups
           }
         };
       }
@@ -22744,6 +22804,13 @@ async function evaluateHubBootstrap(
       const resolvedMeta = gateRes.allowed && !gateRes.isTeacher ? gateRes.cacheMeta : null;
       const resolvedGate = gateRes.marketGate || null;
 
+      const pendingTeacherPopups = await getPendingTeacherPopupsForStudent(
+        sId,
+        Number(canonicalUser.level || 1),
+        queryFn,
+        now
+      );
+
       return {
         ok: true,
         statusCode: 200,
@@ -22760,7 +22827,8 @@ async function evaluateHubBootstrap(
                 expiresAt: resolvedMeta.expiresAt
               }
             : null,
-          pendingPriceAlerts
+          pendingPriceAlerts,
+          pendingTeacherPopups
         }
       };
     }
@@ -22851,7 +22919,8 @@ async function evaluateHubBootstrap(
               expiresAt: resolvedMeta.expiresAt
             }
           : null,
-        pendingPriceAlerts
+        pendingPriceAlerts,
+        pendingTeacherPopups: []
       }
     };
   } catch (err: any) {
@@ -22879,6 +22948,845 @@ app.get('/api/student/hub-bootstrap', requireAuth, async (req, res) => {
     return res.status(failure.statusCode).json({ error: failure.error });
   }
   return res.json(result.body);
+});
+
+// ============================================================================
+// FASE A1: CONFIGURABLE TEACHER POPUPS (CACHE, CRUD, STUDENT SEEN / ACK)
+// ============================================================================
+const TEACHER_POPUPS_CACHE_TTL_MS = 90_000;
+const TEACHER_POPUPS_CACHE_MAX_ROWS = 100;
+const TEACHER_POPUP_ALLOWED_TYPES = new Set<TeacherPopupType>(['informativo', 'importante', 'urgente']);
+const TEACHER_POPUP_PRIORITY_ORDER: Record<TeacherPopupType, number> = {
+  urgente: 0,
+  importante: 1,
+  informativo: 2
+};
+
+let teacherPopupsActiveCache: {
+  rows: TeacherPopupConfig[];
+  cachedAt: number;
+} | null = null;
+
+function invalidateTeacherPopupsCache(): void {
+  teacherPopupsActiveCache = null;
+}
+
+function containsUnsafeHtmlOrScript(raw: string): boolean {
+  if (!raw) return false;
+  if (/<\s*\/?\s*[a-zA-Z!][^>]*>/.test(raw)) return true;
+  if (/\b(?:javascript|vbscript)\s*:/i.test(raw)) return true;
+  if (/\bdata\s*:\s*text\/html/i.test(raw)) return true;
+  if (/\bon[a-z]+\s*=\s*['"]?/i.test(raw) && /<|>|javascript|alert\s*\(/i.test(raw)) return true;
+  return false;
+}
+
+function mapTeacherPopupConfigRow(row: any): TeacherPopupConfig {
+  return {
+    id: String(row.id),
+    titulo: String(row.titulo || ''),
+    mensaje: String(row.mensaje || ''),
+    tipo: (TEACHER_POPUP_ALLOWED_TYPES.has(String(row.tipo) as TeacherPopupType)
+      ? String(row.tipo)
+      : 'informativo') as TeacherPopupType,
+    textoBoton: String(row.texto_boton || 'Entendido'),
+    activo: Boolean(row.activo),
+    retirado: Boolean(row.retirado),
+    todosLosNiveles: Boolean(row.todos_los_niveles),
+    paraNivel1: Boolean(row.para_nivel_1),
+    paraNivel2: Boolean(row.para_nivel_2),
+    paraNivel3: Boolean(row.para_nivel_3),
+    maxApariciones: Number(row.max_apariciones || 1),
+    fechaInicio: row.fecha_inicio ? new Date(row.fecha_inicio).toISOString() : null,
+    fechaFin: row.fecha_fin ? new Date(row.fecha_fin).toISOString() : null,
+    version: Number(row.version || 1),
+    creadoPor: String(row.creado_por || ''),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString()
+  };
+}
+
+function isPopupTargetedToLevel(popup: TeacherPopupConfig, studentLevel: number): boolean {
+  if (popup.todosLosNiveles) return true;
+  if (studentLevel === 1) return popup.paraNivel1;
+  if (studentLevel === 2) return popup.paraNivel2;
+  if (studentLevel === 3) return popup.paraNivel3;
+  return false;
+}
+
+function isPopupWithinDateWindow(popup: TeacherPopupConfig, nowMs: number): { ok: boolean; reason?: 'not_started' | 'expired' } {
+  if (popup.fechaInicio) {
+    const startMs = new Date(popup.fechaInicio).getTime();
+    if (Number.isFinite(startMs) && nowMs < startMs) {
+      return { ok: false, reason: 'not_started' };
+    }
+  }
+  if (popup.fechaFin) {
+    const endMs = new Date(popup.fechaFin).getTime();
+    if (Number.isFinite(endMs) && nowMs > endMs) {
+      return { ok: false, reason: 'expired' };
+    }
+  }
+  return { ok: true };
+}
+
+interface NormalizedTeacherPopupInput {
+  titulo: string;
+  mensaje: string;
+  tipo: TeacherPopupType;
+  textoBoton: string;
+  todosLosNiveles: boolean;
+  paraNivel1: boolean;
+  paraNivel2: boolean;
+  paraNivel3: boolean;
+  maxApariciones: number;
+  fechaInicio: string | null;
+  fechaFin: string | null;
+}
+
+function validateAndNormalizeTeacherPopupInput(raw: any): { ok: true; data: NormalizedTeacherPopupInput } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Datos del aviso inválidos.' };
+  }
+
+  const titulo = typeof raw.titulo === 'string' ? raw.titulo.trim() : '';
+  if (!titulo) return { ok: false, error: 'El título del aviso es obligatorio.' };
+  if (titulo.length > 160) return { ok: false, error: 'El título no puede superar los 160 caracteres.' };
+  if (containsUnsafeHtmlOrScript(titulo)) {
+    return { ok: false, error: 'El título debe ser texto plano y no puede contener etiquetas ni código HTML.' };
+  }
+
+  const mensaje = typeof raw.mensaje === 'string' ? raw.mensaje.trim() : '';
+  if (!mensaje) return { ok: false, error: 'El mensaje del aviso es obligatorio.' };
+  if (mensaje.length > 5000) return { ok: false, error: 'El mensaje no puede superar los 5.000 caracteres.' };
+  if (containsUnsafeHtmlOrScript(mensaje)) {
+    return { ok: false, error: 'El mensaje debe ser texto plano y no puede contener etiquetas ni código HTML.' };
+  }
+
+  const rawBtn = raw.textoBoton !== undefined ? raw.textoBoton : raw.texto_boton;
+  const textoBoton = rawBtn === undefined || rawBtn === null || String(rawBtn).trim() === ''
+    ? 'Entendido'
+    : String(rawBtn).trim();
+  if (textoBoton.length > 60) return { ok: false, error: 'El texto del botón no puede superar los 60 caracteres.' };
+  if (containsUnsafeHtmlOrScript(textoBoton)) {
+    return { ok: false, error: 'El texto del botón debe ser texto plano y no puede contener etiquetas ni código HTML.' };
+  }
+
+  const rawTipo = raw.tipo === undefined || raw.tipo === null || String(raw.tipo).trim() === ''
+    ? 'informativo'
+    : String(raw.tipo).trim().toLowerCase();
+  if (!TEACHER_POPUP_ALLOWED_TYPES.has(rawTipo as TeacherPopupType)) {
+    return { ok: false, error: 'El tipo de aviso debe ser informativo, importante o urgente.' };
+  }
+  const tipo = rawTipo as TeacherPopupType;
+
+  const rawMax = raw.maxApariciones !== undefined ? raw.maxApariciones : raw.max_apariciones;
+  const maxApariciones = rawMax === undefined || rawMax === null ? 1 : Number(rawMax);
+  if (!Number.isInteger(maxApariciones) || maxApariciones < 1 || maxApariciones > 50) {
+    return { ok: false, error: 'El número máximo de apariciones debe ser un entero entre 1 y 50.' };
+  }
+
+  const rawTodos = raw.todosLosNiveles !== undefined ? raw.todosLosNiveles : raw.todos_los_niveles;
+  const todosLosNiveles = rawTodos === undefined ? true : Boolean(rawTodos);
+  const paraNivel1 = todosLosNiveles ? true : Boolean(raw.paraNivel1 !== undefined ? raw.paraNivel1 : raw.para_nivel_1);
+  const paraNivel2 = todosLosNiveles ? true : Boolean(raw.paraNivel2 !== undefined ? raw.paraNivel2 : raw.para_nivel_2);
+  const paraNivel3 = todosLosNiveles ? true : Boolean(raw.paraNivel3 !== undefined ? raw.paraNivel3 : raw.para_nivel_3);
+
+  if (!todosLosNiveles && !paraNivel1 && !paraNivel2 && !paraNivel3) {
+    return { ok: false, error: 'Debes seleccionar al menos un nivel destinatario cuando no se elijan todos.' };
+  }
+
+  const parseOptionalIso = (val: any, fieldLabel: string): { ok: true; iso: string | null } | { ok: false; error: string } => {
+    if (val === undefined || val === null || String(val).trim() === '') {
+      return { ok: true, iso: null };
+    }
+    const dt = new Date(String(val));
+    if (Number.isNaN(dt.getTime())) {
+      return { ok: false, error: `${fieldLabel} no es una fecha válida.` };
+    }
+    return { ok: true, iso: dt.toISOString() };
+  };
+
+  const parsedStart = parseOptionalIso(raw.fechaInicio !== undefined ? raw.fechaInicio : raw.fecha_inicio, 'La fecha de inicio');
+  if ('error' in parsedStart) return { ok: false, error: parsedStart.error };
+  const parsedEnd = parseOptionalIso(raw.fechaFin !== undefined ? raw.fechaFin : raw.fecha_fin, 'La fecha de finalización');
+  if ('error' in parsedEnd) return { ok: false, error: parsedEnd.error };
+
+  if (parsedStart.iso && parsedEnd.iso && new Date(parsedEnd.iso).getTime() <= new Date(parsedStart.iso).getTime()) {
+    return { ok: false, error: 'La fecha de finalización debe ser posterior a la fecha de inicio.' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      titulo,
+      mensaje,
+      tipo,
+      textoBoton,
+      todosLosNiveles,
+      paraNivel1,
+      paraNivel2,
+      paraNivel3,
+      maxApariciones,
+      fechaInicio: parsedStart.iso,
+      fechaFin: parsedEnd.iso
+    }
+  };
+}
+
+async function getActiveTeacherPopupsCached(
+  queryFn: (sql: string, params?: any[]) => Promise<any>,
+  nowMs: number
+): Promise<TeacherPopupConfig[]> {
+  if (
+    teacherPopupsActiveCache &&
+    nowMs - teacherPopupsActiveCache.cachedAt < TEACHER_POPUPS_CACHE_TTL_MS &&
+    nowMs >= teacherPopupsActiveCache.cachedAt - 5000
+  ) {
+    return teacherPopupsActiveCache.rows;
+  }
+
+  const res = await queryFn(
+    `SELECT id, titulo, mensaje, tipo, texto_boton, activo, retirado,
+            todos_los_niveles, para_nivel_1, para_nivel_2, para_nivel_3,
+            max_apariciones, fecha_inicio, fecha_fin, version, creado_por,
+            created_at, updated_at
+     FROM avisos_profesor
+     WHERE activo = TRUE AND retirado = FALSE
+     ORDER BY created_at DESC
+     LIMIT $1`,
+    [TEACHER_POPUPS_CACHE_MAX_ROWS]
+  );
+
+  const rows = Array.isArray(res?.rows) ? res.rows.map(mapTeacherPopupConfigRow) : [];
+  teacherPopupsActiveCache = {
+    rows,
+    cachedAt: nowMs
+  };
+  return rows;
+}
+
+async function getPendingTeacherPopupsForStudent(
+  studentId: string,
+  studentLevel: number,
+  queryFn: (sql: string, params?: any[]) => Promise<any>,
+  nowMs: number = Date.now()
+): Promise<TeacherPopupStudentItem[]> {
+  try {
+    const activePopups = await getActiveTeacherPopupsCached(queryFn, nowMs);
+    if (!activePopups || activePopups.length === 0) {
+      return [];
+    }
+
+    const applicable = activePopups.filter((p) => {
+      if (!p.activo || p.retirado) return false;
+      if (!isPopupWithinDateWindow(p, nowMs).ok) return false;
+      return isPopupTargetedToLevel(p, studentLevel);
+    });
+
+    if (applicable.length === 0) {
+      return [];
+    }
+
+    const popupIds = applicable.map((p) => p.id);
+    const viewsRes = await queryFn(
+      `SELECT aviso_id, aviso_version, veces_mostrado, confirmado
+       FROM avisos_profesor_vistas
+       WHERE alumno_id = $1 AND aviso_id = ANY($2)`,
+      [studentId, popupIds]
+    );
+
+    const viewMap = new Map<string, { vecesMostrado: number; confirmado: boolean }>();
+    for (const r of viewsRes?.rows || []) {
+      viewMap.set(`${String(r.aviso_id)}::${Number(r.aviso_version)}`, {
+        vecesMostrado: Number(r.veces_mostrado || 0),
+        confirmado: Boolean(r.confirmado)
+      });
+    }
+
+    return applicable
+      .map((p): TeacherPopupStudentItem | null => {
+        const v = viewMap.get(`${p.id}::${p.version}`);
+        const vecesMostrado = v ? v.vecesMostrado : 0;
+        if (vecesMostrado >= p.maxApariciones) return null;
+        return {
+          id: p.id,
+          version: p.version,
+          titulo: p.titulo,
+          mensaje: p.mensaje,
+          tipo: p.tipo,
+          textoBoton: p.textoBoton,
+          maxApariciones: p.maxApariciones,
+          vecesMostrado,
+          confirmado: v ? v.confirmado : false,
+          fechaInicio: p.fechaInicio,
+          fechaFin: p.fechaFin,
+          createdAt: p.createdAt
+        };
+      })
+      .filter((x): x is TeacherPopupStudentItem => x !== null)
+      .sort((a, b) => {
+        const prioDiff = (TEACHER_POPUP_PRIORITY_ORDER[a.tipo] ?? 9) - (TEACHER_POPUP_PRIORITY_ORDER[b.tipo] ?? 9);
+        if (prioDiff !== 0) return prioDiff;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+  } catch (popupErr) {
+    console.error('[TeacherPopups HubBootstrap Warning]:', popupErr);
+    return [];
+  }
+}
+
+// --- Teacher Popup Management Endpoints (Teacher Only) ---
+
+app.get('/api/teacher/popups', requireTeacher, async (_req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  try {
+    const result = await safeDbQuery(
+      `SELECT id, titulo, mensaje, tipo, texto_boton, activo, retirado,
+              todos_los_niveles, para_nivel_1, para_nivel_2, para_nivel_3,
+              max_apariciones, fecha_inicio, fecha_fin, version, creado_por,
+              created_at, updated_at
+       FROM avisos_profesor
+       ORDER BY retirado ASC, activo DESC, updated_at DESC`
+    );
+    const popups = (result?.rows || []).map(mapTeacherPopupConfigRow);
+    return res.json({ success: true, popups });
+  } catch (err: any) {
+    console.error('[Teacher Popups GET Error]:', err);
+    return res.status(500).json({ error: 'Error al consultar los avisos emergentes.' });
+  }
+});
+
+app.post('/api/teacher/popups', requireTeacher, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const authUser = (req as any).authUser as AuthenticatedUser;
+  const validation = validateAndNormalizeTeacherPopupInput(req.body);
+  if ('error' in validation) {
+    return res.status(400).json({ error: validation.error });
+  }
+  const d = validation.data;
+  const popupId = `popup_${crypto.randomUUID()}`;
+
+  try {
+    const insertRes = await safeDbQuery(
+      `INSERT INTO avisos_profesor (
+         id, titulo, mensaje, tipo, texto_boton, activo, retirado,
+         todos_los_niveles, para_nivel_1, para_nivel_2, para_nivel_3,
+         max_apariciones, fecha_inicio, fecha_fin, version, creado_por,
+         created_at, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, FALSE, FALSE, $6, $7, $8, $9, $10, $11, $12, 1, $13, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       RETURNING *`,
+      [
+        popupId,
+        d.titulo,
+        d.mensaje,
+        d.tipo,
+        d.textoBoton,
+        d.todosLosNiveles,
+        d.paraNivel1,
+        d.paraNivel2,
+        d.paraNivel3,
+        d.maxApariciones,
+        d.fechaInicio,
+        d.fechaFin,
+        authUser.id
+      ]
+    );
+    invalidateTeacherPopupsCache();
+    return res.status(201).json({
+      success: true,
+      popup: mapTeacherPopupConfigRow(insertRes?.rows?.[0])
+    });
+  } catch (err: any) {
+    console.error('[Teacher Popups POST Error]:', err);
+    return res.status(500).json({ error: 'Error al crear el aviso emergente.' });
+  }
+});
+
+app.put('/api/teacher/popups/:id', requireTeacher, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const popupId = String(req.params.id || '').trim();
+  if (!popupId) {
+    return res.status(400).json({ error: 'Identificador de aviso inválido.' });
+  }
+  const validation = validateAndNormalizeTeacherPopupInput(req.body);
+  if ('error' in validation) {
+    return res.status(400).json({ error: validation.error });
+  }
+  const d = validation.data;
+  const resetCounters = Boolean(
+    req.body?.resetCounters === true ||
+    req.body?.reiniciarContadores === true ||
+    req.body?.reset_counters === true
+  );
+
+  try {
+    const updateRes = await safeDbQuery(
+      `UPDATE avisos_profesor
+       SET titulo = $1,
+           mensaje = $2,
+           tipo = $3,
+           texto_boton = $4,
+           todos_los_niveles = $5,
+           para_nivel_1 = $6,
+           para_nivel_2 = $7,
+           para_nivel_3 = $8,
+           max_apariciones = $9,
+           fecha_inicio = $10,
+           fecha_fin = $11,
+           version = CASE WHEN $12 = TRUE THEN version + 1 ELSE version END,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $13
+       RETURNING *`,
+      [
+        d.titulo,
+        d.mensaje,
+        d.tipo,
+        d.textoBoton,
+        d.todosLosNiveles,
+        d.paraNivel1,
+        d.paraNivel2,
+        d.paraNivel3,
+        d.maxApariciones,
+        d.fechaInicio,
+        d.fechaFin,
+        resetCounters,
+        popupId
+      ]
+    );
+    if (!updateRes || updateRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Aviso emergente no encontrado.' });
+    }
+    invalidateTeacherPopupsCache();
+    return res.json({
+      success: true,
+      popup: mapTeacherPopupConfigRow(updateRes.rows[0]),
+      countersReset: resetCounters
+    });
+  } catch (err: any) {
+    console.error('[Teacher Popups PUT Error]:', err);
+    return res.status(500).json({ error: 'Error al actualizar el aviso emergente.' });
+  }
+});
+
+app.patch('/api/teacher/popups/:id/status', requireTeacher, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const popupId = String(req.params.id || '').trim();
+  const { activo } = req.body || {};
+  if (typeof activo !== 'boolean') {
+    return res.status(400).json({ error: 'El campo "activo" debe ser booleano (true o false).' });
+  }
+
+  try {
+    const existingRes = await safeDbQuery(
+      `SELECT id, activo, retirado FROM avisos_profesor WHERE id = $1`,
+      [popupId]
+    );
+    if (!existingRes || existingRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Aviso emergente no encontrado.' });
+    }
+    const existing = existingRes.rows[0];
+    if (Boolean(existing.retirado) && activo === true) {
+      return res.status(409).json({ error: 'Un aviso retirado no puede activarse directamente.' });
+    }
+
+    const updateRes = await safeDbQuery(
+      `UPDATE avisos_profesor
+       SET activo = $1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING *`,
+      [activo, popupId]
+    );
+    invalidateTeacherPopupsCache();
+    return res.json({
+      success: true,
+      popup: mapTeacherPopupConfigRow(updateRes?.rows?.[0])
+    });
+  } catch (err: any) {
+    console.error('[Teacher Popups Status PATCH Error]:', err);
+    return res.status(500).json({ error: 'Error al cambiar el estado del aviso.' });
+  }
+});
+
+app.post('/api/teacher/popups/:id/retire', requireTeacher, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const popupId = String(req.params.id || '').trim();
+  try {
+    const updateRes = await safeDbQuery(
+      `UPDATE avisos_profesor
+       SET retirado = TRUE,
+           activo = FALSE,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+       RETURNING *`,
+      [popupId]
+    );
+    if (!updateRes || updateRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Aviso emergente no encontrado.' });
+    }
+    invalidateTeacherPopupsCache();
+    return res.json({
+      success: true,
+      popup: mapTeacherPopupConfigRow(updateRes.rows[0])
+    });
+  } catch (err: any) {
+    console.error('[Teacher Popups Retire POST Error]:', err);
+    return res.status(500).json({ error: 'Error al retirar el aviso emergente.' });
+  }
+});
+
+app.get('/api/teacher/popups/:id/views', requireTeacher, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const popupId = String(req.params.id || '').trim();
+  try {
+    const popupRes = await safeDbQuery(
+      `SELECT id, version FROM avisos_profesor WHERE id = $1`,
+      [popupId]
+    );
+    if (!popupRes || popupRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Aviso emergente no encontrado.' });
+    }
+    const currentVersion = Number(popupRes.rows[0].version || 1);
+    const requestedVersionRaw = req.query.version;
+    const requestedVersion = requestedVersionRaw !== undefined && requestedVersionRaw !== ''
+      ? Number(requestedVersionRaw)
+      : currentVersion;
+
+    if (!Number.isInteger(requestedVersion) || requestedVersion < 1) {
+      return res.status(400).json({ error: 'El parámetro "version" debe ser un entero positivo.' });
+    }
+
+    const viewsRes = await safeDbQuery(
+      `SELECT
+         v.alumno_id,
+         COALESCE(c.alumno, v.alumno_id) AS alumno_nombre,
+         c.level AS alumno_nivel,
+         v.aviso_version,
+         v.veces_mostrado,
+         v.confirmado,
+         v.primera_vista_at,
+         v.ultima_vista_at,
+         v.confirmado_at
+       FROM avisos_profesor_vistas v
+       LEFT JOIN cuentas c ON c.id = v.alumno_id
+       WHERE v.aviso_id = $1 AND v.aviso_version = $2
+       ORDER BY v.ultima_vista_at DESC NULLS LAST, alumno_nombre ASC`,
+      [popupId, requestedVersion]
+    );
+
+    const views: TeacherPopupViewStat[] = (viewsRes?.rows || []).map((r: any) => ({
+      alumnoId: String(r.alumno_id),
+      alumnoNombre: String(r.alumno_nombre || r.alumno_id),
+      nivel: r.alumno_nivel !== null && r.alumno_nivel !== undefined ? Number(r.alumno_nivel) : null,
+      avisoVersion: Number(r.aviso_version || requestedVersion),
+      vecesMostrado: Number(r.veces_mostrado || 0),
+      confirmado: Boolean(r.confirmado),
+      primeraVistaAt: r.primera_vista_at ? new Date(r.primera_vista_at).toISOString() : null,
+      ultimaVistaAt: r.ultima_vista_at ? new Date(r.ultima_vista_at).toISOString() : null,
+      confirmadoAt: r.confirmado_at ? new Date(r.confirmado_at).toISOString() : null
+    }));
+
+    return res.json({
+      success: true,
+      popupId,
+      currentVersion,
+      queriedVersion: requestedVersion,
+      views
+    });
+  } catch (err: any) {
+    console.error('[Teacher Popups Views GET Error]:', err);
+    return res.status(500).json({ error: 'Error al consultar las visualizaciones del aviso.' });
+  }
+});
+
+// --- Student Popup Tracking Endpoints (Student Only, Identity & Session exclusively from HMAC token) ---
+
+app.post('/api/student/popups/:id/seen', requireAuth, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const authUser = (req as any).authUser as AuthenticatedUser;
+  if (authUser.role !== 'student') {
+    return res.status(403).json({ error: 'Acceso denegado: este endpoint es exclusivo para alumnos.' });
+  }
+  const rawToken = extractSessionToken(req);
+  const tokenPayload = verifySessionToken(rawToken);
+  if (!tokenPayload || !Number.isSafeInteger(tokenPayload.iat) || tokenPayload.iat <= 0) {
+    return res.status(401).json({ error: 'Token de sesión inválido o sin marca temporal de autenticación.' });
+  }
+
+  const popupId = String(req.params.id || '').trim();
+  if (!popupId) {
+    return res.status(400).json({ error: 'Identificador de aviso inválido.' });
+  }
+
+  const requestedVersion = req.body?.version !== undefined && req.body?.version !== null
+    ? Number(req.body.version)
+    : undefined;
+  if (requestedVersion !== undefined && (!Number.isInteger(requestedVersion) || requestedVersion < 1)) {
+    return res.status(400).json({ error: 'Versión de aviso inválida.' });
+  }
+
+  const studentId = String(authUser.id).trim();
+  const sessionIat = tokenPayload.iat;
+
+  try {
+    const txResult = await withPostgresTransaction(async (client) => {
+      const popupRes = await client.query(
+        `SELECT id, activo, retirado, todos_los_niveles, para_nivel_1, para_nivel_2, para_nivel_3,
+                max_apariciones, fecha_inicio, fecha_fin, version
+         FROM avisos_profesor
+         WHERE id = $1
+         FOR UPDATE`,
+        [popupId]
+      );
+
+      if (!popupRes || popupRes.rows.length === 0) {
+        return { httpStatus: 404, body: { success: false, eligible: false, reason: 'not_found' } };
+      }
+
+      const popup = mapTeacherPopupConfigRow(popupRes.rows[0]);
+
+      // Obtain canonical student level strictly from PostgreSQL
+      const stuRes = await client.query(
+        `SELECT id, level FROM cuentas WHERE id = $1 AND role = 'student' LIMIT 1`,
+        [studentId]
+      );
+      if (!stuRes || stuRes.rows.length === 0) {
+        return { httpStatus: 404, body: { success: false, eligible: false, reason: 'student_not_found' } };
+      }
+      const studentLevel = Number(stuRes.rows[0].level || 1);
+
+      if (!isPopupTargetedToLevel(popup, studentLevel)) {
+        return { httpStatus: 403, body: { error: 'Acceso denegado: este aviso no está dirigido a tu nivel.' } };
+      }
+
+      if (popup.retirado) {
+        return { httpStatus: 200, body: { success: true, eligible: false, reason: 'retired' } };
+      }
+      if (!popup.activo) {
+        return { httpStatus: 200, body: { success: true, eligible: false, reason: 'inactive' } };
+      }
+
+      const dateCheck = isPopupWithinDateWindow(popup, Date.now());
+      if (!dateCheck.ok) {
+        return { httpStatus: 200, body: { success: true, eligible: false, reason: dateCheck.reason } };
+      }
+
+      if (requestedVersion !== undefined && requestedVersion !== popup.version) {
+        return { httpStatus: 200, body: { success: true, eligible: false, reason: 'stale_version' } };
+      }
+
+      const targetVersion = popup.version;
+
+      // Ensure aggregate row exists and lock it to serialize concurrent max_apariciones checks
+      await client.query(
+        `INSERT INTO avisos_profesor_vistas (
+           aviso_id, aviso_version, alumno_id, veces_mostrado, confirmado,
+           confirmado_at, primera_vista_at, ultima_vista_at
+         )
+         VALUES ($1, $2, $3, 0, FALSE, NULL, NULL, NULL)
+         ON CONFLICT (aviso_id, aviso_version, alumno_id) DO NOTHING`,
+        [popupId, targetVersion, studentId]
+      );
+
+      const aggRes = await client.query(
+        `SELECT veces_mostrado, confirmado
+         FROM avisos_profesor_vistas
+         WHERE aviso_id = $1 AND aviso_version = $2 AND alumno_id = $3
+         FOR UPDATE`,
+        [popupId, targetVersion, studentId]
+      );
+      const currentCount = Number(aggRes.rows[0]?.veces_mostrado || 0);
+      const currentConfirmed = Boolean(aggRes.rows[0]?.confirmado);
+
+      // Check if this exact authentication session was already recorded
+      const existingEventRes = await client.query(
+        `SELECT session_iat
+         FROM avisos_profesor_eventos
+         WHERE aviso_id = $1 AND aviso_version = $2 AND alumno_id = $3 AND session_iat = $4
+         LIMIT 1`,
+        [popupId, targetVersion, studentId, sessionIat]
+      );
+      if (existingEventRes.rows.length > 0) {
+        return {
+          httpStatus: 200,
+          body: {
+            success: true,
+            eligible: true,
+            alreadySeen: true,
+            viewCount: currentCount,
+            maxApariciones: popup.maxApariciones,
+            confirmado: currentConfirmed,
+            version: targetVersion
+          }
+        };
+      }
+
+      // Check max_apariciones BEFORE inserting event so no orphan event row is created
+      if (currentCount >= popup.maxApariciones) {
+        return {
+          httpStatus: 200,
+          body: {
+            success: true,
+            eligible: false,
+            alreadySeen: false,
+            reason: 'max_reached',
+            viewCount: currentCount,
+            maxApariciones: popup.maxApariciones,
+            confirmado: currentConfirmed,
+            version: targetVersion
+          }
+        };
+      }
+
+      // Atomic event insertion + aggregate increment inside the SAME transaction
+      const evInsert = await client.query(
+        `INSERT INTO avisos_profesor_eventos (aviso_id, aviso_version, alumno_id, session_iat)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (aviso_id, aviso_version, alumno_id, session_iat) DO NOTHING
+         RETURNING session_iat`,
+        [popupId, targetVersion, studentId, sessionIat]
+      );
+
+      if ((evInsert.rowCount ?? 0) === 0) {
+        return {
+          httpStatus: 200,
+          body: {
+            success: true,
+            eligible: true,
+            alreadySeen: true,
+            viewCount: currentCount,
+            maxApariciones: popup.maxApariciones,
+            confirmado: currentConfirmed,
+            version: targetVersion
+          }
+        };
+      }
+
+      const updRes = await client.query(
+        `UPDATE avisos_profesor_vistas
+         SET veces_mostrado = veces_mostrado + 1,
+             primera_vista_at = COALESCE(primera_vista_at, CURRENT_TIMESTAMP),
+             ultima_vista_at = CURRENT_TIMESTAMP
+         WHERE aviso_id = $1 AND aviso_version = $2 AND alumno_id = $3
+         RETURNING veces_mostrado, confirmado`,
+        [popupId, targetVersion, studentId]
+      );
+
+      return {
+        httpStatus: 200,
+        body: {
+          success: true,
+          eligible: true,
+          alreadySeen: false,
+          viewCount: Number(updRes.rows[0]?.veces_mostrado || 0),
+          maxApariciones: popup.maxApariciones,
+          confirmado: Boolean(updRes.rows[0]?.confirmado),
+          version: targetVersion
+        }
+      };
+    });
+
+    return res.status(txResult.httpStatus).json(txResult.body);
+  } catch (err: any) {
+    console.error('[Student Popup Seen POST Error]:', err);
+    return res.status(500).json({ error: 'Error al registrar la visualización del aviso.' });
+  }
+});
+
+app.post('/api/student/popups/:id/ack', requireAuth, async (req, res) => {
+  if (!dbPool) {
+    return res.status(503).json({ error: 'Base de datos PostgreSQL no disponible.' });
+  }
+  const authUser = (req as any).authUser as AuthenticatedUser;
+  if (authUser.role !== 'student') {
+    return res.status(403).json({ error: 'Acceso denegado: este endpoint es exclusivo para alumnos.' });
+  }
+
+  const popupId = String(req.params.id || '').trim();
+  if (!popupId) {
+    return res.status(400).json({ error: 'Identificador de aviso inválido.' });
+  }
+
+  const requestedVersion = req.body?.version !== undefined && req.body?.version !== null
+    ? Number(req.body.version)
+    : undefined;
+  if (requestedVersion !== undefined && (!Number.isInteger(requestedVersion) || requestedVersion < 1)) {
+    return res.status(400).json({ error: 'Versión de aviso inválida.' });
+  }
+
+  const studentId = String(authUser.id).trim();
+
+  try {
+    const txResult = await withPostgresTransaction(async (client) => {
+      const popupRes = await client.query(
+        `SELECT id, version FROM avisos_profesor WHERE id = $1`,
+        [popupId]
+      );
+      if (!popupRes || popupRes.rows.length === 0) {
+        return { httpStatus: 404, body: { error: 'Aviso emergente no encontrado.' } };
+      }
+
+      const targetVersion = requestedVersion !== undefined
+        ? requestedVersion
+        : Number(popupRes.rows[0].version || 1);
+
+      const viewRes = await client.query(
+        `SELECT veces_mostrado, confirmado, confirmado_at
+         FROM avisos_profesor_vistas
+         WHERE aviso_id = $1 AND aviso_version = $2 AND alumno_id = $3
+         FOR UPDATE`,
+        [popupId, targetVersion, studentId]
+      );
+
+      if (!viewRes || viewRes.rows.length === 0 || Number(viewRes.rows[0].veces_mostrado || 0) <= 0) {
+        return {
+          httpStatus: 400,
+          body: { error: 'No puedes confirmar la lectura de un aviso que no se ha visualizado.' }
+        };
+      }
+
+      const updRes = await client.query(
+        `UPDATE avisos_profesor_vistas
+         SET confirmado = TRUE,
+             confirmado_at = COALESCE(confirmado_at, CURRENT_TIMESTAMP)
+         WHERE aviso_id = $1 AND aviso_version = $2 AND alumno_id = $3
+         RETURNING veces_mostrado, confirmado, confirmado_at`,
+        [popupId, targetVersion, studentId]
+      );
+
+      return {
+        httpStatus: 200,
+        body: {
+          success: true,
+          popupId,
+          version: targetVersion,
+          viewCount: Number(updRes.rows[0]?.veces_mostrado || 0),
+          confirmado: Boolean(updRes.rows[0]?.confirmado),
+          confirmadoAt: updRes.rows[0]?.confirmado_at ? new Date(updRes.rows[0].confirmado_at).toISOString() : null
+        }
+      };
+    });
+
+    return res.status(txResult.httpStatus).json(txResult.body);
+  } catch (err: any) {
+    console.error('[Student Popup Ack POST Error]:', err);
+    return res.status(500).json({ error: 'Error al confirmar la lectura del aviso.' });
+  }
 });
 
 // ============================================================================
@@ -50862,7 +51770,8 @@ export {
   extractInventoryMovementRowsFromOrder,
   backfillInventoryMovementsFromOrders,
   readDb,
-  atomicWriteDbFile
+  atomicWriteDbFile,
+  invalidateTeacherPopupsCache
 };
 
 if (process.env.CONTALAB_TEST_NO_LISTEN !== '1') {

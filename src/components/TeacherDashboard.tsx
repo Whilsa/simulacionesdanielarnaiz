@@ -10,13 +10,14 @@ import {
   Trash2, Search, ArrowUpRight, ArrowDownLeft, 
   X, Plus, Minus, Settings, FileText, CheckCircle2, AlertTriangle, LogOut, KeyRound,
   Download, Upload, Database, RefreshCw, Edit, Edit3, Building2, Wrench, Package, Layers, Truck, Check, XCircle, ShieldCheck, Store,
-  Copy, Wallet, Sparkles
+  Copy, Wallet, Sparkles, Megaphone
 } from 'lucide-react';
 import { User, Transfer, SystemLog, PropertyAcquisition, MachineryAcquisition, RawMaterialAnnouncement, RawMaterialOrder } from '../types.js';
 import TeacherLoanManagement from './TeacherLoanManagement.js';
 import TeacherAssetsAndDebtsManagement from './TeacherAssetsAndDebtsManagement.js';
 import TeacherDeferredPaymentsVerification from './TeacherDeferredPaymentsVerification.js';
 import TeacherScrewdriverListingsManagement from './TeacherScrewdriverListingsManagement.js';
+import TeacherPopupsManagement from './TeacherPopupsManagement.js';
 import { ChangePasswordModal } from './ChangePasswordModal.js';
 import Footer from './Footer.js';
 import { formatNumber } from '../lib/formatters.js';
@@ -72,7 +73,7 @@ function validateTeacherIbanVisual(raw: string): { valid: boolean; normalized: s
   return { valid: true, normalized };
 }
 
-type TeacherDashboardTab = 'students' | 'teacher_account' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings';
+type TeacherDashboardTab = 'students' | 'teacher_account' | 'assets' | 'transfers' | 'loans' | 'logs' | 'reset' | 'raw_materials' | 'verification' | 'screwdriver_listings' | 'popups';
 
 interface TeacherDashboardProps {
   currentUser: User;
@@ -1540,6 +1541,17 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             <ShieldCheck className="w-4 h-4" />
             <span>Verificación de pagos</span>
           </button>
+          <button
+            onClick={() => setActiveTab('popups')}
+            className={`py-3 px-4 font-semibold text-sm border-b-2 transition-all flex items-center space-x-2 cursor-pointer ${
+              activeTab === 'popups'
+                ? 'border-amber-600 text-amber-600 bg-amber-50/20'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Megaphone className="w-4 h-4" />
+            <span>Avisos emergentes</span>
+          </button>
           <button 
             onClick={() => setActiveTab('reset')}
             className={`py-3 px-4 font-semibold text-sm border-b-2 transition-all flex items-center space-x-2 cursor-pointer ${
@@ -2879,6 +2891,19 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 transition={{ duration: 0.2 }}
               >
                 <TeacherScrewdriverListingsManagement currentUser={currentUser} />
+              </motion.div>
+            )}
+
+            {/* TEACHER POPUPS TAB */}
+            {activeTab === 'popups' && (
+              <motion.div
+                key="popups-panel"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                transition={{ duration: 0.2 }}
+              >
+                <TeacherPopupsManagement currentUser={currentUser} />
               </motion.div>
             )}
 

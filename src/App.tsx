@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { User, RawMaterialAnnouncement } from './types.js';
+import { User, RawMaterialAnnouncement, TeacherPopupStudentItem } from './types.js';
 import LoginForm from './components/LoginForm.js';
 import TeacherDashboard from './components/TeacherDashboard.js';
 import StudentDashboard from './components/StudentDashboard.js';
@@ -19,6 +19,7 @@ import VehicleDealershipPortal from './components/VehicleDealershipPortal.js';
 import RawMaterialsPortal from './components/RawMaterialsPortal.js';
 import CourtPortal from './components/CourtPortal.js';
 import PriceAlertModal from './components/PriceAlertModal.js';
+import TeacherPopupModal from './components/TeacherPopupModal.js';
 import { ArrowLeft, Landmark } from 'lucide-react';
 import { StudentSessionProvider } from './context/StudentSessionContext.js';
 import { authFetch } from './lib/authHeaders.js';
@@ -55,7 +56,15 @@ export default function App() {
     userId: string;
     marketGate: HubMarketGate | null;
     pendingPriceAlerts: RawMaterialAnnouncement[];
+    pendingTeacherPopups: TeacherPopupStudentItem[];
   } | null>(null);
+
+  // Teacher Popups Queue State & Refs (strictly isolated from L3 PriceAlertModal)
+  const [pendingTeacherPopups, setPendingTeacherPopups] = useState<TeacherPopupStudentItem[]>([]);
+  const [activeTeacherPopup, setActiveTeacherPopup] = useState<TeacherPopupStudentItem | null>(null);
+  const [isAckingTeacherPopup, setIsAckingTeacherPopup] = useState(false);
+  const [isHubInnerModalOpen, setIsHubInnerModalOpen] = useState(false);
+  const [priceAlertPendingSync, setPriceAlertPendingSync] = useState(false);
 
   const currentUserRef = useRef<User | null>(currentUser);
   currentUserRef.current = currentUser;
@@ -63,16 +72,79 @@ export default function App() {
     userId: string;
     marketGate: HubMarketGate | null;
     pendingPriceAlerts: RawMaterialAnnouncement[];
+    pendingTeacherPopups: TeacherPopupStudentItem[];
   } | null>(hubBootstrap);
   hubBootstrapRef.current = hubBootstrap;
   const hubBootstrapSessionRef = useRef<HubBootstrapSessionSnapshot | null>(null);
   const restoredBootstrapUserRef = useRef<string | null>(null);
   const prevActiveModuleRef = useRef<string>('hub');
 
+  const processedPopupKeysRef = useRef<Set<string>>(new Set());
+  const inFlightSeenKeyRef = useRef<string | null>(null);
+  const ackLockRef = useRef<boolean>(false);
+  const priceAlertBlockingRef = useRef<boolean>(false);
+  const sawPriceAlertOpenRef = useRef<boolean>(false);
+  const activeModuleRef = useRef<string>(activeModule);
+  activeModuleRef.current = activeModule;
+  const showPriceAlertModalRef = useRef<boolean>(showPriceAlertModal);
+  showPriceAlertModalRef.current = showPriceAlertModal;
+  const isHubInnerModalOpenRef = useRef<boolean>(isHubInnerModalOpen);
+  isHubInnerModalOpenRef.current = isHubInnerModalOpen;
+  const activeTeacherPopupRef = useRef<TeacherPopupStudentItem | null>(activeTeacherPopup);
+  activeTeacherPopupRef.current = activeTeacherPopup;
+
   const isStudentAccount = (u: Partial<User> | null | undefined): boolean => {
     if (!u) return false;
     return u.role === 'student' && String(u.username || '').toLowerCase() !== 'pupdaniel' && u.id !== 'profesor-1';
   };
+
+  const getTeacherPopupKey = (popup: Pick<TeacherPopupStudentItem, 'id' | 'version'>): string =>
+    `${popup.id}::${popup.version}`;
+
+  const hasUnseenActivePriceAlert = useCallback((user: User, alerts?: RawMaterialAnnouncement[]): boolean => {
+    if (!alerts || !Array.isArray(alerts)) return false;
+    for (const ann of alerts) {
+      if (ann.sellerId !== user.id || !ann.priceAlert || ann.priceAlert.active !== true) continue;
+      const dismissedKey = `seen_price_alert_${user.id}_${ann.id}_${ann.priceAlert.timestamp}`;
+      let seen = false;
+      try {
+        seen = localStorage.getItem(dismissedKey) === 'true';
+      } catch {
+        seen = false;
+      }
+      if (!seen) return true;
+    }
+    return false;
+  }, []);
+
+  const resetTeacherPopupState = useCallback(() => {
+    processedPopupKeysRef.current.clear();
+    inFlightSeenKeyRef.current = null;
+    ackLockRef.current = false;
+    priceAlertBlockingRef.current = false;
+    sawPriceAlertOpenRef.current = false;
+    setPriceAlertPendingSync(false);
+    setPendingTeacherPopups([]);
+    setActiveTeacherPopup(null);
+    setIsAckingTeacherPopup(false);
+    setIsHubInnerModalOpen(false);
+  }, []);
+
+  const enqueueTeacherPopups = useCallback((items?: TeacherPopupStudentItem[]) => {
+    if (!Array.isArray(items) || items.length === 0) {
+      setPendingTeacherPopups([]);
+      return;
+    }
+    const filtered = items.filter((p) => {
+      if (!p || !p.id || !Number.isInteger(p.version) || p.version < 1) return false;
+      return !processedPopupKeysRef.current.has(`${p.id}::${p.version}`);
+    });
+    setPendingTeacherPopups(filtered);
+  }, []);
+
+  const handleHubInnerModalOpenChange = useCallback((isOpen: boolean) => {
+    setIsHubInnerModalOpen((prev) => (prev === isOpen ? prev : isOpen));
+  }, []);
 
   const applyPendingPriceAlerts = useCallback((user: User, alerts?: RawMaterialAnnouncement[]) => {
     if (!alerts || !Array.isArray(alerts)) {
@@ -117,9 +189,15 @@ export default function App() {
     data: any,
     sentCachedEntry: MarketGateCacheEntry | null,
     sessionToken?: string | null
-  ): Promise<{ user: User; marketGate: HubMarketGate | null; pendingPriceAlerts: RawMaterialAnnouncement[] }> => {
+  ): Promise<{
+    user: User;
+    marketGate: HubMarketGate | null;
+    pendingPriceAlerts: RawMaterialAnnouncement[];
+    pendingTeacherPopups: TeacherPopupStudentItem[];
+  }> => {
     const userLevel = Number(mergedUser.level || 1);
     const alerts = Array.isArray(data.pendingPriceAlerts) ? data.pendingPriceAlerts : [];
+    const teacherPopups: TeacherPopupStudentItem[] = Array.isArray(data.pendingTeacherPopups) ? data.pendingTeacherPopups : [];
 
     if (data.marketGateCached === true) {
       const meta = data.marketGateCacheMeta;
@@ -136,7 +214,8 @@ export default function App() {
         return {
           user: mergedUser,
           marketGate: freshLocal.marketGate,
-          pendingPriceAlerts: alerts
+          pendingPriceAlerts: alerts,
+          pendingTeacherPopups: teacherPopups
         };
       }
 
@@ -154,6 +233,7 @@ export default function App() {
           if (retryData && retryData.success && retryData.user) {
             const retryUser: User = { ...retryData.user, sessionToken };
             const retryAlerts = Array.isArray(retryData.pendingPriceAlerts) ? retryData.pendingPriceAlerts : [];
+            const retryTeacherPopups: TeacherPopupStudentItem[] = Array.isArray(retryData.pendingTeacherPopups) ? retryData.pendingTeacherPopups : [];
             const retryGate: HubMarketGate | null = retryData.marketGate || null;
             if (retryGate?.canAccessMarket === true && retryData.marketGateCacheMeta) {
               writePositiveMarketGateCache({
@@ -169,7 +249,8 @@ export default function App() {
             return {
               user: retryUser,
               marketGate: retryGate,
-              pendingPriceAlerts: retryAlerts
+              pendingPriceAlerts: retryAlerts,
+              pendingTeacherPopups: retryTeacherPopups
             };
           }
         }
@@ -177,7 +258,8 @@ export default function App() {
       return {
         user: mergedUser,
         marketGate: null,
-        pendingPriceAlerts: alerts
+        pendingPriceAlerts: alerts,
+        pendingTeacherPopups: teacherPopups
       };
     }
 
@@ -197,7 +279,8 @@ export default function App() {
     return {
       user: mergedUser,
       marketGate: serverGate,
-      pendingPriceAlerts: alerts
+      pendingPriceAlerts: alerts,
+      pendingTeacherPopups: teacherPopups
     };
   }, []);
 
@@ -244,6 +327,7 @@ export default function App() {
                 setHubBootstrap(null);
                 setPendingPriceAlertAnn(null);
                 setShowPriceAlertModal(false);
+                resetTeacherPopupState();
                 return null;
               }
               return (res.ok && res.headers.get('content-type')?.includes('application/json'))
@@ -259,6 +343,9 @@ export default function App() {
               const initialMergedUser: User = { ...data.user, sessionToken: parsed.sessionToken };
               const resolved = await resolveBootstrapMarketGate(initialMergedUser, data, cachedGateEntry, parsed.sessionToken);
               const mergedUser = resolved.user;
+              const willOpenL3Alert = hasUnseenActivePriceAlert(mergedUser, resolved.pendingPriceAlerts);
+              priceAlertBlockingRef.current = willOpenL3Alert;
+              setPriceAlertPendingSync(willOpenL3Alert);
               restoredBootstrapUserRef.current = mergedUser.id;
               hubBootstrapSessionRef.current = {
                 userId: mergedUser.id,
@@ -275,9 +362,11 @@ export default function App() {
               setHubBootstrap({
                 userId: mergedUser.id,
                 marketGate: resolved.marketGate,
-                pendingPriceAlerts: resolved.pendingPriceAlerts
+                pendingPriceAlerts: resolved.pendingPriceAlerts,
+                pendingTeacherPopups: resolved.pendingTeacherPopups
               });
               applyPendingPriceAlerts(mergedUser, resolved.pendingPriceAlerts);
+              enqueueTeacherPopups(resolved.pendingTeacherPopups);
             })
             .catch(() => {
               setCurrentUser(parsed);
@@ -328,7 +417,7 @@ export default function App() {
       }
     }
     setIsInitializing(false);
-  }, [applyPendingPriceAlerts, resolveBootstrapMarketGate]);
+  }, [applyPendingPriceAlerts, enqueueTeacherPopups, hasUnseenActivePriceAlert, resetTeacherPopupState, resolveBootstrapMarketGate]);
 
   // Listen for unauthorized session expiration / invalidation events
   useEffect(() => {
@@ -345,10 +434,11 @@ export default function App() {
       setHubBootstrap(null);
       setPendingPriceAlertAnn(null);
       setShowPriceAlertModal(false);
+      resetTeacherPopupState();
     };
     window.addEventListener('auth:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
-  }, []);
+  }, [resetTeacherPopupState]);
 
   // Load lightweight Hub bootstrap (balance, marketGate, active price alerts) on student login / return to Hub
   useEffect(() => {
@@ -361,6 +451,7 @@ export default function App() {
       setPendingPriceAlertAnn(null);
       setShowPriceAlertModal(false);
       setHubBootstrap(null);
+      resetTeacherPopupState();
       return;
     }
 
@@ -415,6 +506,9 @@ export default function App() {
           const resolved = await resolveBootstrapMarketGate(initialMergedUser, data, cachedGateEntry, sessionToken);
           if (cancelled || currentUserRef.current?.id !== targetUserId) return;
           const mergedUser = resolved.user;
+          const willOpenL3Alert = hasUnseenActivePriceAlert(mergedUser, resolved.pendingPriceAlerts);
+          priceAlertBlockingRef.current = willOpenL3Alert;
+          setPriceAlertPendingSync(willOpenL3Alert);
           setCurrentUser((prev) => {
             if (!prev || prev.id !== mergedUser.id) return prev;
             const updated = { ...prev, ...mergedUser, sessionToken: prev.sessionToken };
@@ -434,9 +528,11 @@ export default function App() {
           setHubBootstrap({
             userId: mergedUser.id,
             marketGate: resolved.marketGate,
-            pendingPriceAlerts: resolved.pendingPriceAlerts
+            pendingPriceAlerts: resolved.pendingPriceAlerts,
+            pendingTeacherPopups: resolved.pendingTeacherPopups
           });
           applyPendingPriceAlerts(mergedUser, resolved.pendingPriceAlerts);
+          enqueueTeacherPopups(resolved.pendingTeacherPopups);
         }
       } catch (err) {
         console.error('Error cargando hub-bootstrap del alumno:', err);
@@ -448,7 +544,142 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [currentUser?.id, currentUser?.role, currentUser?.username, currentUser?.level, activeModule, applyPendingPriceAlerts, resolveBootstrapMarketGate]);
+  }, [currentUser?.id, currentUser?.role, currentUser?.username, currentUser?.level, activeModule, applyPendingPriceAlerts, enqueueTeacherPopups, hasUnseenActivePriceAlert, resetTeacherPopupState, resolveBootstrapMarketGate]);
+
+  // Release synchronous L3 blocking lock only after PriceAlertModal has actually opened and closed
+  useEffect(() => {
+    if (showPriceAlertModal) {
+      sawPriceAlertOpenRef.current = true;
+      priceAlertBlockingRef.current = true;
+      setPriceAlertPendingSync(true);
+    } else if (sawPriceAlertOpenRef.current) {
+      sawPriceAlertOpenRef.current = false;
+      priceAlertBlockingRef.current = false;
+      setPriceAlertPendingSync(false);
+    }
+  }, [showPriceAlertModal]);
+
+  // Sequential Teacher Popup evaluation (strictly gated by Hub visibility, L3 priority, and MainHub inner modals)
+  useEffect(() => {
+    if (!currentUser || !isStudentAccount(currentUser)) return;
+    if (activeModule !== 'hub') return;
+    if (showPriceAlertModal || priceAlertPendingSync || priceAlertBlockingRef.current) return;
+    if (isHubInnerModalOpen) return;
+    if (activeTeacherPopup !== null) return;
+    if (!hubBootstrap || hubBootstrap.userId !== currentUser.id) return;
+    if (pendingTeacherPopups.length === 0) return;
+
+    const nextPopup = pendingTeacherPopups[0];
+    const key = getTeacherPopupKey(nextPopup);
+    if (processedPopupKeysRef.current.has(key)) {
+      setPendingTeacherPopups((prev) => prev.filter((p) => getTeacherPopupKey(p) !== key));
+      return;
+    }
+    if (inFlightSeenKeyRef.current !== null) return;
+
+    const targetUserId = currentUser.id;
+    const sessionToken = currentUser.sessionToken;
+    inFlightSeenKeyRef.current = key;
+
+    const registerSeen = async () => {
+      try {
+        const res = await authFetch(
+          `/api/student/popups/${encodeURIComponent(nextPopup.id)}/seen`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ version: nextPopup.version })
+          },
+          sessionToken
+        );
+
+        // Ignore stale responses if the user changed while the request was in flight
+        if (currentUserRef.current?.id !== targetUserId || currentUserRef.current?.sessionToken !== sessionToken) {
+          return;
+        }
+
+        processedPopupKeysRef.current.add(key);
+
+        if (!res.ok) {
+          setPendingTeacherPopups((prev) => prev.filter((p) => getTeacherPopupKey(p) !== key));
+          return;
+        }
+
+        const data = await res.json().catch(() => null);
+        if (currentUserRef.current?.id !== targetUserId || currentUserRef.current?.sessionToken !== sessionToken) {
+          return;
+        }
+
+        const canDisplayNow =
+          Boolean(data && data.eligible === true && data.alreadySeen === false) &&
+          activeModuleRef.current === 'hub' &&
+          !showPriceAlertModalRef.current &&
+          !priceAlertBlockingRef.current &&
+          !isHubInnerModalOpenRef.current &&
+          activeTeacherPopupRef.current === null;
+
+        if (canDisplayNow) {
+          setActiveTeacherPopup(nextPopup);
+        } else {
+          setPendingTeacherPopups((prev) => prev.filter((p) => getTeacherPopupKey(p) !== key));
+        }
+      } catch (err) {
+        if (currentUserRef.current?.id !== targetUserId) return;
+        console.warn('[TeacherPopup] Error al registrar visualización (no bloqueante):', err);
+        processedPopupKeysRef.current.add(key);
+        setPendingTeacherPopups((prev) => prev.filter((p) => getTeacherPopupKey(p) !== key));
+      } finally {
+        if (inFlightSeenKeyRef.current === key) {
+          inFlightSeenKeyRef.current = null;
+        }
+      }
+    };
+
+    void registerSeen();
+  }, [
+    currentUser,
+    activeModule,
+    showPriceAlertModal,
+    priceAlertPendingSync,
+    isHubInnerModalOpen,
+    activeTeacherPopup,
+    hubBootstrap,
+    pendingTeacherPopups
+  ]);
+
+  const handleAckTeacherPopup = useCallback(async () => {
+    const popup = activeTeacherPopupRef.current;
+    const user = currentUserRef.current;
+    if (!popup || !user || ackLockRef.current) return;
+
+    const targetUserId = user.id;
+    const sessionToken = user.sessionToken;
+    const key = getTeacherPopupKey(popup);
+    ackLockRef.current = true;
+    setIsAckingTeacherPopup(true);
+
+    try {
+      await authFetch(
+        `/api/student/popups/${encodeURIComponent(popup.id)}/ack`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: popup.version })
+        },
+        sessionToken
+      );
+    } catch (err) {
+      console.warn('[TeacherPopup] Error al confirmar lectura (no bloqueante):', err);
+    } finally {
+      if (currentUserRef.current?.id === targetUserId) {
+        processedPopupKeysRef.current.add(key);
+        setActiveTeacherPopup(null);
+        setPendingTeacherPopups((prev) => prev.filter((p) => getTeacherPopupKey(p) !== key));
+      }
+      ackLockRef.current = false;
+      setIsAckingTeacherPopup(false);
+    }
+  }, []);
 
   const handleDismissPriceAlert = () => {
     if (pendingPriceAlertAnn && pendingPriceAlertAnn.priceAlert && currentUser) {
@@ -491,6 +722,7 @@ export default function App() {
     setHubBootstrap(null);
     setPendingPriceAlertAnn(null);
     setShowPriceAlertModal(false);
+    resetTeacherPopupState();
     setCurrentUser(user);
     setActiveModule('hub');
     try {
@@ -512,13 +744,14 @@ export default function App() {
     setHubBootstrap(null);
     setPendingPriceAlertAnn(null);
     setShowPriceAlertModal(false);
+    resetTeacherPopupState();
     setActiveModule('hub');
     try {
       localStorage.removeItem('bes_sim_user');
     } catch (e) {
       console.warn('Storage unavailable', e);
     }
-  }, []);
+  }, [resetTeacherPopupState]);
 
   const handleUserBalanceUpdated = useCallback((newBalance: number) => {
     if (typeof newBalance !== 'number' || !Number.isFinite(newBalance)) return;
@@ -780,6 +1013,7 @@ export default function App() {
         onOpenTeacherBackups={handleOpenTeacherBackups}
         onLogout={handleLogout}
         marketGate={hubBootstrap && currentUser && hubBootstrap.userId === currentUser.id ? hubBootstrap.marketGate : null}
+        onModalOpenChange={handleHubInnerModalOpenChange}
       />
     );
   };
@@ -797,6 +1031,20 @@ export default function App() {
           onGoToMarket={handleGoToMarketPriceAlert}
         />
       )}
+
+      {/* Teacher Configurable Popups (only shown on Hub when no L3 alert or MainHub inner modal is active) */}
+      {activeModule === 'hub' &&
+        !showPriceAlertModal &&
+        !priceAlertPendingSync &&
+        !isHubInnerModalOpen &&
+        activeTeacherPopup && (
+          <TeacherPopupModal
+            isOpen={true}
+            popup={activeTeacherPopup}
+            isConfirming={isAckingTeacherPopup}
+            onConfirm={() => void handleAckTeacherPopup()}
+          />
+        )}
     </StudentSessionProvider>
   );
 }
