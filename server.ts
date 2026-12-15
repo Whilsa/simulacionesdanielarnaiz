@@ -1120,6 +1120,52 @@ async function initSupabaseTables(): Promise<{ success: boolean; message?: strin
         respuesta JSONB NOT NULL,
         fecha TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS movimientos_existencias (
+        id VARCHAR(255) PRIMARY KEY,
+        fecha TIMESTAMPTZ NOT NULL,
+        source_type VARCHAR(50) NOT NULL,
+        source_id VARCHAR(255) NOT NULL,
+        line_index INT NOT NULL DEFAULT 0,
+        movement_phase VARCHAR(20) NOT NULL CHECK (movement_phase IN ('sent', 'received')),
+        producto VARCHAR(255) NOT NULL,
+        cantidad NUMERIC(14, 3) NOT NULL CHECK (cantidad > 0),
+        unidad VARCHAR(16) NOT NULL CHECK (unidad IN ('kg', 'u')),
+        emisor_id VARCHAR(255),
+        emisor_nombre TEXT NOT NULL,
+        receptor_id VARCHAR(255),
+        receptor_nombre TEXT NOT NULL,
+        es_historico BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_mov_existencias_source UNIQUE (source_type, source_id, line_index, movement_phase)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_mov_existencias_emisor_fecha ON movimientos_existencias (emisor_id, fecha DESC);
+      CREATE INDEX IF NOT EXISTS idx_mov_existencias_receptor_fecha ON movimientos_existencias (receptor_id, fecha DESC);
+
+      CREATE TABLE IF NOT EXISTS transferencias_existencias (
+        id VARCHAR(255) PRIMARY KEY,
+        transfer_id VARCHAR(255) NOT NULL UNIQUE,
+        fecha TIMESTAMPTZ NOT NULL,
+        emisor_id VARCHAR(255) NOT NULL,
+        emisor_nombre TEXT NOT NULL,
+        receptor_id VARCHAR(255) NOT NULL,
+        receptor_nombre TEXT NOT NULL,
+        producto VARCHAR(255) NOT NULL,
+        producto_key VARCHAR(100) NOT NULL,
+        cantidad NUMERIC(14, 3) NOT NULL CHECK (cantidad > 0),
+        transporte VARCHAR(50) NOT NULL,
+        nave_origen_id VARCHAR(255),
+        nave_origen_nombre TEXT,
+        nave_destino_id VARCHAR(255),
+        nave_destino_nombre TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_transf_exist_fecha ON transferencias_existencias (fecha DESC);
+      CREATE INDEX IF NOT EXISTS idx_transf_exist_emisor_fecha ON transferencias_existencias (emisor_id, fecha DESC);
+      CREATE INDEX IF NOT EXISTS idx_transf_exist_receptor_fecha ON transferencias_existencias (receptor_id, fecha DESC);
+      CREATE INDEX IF NOT EXISTS idx_transf_exist_producto_fecha ON transferencias_existencias (producto_key, fecha DESC);
     `);
     console.log('[Supabase DB] Tables verified/created.');
     return { success: true, message: 'Tablas de Supabase creadas o verificadas con éxito.' };
@@ -1127,6 +1173,568 @@ async function initSupabaseTables(): Promise<{ success: boolean; message?: strin
     console.error('[Supabase DB] Error initializing tables in Supabase:', error);
     return { success: false, error: error.message || String(error) };
   }
+}
+
+// ================= INVENTORY MOVEMENT HISTORY (PHASE H2) =================
+
+const MOVIMIENTOS_EXISTENCIAS_DDL = `
+  CREATE TABLE IF NOT EXISTS movimientos_existencias (
+    id VARCHAR(255) PRIMARY KEY,
+    fecha TIMESTAMPTZ NOT NULL,
+    source_type VARCHAR(50) NOT NULL,
+    source_id VARCHAR(255) NOT NULL,
+    line_index INT NOT NULL DEFAULT 0,
+    movement_phase VARCHAR(20) NOT NULL CHECK (movement_phase IN ('sent', 'received')),
+    producto VARCHAR(255) NOT NULL,
+    cantidad NUMERIC(14, 3) NOT NULL CHECK (cantidad > 0),
+    unidad VARCHAR(16) NOT NULL CHECK (unidad IN ('kg', 'u')),
+    emisor_id VARCHAR(255),
+    emisor_nombre TEXT NOT NULL,
+    receptor_id VARCHAR(255),
+    receptor_nombre TEXT NOT NULL,
+    es_historico BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_mov_existencias_source UNIQUE (source_type, source_id, line_index, movement_phase)
+  );
+  CREATE INDEX IF NOT EXISTS idx_mov_existencias_emisor_fecha ON movimientos_existencias (emisor_id, fecha DESC);
+  CREATE INDEX IF NOT EXISTS idx_mov_existencias_receptor_fecha ON movimientos_existencias (receptor_id, fecha DESC);
+`;
+
+const INVENTORY_MOVEMENT_OFFICIAL_IDS = new Set<string>([
+  'profesor-1',
+  'proveedor-materia-prima',
+  'LOGISTICA_EXTERIOR',
+  'SUMINISTROS_ESTACION_SERVICIO'
+]);
+
+const INVENTORY_MOVEMENT_NON_MERCH_SELLER_IDS = new Set<string>([
+  'LOGISTICA_EXTERIOR',
+  'SUMINISTROS_ESTACION_SERVICIO'
+]);
+
+const INVENTORY_MOVEMENT_NON_MERCH_TYPES = new Set<string>([
+  'combustible',
+  'transporte'
+]);
+
+const INVENTORY_MOVEMENT_RAW_TYPES = new Set<string>([
+  'hierro',
+  'metal',
+  'plastico',
+  'epoxi'
+]);
+
+export interface InventoryMovementRecord {
+  id: string;
+  fecha: string;
+  sourceType: 'order' | 'screwdriver_buy' | 'stock_transfer';
+  sourceId: string;
+  lineIndex: number;
+  movementPhase: 'sent' | 'received';
+  producto: string;
+  cantidad: number;
+  unidad: 'kg' | 'u';
+  emisorId: string | null;
+  emisorNombre: string;
+  receptorId: string | null;
+  receptorNombre: string;
+  esHistorico: boolean;
+}
+
+export interface OrderHistoryExclusionResult {
+  excluded: boolean;
+  reason?: string;
+}
+
+export interface InventoryBackfillStats {
+  scannedOrders: number;
+  eligibleOrders: number;
+  excludedOrders: number;
+  excludedOrderReasons: Record<string, number>;
+  excludedLines: number;
+  excludedLineReasons: Record<string, number>;
+  candidateMovements: number;
+  insertedMovements: number;
+  skippedDuplicateMovements: number;
+  insertedEntries: number;
+  insertedExits: number;
+  studentToStudentMovements: number;
+  studentToStudentOrders: number;
+  unrecoverableOrders: Array<{ id: string; reason: string; estado?: string }>;
+}
+
+function parseValidIsoDate(val: any): string | null {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  const ms = d.getTime();
+  if (!Number.isFinite(ms)) return null;
+  return d.toISOString();
+}
+
+function roundQty3(val: number): number {
+  return Math.round(val * 1000) / 1000;
+}
+
+function isOfficialEntityIdForInventory(entityId: string | null | undefined): boolean {
+  if (!entityId) return false;
+  return INVENTORY_MOVEMENT_OFFICIAL_IDS.has(String(entityId).trim());
+}
+
+function normalizeItemsArrayFromOrderRow(row: any): any[] | null {
+  const raw = row?.items;
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    return raw.length > 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isExcludedOrderForInventoryHistory(row: any): OrderHistoryExclusionResult {
+  if (!row || typeof row !== 'object') {
+    return { excluded: true, reason: 'invalid_row' };
+  }
+  const orderId = String(row.id || '').trim();
+  const announcementId = String(row.announcement_id || '').trim();
+  const sellerId = String(row.seller_id || '').trim();
+  const buyerId = String(row.alumno_id || '').trim();
+  const materialType = String(row.materia_tipo || '').trim().toLowerCase();
+  const estado = String(row.estado || '').trim().toLowerCase();
+  const rawItemsStr = typeof row.items === 'string'
+    ? row.items
+    : (row.items ? JSON.stringify(row.items) : '');
+
+  if (!orderId) {
+    return { excluded: true, reason: 'missing_order_id' };
+  }
+
+  // Exclude synthetic transport & fuel invoices (including transfer-stock transport invoices)
+  if (
+    orderId.startsWith('rmord_trans_') ||
+    announcementId.startsWith('trans-inv-') ||
+    announcementId.startsWith('gaso-inv-') ||
+    INVENTORY_MOVEMENT_NON_MERCH_SELLER_IDS.has(sellerId) ||
+    INVENTORY_MOVEMENT_NON_MERCH_TYPES.has(materialType)
+  ) {
+    return { excluded: true, reason: 'non_merchandise_transport_or_fuel' };
+  }
+
+  // Exclude manual chat invoices
+  if (
+    announcementId === 'manual_invoice' ||
+    announcementId.startsWith('manual') ||
+    rawItemsStr.includes('manual_invoice') ||
+    rawItemsStr.includes('manual_item')
+  ) {
+    return { excluded: true, reason: 'manual_chat_invoice' };
+  }
+
+  // Exclude non-executed commercial statuses
+  if (!['en_transito', 'entregado', 'finalizado', 'facturado'].includes(estado)) {
+    return { excluded: true, reason: `non_executed_status_${estado || 'empty'}` };
+  }
+
+  // Never trust estado = 'facturado' when inventory_credited is NULL or false
+  const hasExplicitCredited = row.inventory_credited === true;
+  const hasShippedDate = Boolean(parseValidIsoDate(row.shipped_at));
+
+  if (estado === 'facturado' && !hasExplicitCredited) {
+    return { excluded: true, reason: 'unaccredited_facturado_without_inventory_credited' };
+  }
+
+  if (estado === 'en_transito' && !hasShippedDate) {
+    return { excluded: true, reason: 'in_transit_missing_shipped_at' };
+  }
+
+  if ((estado === 'entregado' || estado === 'finalizado') && !hasExplicitCredited && !hasShippedDate) {
+    return { excluded: true, reason: 'unaccredited_order_missing_evidence' };
+  }
+
+  if (!sellerId) {
+    return { excluded: true, reason: 'missing_seller_id' };
+  }
+  if (!buyerId) {
+    return { excluded: true, reason: 'missing_buyer_id' };
+  }
+  if (sellerId === buyerId) {
+    return { excluded: true, reason: 'self_movement' };
+  }
+
+  return { excluded: false };
+}
+
+function resolveInventoryLineMeasure(item: any, orderRow: any): {
+  valid: boolean;
+  reason?: string;
+  producto?: string;
+  cantidad?: number;
+  unidad?: 'kg' | 'u';
+} {
+  const rawType = String(item?.materialType ?? item?.materia_tipo ?? orderRow?.materia_tipo ?? '').trim().toLowerCase();
+  const itemAnnouncementId = String(item?.announcementId ?? '').trim();
+  const itemStr = (() => {
+    try { return JSON.stringify(item ?? {}); } catch { return ''; }
+  })();
+
+  if (
+    itemAnnouncementId.startsWith('trans-inv-') ||
+    itemAnnouncementId.startsWith('gaso-inv-') ||
+    INVENTORY_MOVEMENT_NON_MERCH_TYPES.has(rawType)
+  ) {
+    return { valid: false, reason: 'non_merchandise_line' };
+  }
+
+  if (itemAnnouncementId === 'manual_invoice' || itemAnnouncementId.startsWith('manual') || itemStr.includes('manual_item')) {
+    return { valid: false, reason: 'manual_invoice_line' };
+  }
+
+  const rawTitle = String(item?.materialTitle ?? item?.title ?? orderRow?.materia_titulo ?? '').trim();
+  const titleLower = rawTitle.toLowerCase();
+
+  if (!rawTitle) {
+    return { valid: false, reason: 'missing_product_title' };
+  }
+
+  const isRods = titleLower.includes('varilla') || rawType === 'varilla';
+  const isScrewdriver = titleLower.includes('destornillador') || (!isRods && rawType === 'producto_final');
+
+  if (isRods || isScrewdriver) {
+    const qtyRaw = Number(item?.quantity ?? item?.cantidad ?? 0);
+    const totalKgRaw = Number(item?.totalKg ?? item?.peso_total_kg ?? 0);
+    const computedQty = qtyRaw > 0
+      ? qtyRaw
+      : (totalKgRaw > 0 ? Math.round(totalKgRaw / 0.1) : 0);
+    const finalQty = roundQty3(computedQty);
+    if (!Number.isFinite(finalQty) || finalQty <= 0) {
+      return { valid: false, reason: 'invalid_unit_quantity' };
+    }
+    return {
+      valid: true,
+      producto: rawTitle.slice(0, 255),
+      cantidad: finalQty,
+      unidad: 'u'
+    };
+  }
+
+  const isRawMaterial =
+    INVENTORY_MOVEMENT_RAW_TYPES.has(rawType) ||
+    titleLower.includes('hierro') ||
+    titleLower.includes('metal') ||
+    titleLower.includes('plástico') ||
+    titleLower.includes('plastico') ||
+    titleLower.includes('epoxi');
+
+  if (isRawMaterial) {
+    const totalKgRaw = Number(item?.totalKg ?? item?.peso_total_kg ?? 0);
+    const unitWeightRaw = Number(item?.unitWeightKg ?? item?.peso_unitario_kg ?? 0);
+    const qtyRaw = Number(item?.quantity ?? item?.cantidad ?? 0);
+    let computedKg = 0;
+    if (Number.isFinite(totalKgRaw) && totalKgRaw > 0) {
+      computedKg = totalKgRaw;
+    } else if (Number.isFinite(unitWeightRaw) && unitWeightRaw > 0 && Number.isFinite(qtyRaw) && qtyRaw > 0) {
+      computedKg = unitWeightRaw * qtyRaw;
+    } else {
+      return { valid: false, reason: 'ambiguous_raw_material_kg' };
+    }
+    const finalKg = roundQty3(computedKg);
+    if (!Number.isFinite(finalKg) || finalKg <= 0) {
+      return { valid: false, reason: 'invalid_kg_quantity' };
+    }
+    return {
+      valid: true,
+      producto: rawTitle.slice(0, 255),
+      cantidad: finalKg,
+      unidad: 'kg'
+    };
+  }
+
+  return { valid: false, reason: `unknown_material_type_${rawType || 'empty'}` };
+}
+
+function buildInventoryMovementId(
+  sourceType: string,
+  sourceId: string,
+  lineIndex: number,
+  phase: 'sent' | 'received'
+): string {
+  const safeId = `movex_${sourceType}_${sourceId}_L${lineIndex}_${phase}`;
+  if (safeId.length <= 255) return safeId;
+  const hash = crypto.createHash('sha256').update(safeId).digest('hex').slice(0, 16);
+  return `movex_${sourceType}_${hash}_L${lineIndex}_${phase}`;
+}
+
+function extractInventoryMovementRowsFromOrder(row: any): {
+  excluded: boolean;
+  reason?: string;
+  movements: InventoryMovementRecord[];
+  excludedLines: Array<{ lineIndex: number; reason: string }>;
+  isStudentToStudent: boolean;
+} {
+  const exclusion = isExcludedOrderForInventoryHistory(row);
+  if (exclusion.excluded) {
+    return {
+      excluded: true,
+      reason: exclusion.reason,
+      movements: [],
+      excludedLines: [],
+      isStudentToStudent: false
+    };
+  }
+
+  const orderId = String(row.id).trim();
+  const sellerId = String(row.seller_id).trim();
+  const buyerId = String(row.alumno_id).trim();
+  const emisorNombre = String(row.seller_name || sellerId).trim();
+  const receptorNombre = String(row.alumno_nombre || buyerId).trim();
+  const estado = String(row.estado).trim().toLowerCase();
+  const sourceType: 'order' | 'screwdriver_buy' = orderId.startsWith('rmord_dest_')
+    ? 'screwdriver_buy'
+    : 'order';
+
+  const hasExplicitCredited = row.inventory_credited === true;
+  const shippedDate = parseValidIsoDate(row.shipped_at);
+  const approvedDate = parseValidIsoDate(row.fecha_aprobado);
+  const deliveredDate = parseValidIsoDate(row.fecha_entrega);
+  const invoicedDate = parseValidIsoDate(row.invoiced_at);
+  const requestedDate = parseValidIsoDate(row.fecha_pedido);
+
+  const shouldEmitSent = Boolean(shippedDate) || (hasExplicitCredited && ['entregado', 'finalizado', 'facturado'].includes(estado));
+  const shouldEmitReceived = hasExplicitCredited && ['entregado', 'finalizado', 'facturado'].includes(estado);
+
+  const sentDate = shippedDate || approvedDate || deliveredDate || invoicedDate || requestedDate;
+  const receivedDate = deliveredDate || invoicedDate || approvedDate || requestedDate;
+
+  if ((shouldEmitSent && !sentDate) || (shouldEmitReceived && !receivedDate)) {
+    return {
+      excluded: true,
+      reason: 'missing_valid_date',
+      movements: [],
+      excludedLines: [],
+      isStudentToStudent: false
+    };
+  }
+
+  const parsedItems = normalizeItemsArrayFromOrderRow(row);
+  const sourceLines = parsedItems
+    ? parsedItems
+    : [{
+        announcementId: row.announcement_id,
+        materialType: row.materia_tipo,
+        materialTitle: row.materia_titulo,
+        quantity: row.cantidad,
+        unitWeightKg: row.peso_unitario_kg,
+        totalKg: row.peso_total_kg
+      }];
+
+  const movements: InventoryMovementRecord[] = [];
+  const excludedLines: Array<{ lineIndex: number; reason: string }> = [];
+
+  for (let i = 0; i < sourceLines.length; i++) {
+    const resolved = resolveInventoryLineMeasure(sourceLines[i], row);
+    if (!resolved.valid || !resolved.producto || !resolved.cantidad || !resolved.unidad) {
+      excludedLines.push({ lineIndex: i, reason: resolved.reason || 'invalid_line' });
+      continue;
+    }
+
+    if (shouldEmitSent && sentDate) {
+      movements.push({
+        id: buildInventoryMovementId(sourceType, orderId, i, 'sent'),
+        fecha: sentDate,
+        sourceType,
+        sourceId: orderId,
+        lineIndex: i,
+        movementPhase: 'sent',
+        producto: resolved.producto,
+        cantidad: resolved.cantidad,
+        unidad: resolved.unidad,
+        emisorId: sellerId,
+        emisorNombre,
+        receptorId: buyerId,
+        receptorNombre,
+        esHistorico: true
+      });
+    }
+
+    if (shouldEmitReceived && receivedDate) {
+      movements.push({
+        id: buildInventoryMovementId(sourceType, orderId, i, 'received'),
+        fecha: receivedDate,
+        sourceType,
+        sourceId: orderId,
+        lineIndex: i,
+        movementPhase: 'received',
+        producto: resolved.producto,
+        cantidad: resolved.cantidad,
+        unidad: resolved.unidad,
+        emisorId: sellerId,
+        emisorNombre,
+        receptorId: buyerId,
+        receptorNombre,
+        esHistorico: true
+      });
+    }
+  }
+
+  if (movements.length === 0) {
+    return {
+      excluded: true,
+      reason: excludedLines[0]?.reason || 'no_valid_lines',
+      movements: [],
+      excludedLines,
+      isStudentToStudent: false
+    };
+  }
+
+  const isStudentToStudent =
+    !isOfficialEntityIdForInventory(sellerId) &&
+    !isOfficialEntityIdForInventory(buyerId);
+
+  return {
+    excluded: false,
+    movements,
+    excludedLines,
+    isStudentToStudent
+  };
+}
+
+async function backfillInventoryMovementsFromOrders(
+  queryable: { query: (sql: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }> }
+): Promise<InventoryBackfillStats> {
+  const stats: InventoryBackfillStats = {
+    scannedOrders: 0,
+    eligibleOrders: 0,
+    excludedOrders: 0,
+    excludedOrderReasons: {},
+    excludedLines: 0,
+    excludedLineReasons: {},
+    candidateMovements: 0,
+    insertedMovements: 0,
+    skippedDuplicateMovements: 0,
+    insertedEntries: 0,
+    insertedExits: 0,
+    studentToStudentMovements: 0,
+    studentToStudentOrders: 0,
+    unrecoverableOrders: []
+  };
+
+  // Explicit read-only projection exclusively from materias_primas_pedidos.
+  // Does NOT read profesor_anuncios_destornilladores.historial, movimientos, or notificaciones.
+  const res = await queryable.query(`
+    SELECT
+      id,
+      alumno_id,
+      alumno_nombre,
+      announcement_id,
+      materia_tipo,
+      materia_titulo,
+      cantidad,
+      peso_unitario_kg,
+      peso_total_kg,
+      estado,
+      fecha_pedido,
+      fecha_aprobado,
+      fecha_entrega,
+      shipped_at,
+      invoiced_at,
+      items,
+      seller_id,
+      seller_name,
+      inventory_credited
+    FROM materias_primas_pedidos
+    ORDER BY fecha_pedido ASC NULLS LAST, id ASC
+  `);
+
+  stats.scannedOrders = res.rows.length;
+
+  for (const row of res.rows) {
+    const extraction = extractInventoryMovementRowsFromOrder(row);
+
+    for (const exLine of extraction.excludedLines) {
+      stats.excludedLines++;
+      stats.excludedLineReasons[exLine.reason] = (stats.excludedLineReasons[exLine.reason] || 0) + 1;
+    }
+
+    if (extraction.excluded) {
+      stats.excludedOrders++;
+      const reason = extraction.reason || 'excluded';
+      stats.excludedOrderReasons[reason] = (stats.excludedOrderReasons[reason] || 0) + 1;
+      if (
+        reason === 'unaccredited_facturado_without_inventory_credited' ||
+        reason === 'unaccredited_order_missing_evidence' ||
+        reason === 'missing_seller_id' ||
+        reason === 'missing_buyer_id' ||
+        reason === 'missing_valid_date' ||
+        reason === 'ambiguous_raw_material_kg' ||
+        reason === 'in_transit_missing_shipped_at'
+      ) {
+        stats.unrecoverableOrders.push({
+          id: String(row.id || ''),
+          reason,
+          estado: row.estado ? String(row.estado) : undefined
+        });
+      }
+      continue;
+    }
+
+    stats.eligibleOrders++;
+    let orderHadStudentPairInsert = false;
+
+    for (const m of extraction.movements) {
+      stats.candidateMovements++;
+      const insertRes = await queryable.query(
+        `INSERT INTO movimientos_existencias (
+           id, fecha, source_type, source_id, line_index, movement_phase,
+           producto, cantidad, unidad, emisor_id, emisor_nombre,
+           receptor_id, receptor_nombre, es_historico
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ON CONFLICT (source_type, source_id, line_index, movement_phase) DO NOTHING`,
+        [
+          m.id,
+          m.fecha,
+          m.sourceType,
+          m.sourceId,
+          m.lineIndex,
+          m.movementPhase,
+          m.producto,
+          m.cantidad,
+          m.unidad,
+          m.emisorId,
+          m.emisorNombre,
+          m.receptorId,
+          m.receptorNombre,
+          m.esHistorico
+        ]
+      );
+
+      if ((insertRes.rowCount ?? 0) > 0) {
+        stats.insertedMovements++;
+        if (m.movementPhase === 'received') stats.insertedEntries++;
+        else stats.insertedExits++;
+        if (extraction.isStudentToStudent) {
+          stats.studentToStudentMovements++;
+          orderHadStudentPairInsert = true;
+        }
+      } else {
+        stats.skippedDuplicateMovements++;
+      }
+    }
+
+    if (orderHadStudentPairInsert) {
+      stats.studentToStudentOrders++;
+    }
+  }
+
+  return stats;
 }
 
 // ================= TRANSACTIONAL CONCURRENCY & IDEMPOTENCY ENGINE =================
@@ -40781,6 +41389,7 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
       }
 
       return await withPostgresTransaction(async (client) => {
+        const transferId = crypto.randomUUID();
         let sender: any = null;
         let recipient: any = null;
         const accUsersRes = await client.query(
@@ -41452,6 +42061,43 @@ app.post('/api/inventory/transfer-stock', requireAuth, async (req, res) => {
         }
 
         const destinationNaveName = selectedRecipientNave ? (selectedRecipientNave.propertyTitle || selectedRecipientNave.title || 'Almacén de destino') : 'Almacén de destino';
+
+        const naveOrigenId = selectedSenderNave ? String(selectedSenderNave.id) : null;
+        const naveOrigenNombre = selectedSenderNave ? String(selectedSenderNave.propertyTitle || selectedSenderNave.title || originNaveName) : null;
+        const naveDestinoId = selectedRecipientNave ? String(selectedRecipientNave.id) : null;
+        const naveDestinoNombre = selectedRecipientNave ? String(selectedRecipientNave.propertyTitle || selectedRecipientNave.title || destinationNaveName) : null;
+        const normalizedTransport = String(transportMethod || 'no_especificado').slice(0, 50);
+
+        await client.query(
+          `INSERT INTO transferencias_existencias (
+             id, transfer_id, fecha,
+             emisor_id, emisor_nombre,
+             receptor_id, receptor_nombre,
+             producto, producto_key,
+             cantidad, transporte,
+             nave_origen_id, nave_origen_nombre,
+             nave_destino_id, nave_destino_nombre
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+          [
+            `texist_${transferId}`,
+            transferId,
+            nowIso,
+            sender.id,
+            String(sender.name || sender.id),
+            recipient.id,
+            String(recipient.name || recipient.id),
+            String(itemLabel).slice(0, 255),
+            String(itemKey).slice(0, 100),
+            qty,
+            normalizedTransport,
+            naveOrigenId,
+            naveOrigenNombre,
+            naveDestinoId,
+            naveDestinoNombre
+          ]
+        );
+
         const tripsSuccessDetail = fuelTripsCount > 1 ? ` (${fuelTripsCount} viajes requeridos por peso total de ${totalWeightKg} kg)` : '';
         const transferSuccessMessage = transportMethod === 'propio'
           ? `Envío directo de ${qty} de ${itemLabel} completado con éxito a ${recipient.name}. Transporte realizado con tu ${fuelVehicleLabel.toLowerCase()} y conductor asignado en plantilla${tripsSuccessDetail}. Se ha abonado un gasto de suministro de combustible de ${fuelExpense.toFixed(2)} € (IVA incluido) por el trayecto de ${distanceKm} km.`
@@ -50211,6 +50857,10 @@ export {
   addNotificationPersist,
   addNotification,
   initSupabaseTables,
+  MOVIMIENTOS_EXISTENCIAS_DDL,
+  isExcludedOrderForInventoryHistory,
+  extractInventoryMovementRowsFromOrder,
+  backfillInventoryMovementsFromOrders,
   readDb,
   atomicWriteDbFile
 };
