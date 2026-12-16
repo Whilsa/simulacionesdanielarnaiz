@@ -13,7 +13,7 @@ import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
 import tls from 'tls';
-import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData, TeacherPopupType, TeacherPopupConfig, TeacherPopupStudentItem, TeacherPopupViewStat } from './src/types.js';
+import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData, TeacherPopupType, TeacherPopupConfig, TeacherPopupStudentItem, TeacherPopupViewStat, InvoicePaymentTerms, InvoicePaymentInstallment, InvoicePaymentTiming } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
 import { TELECOM_PLANS, OFFICE_STORE_CATALOG } from './src/lib/officeStoreData.js';
@@ -45103,7 +45103,8 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     paymentMethod: rawPaymentMethod,
     paymentTermDays: rawPaymentTermDays,
     sellerIban: rawSellerIban,
-    iban: rawIbanFallback
+    iban: rawIbanFallback,
+    paymentTerms: rawPaymentTerms
   } = req.body || {};
 
   const requestedSenderId = rawSenderId ? String(rawSenderId).trim() : '';
@@ -45144,69 +45145,290 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     customTeacherSellerName = check.value;
   }
 
-  // Validar modalidad de pago, plazo (si aplica) e IBAN introducido manualmente por el emisor
+  // Helpers para validación estricta de condiciones de pago v2 (sin modificar tablas de Supabase)
   const ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS = ['contado_transferencia', 'plazo_transferencia', 'plazo_pagare'] as const;
   type ManualInvoicePaymentMethod = typeof ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS[number];
 
-  let effectivePaymentMethod: ManualInvoicePaymentMethod = 'contado_transferencia';
-  if (rawPaymentMethod !== undefined && rawPaymentMethod !== null && String(rawPaymentMethod).trim() !== '') {
-    const candidateMethod = String(rawPaymentMethod).trim();
-    if (!(ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS as readonly string[]).includes(candidateMethod)) {
-      return res.status(400).json({
-        error: 'Modalidad de pago no válida. Las opciones permitidas son: Al contado (inmediato), A plazo (transferencia bancaria) o A plazo (pagaré).'
-      });
-    }
-    effectivePaymentMethod = candidateMethod as ManualInvoicePaymentMethod;
+  const ALLOWED_V2_INSTRUMENTS = [
+    'transferencia_bancaria',
+    'pagare',
+    'efectivo',
+    'tarjeta',
+    'domiciliacion',
+    'cheque',
+    'otro'
+  ] as const;
+  const INFORMATIVE_PROMISSORY_NOTE =
+    'Esta indicación refleja la forma de pago acordada en la factura. No genera ni firma automáticamente ningún pagaré.';
+
+  const isPlainObject = (v: unknown): v is Record<string, any> =>
+    Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+  const isValidIsoCalendarDate = (dateStr: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+    const [yStr, mStr, dStr] = dateStr.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+    if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const utcDate = new Date(Date.UTC(y, m - 1, d));
+    return (
+      utcDate.getUTCFullYear() === y &&
+      utcDate.getUTCMonth() === m - 1 &&
+      utcDate.getUTCDate() === d
+    );
+  };
+
+  interface ValidatedV2InstallmentDraft {
+    index: number;
+    percentage: number;
+    method: typeof ALLOWED_V2_INSTRUMENTS[number];
+    methodDetail: string | null;
+    sellerIban: string | null;
+    timing:
+      | { type: 'contado' }
+      | { type: 'anticipado' }
+      | { type: 'fecha_concreta'; dueDate: string }
+      | { type: 'plazo_dias'; days: number };
+    note: string | null;
   }
 
+  let validatedV2TermsDraft: {
+    mode: 'single' | 'installments';
+    installments: ValidatedV2InstallmentDraft[];
+  } | null = null;
+
+  let effectivePaymentMethod: string = 'contado_transferencia';
   let validatedPaymentTermDays: number | null = null;
-  if (effectivePaymentMethod === 'plazo_transferencia' || effectivePaymentMethod === 'plazo_pagare') {
-    if (
-      rawPaymentTermDays === undefined ||
-      rawPaymentTermDays === null ||
-      typeof rawPaymentTermDays === 'boolean' ||
-      String(rawPaymentTermDays).trim() === ''
-    ) {
-      return res.status(400).json({
-        error: 'El plazo de pago en días naturales es obligatorio para las modalidades a plazo.'
-      });
-    }
-    const rawTermStr = String(rawPaymentTermDays).trim();
-    const parsedTerm = typeof rawPaymentTermDays === 'number'
-      ? rawPaymentTermDays
-      : (/^\d+$/.test(rawTermStr) ? Number(rawTermStr) : NaN);
-    if (!Number.isFinite(parsedTerm) || !Number.isInteger(parsedTerm) || parsedTerm < 1 || parsedTerm > 365) {
-      return res.status(400).json({
-        error: 'El plazo acordado debe ser un número entero positivo de días naturales entre 1 y 365.'
-      });
-    }
-    validatedPaymentTermDays = parsedTerm;
-  }
-
   let validatedSellerIban: string | null = null;
-  const candidateIbanRaw = rawSellerIban !== undefined && rawSellerIban !== null ? rawSellerIban : rawIbanFallback;
-  if (effectivePaymentMethod === 'contado_transferencia' || effectivePaymentMethod === 'plazo_transferencia') {
-    if (typeof candidateIbanRaw !== 'string' || !candidateIbanRaw.trim()) {
-      return res.status(400).json({
-        error: 'Debes indicar un IBAN para recibir el pago por transferencia bancaria.'
+
+  if (rawPaymentTerms !== undefined && rawPaymentTerms !== null) {
+    if (!isPlainObject(rawPaymentTerms)) {
+      return res.status(400).json({ error: 'La estructura paymentTerms no es válida.' });
+    }
+    const modeRaw = rawPaymentTerms.mode;
+    if (modeRaw !== 'single' && modeRaw !== 'installments') {
+      return res.status(400).json({ error: 'Modalidad de pago no válida. Usa "single" (pago único) o "installments" (pago fraccionado).' });
+    }
+    if (!Array.isArray(rawPaymentTerms.installments)) {
+      return res.status(400).json({ error: 'Debes indicar la lista de tramos de pago en paymentTerms.installments.' });
+    }
+    const rawInsts = rawPaymentTerms.installments;
+    if (modeRaw === 'single' && rawInsts.length !== 1) {
+      return res.status(400).json({ error: 'La modalidad de pago único debe tener exactamente 1 tramo.' });
+    }
+    if (modeRaw === 'installments' && (rawInsts.length < 2 || rawInsts.length > 3)) {
+      return res.status(400).json({ error: 'La modalidad de pago fraccionado debe tener entre 2 y 3 tramos.' });
+    }
+
+    const parsedInsts: ValidatedV2InstallmentDraft[] = [];
+    let percentageSum = 0;
+
+    for (let i = 0; i < rawInsts.length; i++) {
+      const inst = rawInsts[i];
+      const label = modeRaw === 'single' ? 'El pago único' : `El tramo ${i + 1}`;
+      if (!isPlainObject(inst)) {
+        return res.status(400).json({ error: `${label} no tiene un formato válido.` });
+      }
+
+      // Porcentaje
+      const rawPct = inst.percentage;
+      if (rawPct === undefined || rawPct === null || typeof rawPct === 'boolean' || String(rawPct).trim() === '') {
+        return res.status(400).json({ error: `${label} debe indicar un porcentaje válido.` });
+      }
+      const parsedPct = typeof rawPct === 'number'
+        ? rawPct
+        : Number(String(rawPct).trim().replace(',', '.'));
+      if (!Number.isFinite(parsedPct) || parsedPct <= 0 || parsedPct > 100) {
+        return res.status(400).json({ error: `${label} debe tener un porcentaje mayor que 0 y menor o igual a 100.` });
+      }
+      const normalizedPct = Math.round(parsedPct * 100) / 100;
+      if (normalizedPct <= 0 || Math.abs(parsedPct - normalizedPct) > 0.0001) {
+        return res.status(400).json({ error: `${label} solo admite hasta 2 decimales en el porcentaje.` });
+      }
+      percentageSum += normalizedPct;
+
+      // Instrumento / forma de pago
+      const methodRaw = typeof inst.method === 'string' ? inst.method.trim() : '';
+      if (!(ALLOWED_V2_INSTRUMENTS as readonly string[]).includes(methodRaw)) {
+        return res.status(400).json({ error: `${label} tiene una forma de pago no válida.` });
+      }
+      const method = methodRaw as typeof ALLOWED_V2_INSTRUMENTS[number];
+
+      // Descripción para "otro"
+      let methodDetail: string | null = null;
+      if (method === 'otro') {
+        if (typeof inst.methodDetail !== 'string' || !inst.methodDetail.trim()) {
+          return res.status(400).json({ error: `${label}: debes especificar la descripción de la forma de pago "Otro".` });
+        }
+        if (/[\u0000-\u001F\u007F]/.test(inst.methodDetail)) {
+          return res.status(400).json({ error: `${label}: la descripción de la forma de pago contiene caracteres no permitidos.` });
+        }
+        const trimmedDetail = inst.methodDetail.trim();
+        if (trimmedDetail.length > 120) {
+          return res.status(400).json({ error: `${label}: la descripción de la forma de pago no puede superar los 120 caracteres.` });
+        }
+        methodDetail = trimmedDetail;
+      }
+
+      // IBAN obligatorio solo para transferencia bancaria
+      let instIban: string | null = null;
+      if (method === 'transferencia_bancaria') {
+        const rawIban = inst.sellerIban;
+        if (typeof rawIban !== 'string' || !rawIban.trim()) {
+          return res.status(400).json({ error: `${label}: debes indicar un IBAN para recibir el pago por transferencia bancaria.` });
+        }
+        if (/[\u0000-\u001F\u007F]/.test(rawIban)) {
+          return res.status(400).json({ error: `${label}: el IBAN introducido contiene caracteres no permitidos.` });
+        }
+        const cleanedIban = normalizeIbanString(rawIban);
+        if (!cleanedIban || cleanedIban.length > 64) {
+          return res.status(400).json({ error: `${label}: el IBAN no puede estar vacío ni superar los 64 caracteres.` });
+        }
+        instIban = cleanedIban;
+      }
+
+      // Momento de pago
+      if (!isPlainObject(inst.timing) || typeof inst.timing.type !== 'string') {
+        return res.status(400).json({ error: `${label}: debes indicar un momento de pago válido.` });
+      }
+      const timingType = inst.timing.type.trim();
+      let timing: ValidatedV2InstallmentDraft['timing'];
+      if (timingType === 'contado') {
+        // Solo conservar el discriminante; descartar cualquier days/dueDate/referenceDate residual
+        timing = { type: 'contado' };
+      } else if (timingType === 'anticipado') {
+        timing = { type: 'anticipado' };
+      } else if (timingType === 'fecha_concreta') {
+        const rawDate = typeof inst.timing.dueDate === 'string' ? inst.timing.dueDate.trim() : '';
+        if (!isValidIsoCalendarDate(rawDate)) {
+          return res.status(400).json({ error: `${label}: la fecha concreta de pago no es válida (usa formato YYYY-MM-DD).` });
+        }
+        timing = { type: 'fecha_concreta', dueDate: rawDate };
+      } else if (timingType === 'plazo_dias') {
+        const rawDays = inst.timing.days;
+        if (rawDays === undefined || rawDays === null || typeof rawDays === 'boolean' || String(rawDays).trim() === '') {
+          return res.status(400).json({ error: `${label}: debes indicar el número de días naturales de plazo.` });
+        }
+        const rawDaysStr = String(rawDays).trim();
+        const parsedDays = typeof rawDays === 'number'
+          ? rawDays
+          : (/^\d+$/.test(rawDaysStr) ? Number(rawDaysStr) : NaN);
+        if (!Number.isFinite(parsedDays) || !Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+          return res.status(400).json({ error: `${label}: el plazo debe ser un número entero de días naturales entre 1 y 3650.` });
+        }
+        timing = { type: 'plazo_dias', days: parsedDays };
+      } else {
+        return res.status(400).json({ error: `${label}: tipo de momento de pago no reconocido.` });
+      }
+
+      // Nota informativa
+      let note: string | null = null;
+      if (method === 'pagare') {
+        note = INFORMATIVE_PROMISSORY_NOTE;
+      } else if (typeof inst.note === 'string' && inst.note.trim()) {
+        if (/[\u0000-\u001F\u007F]/.test(inst.note)) {
+          return res.status(400).json({ error: `${label}: la nota contiene caracteres no permitidos.` });
+        }
+        note = inst.note.trim().slice(0, 300);
+      }
+
+      parsedInsts.push({
+        index: i + 1,
+        percentage: normalizedPct,
+        method,
+        methodDetail,
+        sellerIban: instIban,
+        timing,
+        note
       });
     }
-    if (/[\u0000-\u001F\u007F]/.test(candidateIbanRaw)) {
+
+    if (Math.abs(percentageSum - 100) > 0.001) {
       return res.status(400).json({
-        error: 'El IBAN introducido contiene caracteres no permitidos.'
+        error: `La suma de los porcentajes de pago debe ser exactamente del 100 % (actual: ${percentageSum.toFixed(2)} %).`
       });
     }
-    const normalizedManualIban = normalizeIbanString(candidateIbanRaw);
-    if (!normalizedManualIban || normalizedManualIban.length > 64) {
+
+    if (modeRaw === 'single' && Math.abs(parsedInsts[0].percentage - 100) > 0.001) {
       return res.status(400).json({
-        error: 'El IBAN introducido no puede estar vacío ni superar los 64 caracteres.'
+        error: 'En la modalidad de pago único el porcentaje debe ser del 100 %.'
       });
     }
-    validatedSellerIban = normalizedManualIban;
+
+    validatedV2TermsDraft = {
+      mode: modeRaw,
+      installments: parsedInsts
+    };
+  } else {
+    // Flujo heredado intacto (sin paymentTerms)
+    if (rawPaymentMethod !== undefined && rawPaymentMethod !== null && String(rawPaymentMethod).trim() !== '') {
+      const candidateMethod = String(rawPaymentMethod).trim();
+      if (!(ALLOWED_MANUAL_INVOICE_PAYMENT_METHODS as readonly string[]).includes(candidateMethod)) {
+        return res.status(400).json({
+          error: 'Modalidad de pago no válida. Las opciones permitidas son: Al contado (inmediato), A plazo (transferencia bancaria) o A plazo (pagaré).'
+        });
+      }
+      effectivePaymentMethod = candidateMethod as ManualInvoicePaymentMethod;
+    }
+
+    if (effectivePaymentMethod === 'plazo_transferencia' || effectivePaymentMethod === 'plazo_pagare') {
+      if (
+        rawPaymentTermDays === undefined ||
+        rawPaymentTermDays === null ||
+        typeof rawPaymentTermDays === 'boolean' ||
+        String(rawPaymentTermDays).trim() === ''
+      ) {
+        return res.status(400).json({
+          error: 'El plazo de pago en días naturales es obligatorio para las modalidades a plazo.'
+        });
+      }
+      const rawTermStr = String(rawPaymentTermDays).trim();
+      const parsedTerm = typeof rawPaymentTermDays === 'number'
+        ? rawPaymentTermDays
+        : (/^\d+$/.test(rawTermStr) ? Number(rawTermStr) : NaN);
+      if (!Number.isFinite(parsedTerm) || !Number.isInteger(parsedTerm) || parsedTerm < 1 || parsedTerm > 365) {
+        return res.status(400).json({
+          error: 'El plazo acordado debe ser un número entero positivo de días naturales entre 1 y 365.'
+        });
+      }
+      validatedPaymentTermDays = parsedTerm;
+    }
+
+    const candidateIbanRaw = rawSellerIban !== undefined && rawSellerIban !== null ? rawSellerIban : rawIbanFallback;
+    if (effectivePaymentMethod === 'contado_transferencia' || effectivePaymentMethod === 'plazo_transferencia') {
+      if (typeof candidateIbanRaw !== 'string' || !candidateIbanRaw.trim()) {
+        return res.status(400).json({
+          error: 'Debes indicar un IBAN para recibir el pago por transferencia bancaria.'
+        });
+      }
+      if (/[\u0000-\u001F\u007F]/.test(candidateIbanRaw)) {
+        return res.status(400).json({
+          error: 'El IBAN introducido contiene caracteres no permitidos.'
+        });
+      }
+      const normalizedManualIban = normalizeIbanString(candidateIbanRaw);
+      if (!normalizedManualIban || normalizedManualIban.length > 64) {
+        return res.status(400).json({
+          error: 'El IBAN introducido no puede estar vacío ni superar los 64 caracteres.'
+        });
+      }
+      validatedSellerIban = normalizedManualIban;
+    }
   }
 
   let items: Array<{ title: string; quantity: number; unitPrice: number; subtotal: number }> = [];
   if (Array.isArray(rawItems) && rawItems.length > 0) {
+    if (validatedV2TermsDraft) {
+      for (const i of rawItems) {
+        const q = Number(i?.quantity);
+        const p = Number(i?.unitPrice);
+        if (!Number.isFinite(q) || q <= 0 || !Number.isFinite(p) || p < 0) {
+          return res.status(400).json({ error: 'Todas las líneas de factura deben tener cantidad positiva y precio no negativo válidos.' });
+        }
+      }
+    }
     items = rawItems.map(i => {
       const q = Math.max(1, Number(i.quantity) || 1);
       const p = Math.max(0, Number(i.unitPrice) || 0);
@@ -45214,7 +45436,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         title: String(i.title || 'Concepto comercial').trim(),
         quantity: q,
         unitPrice: p,
-        subtotal: q * p
+        subtotal: Math.round(q * p * 100) / 100
       };
     });
   } else {
@@ -45226,16 +45448,51 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     }];
   }
 
-  const itemsSubtotal = items.reduce((sum, item) => sum + item.subtotal, 0);
+  if (validatedV2TermsDraft) {
+    for (const [label, rawVal] of [
+      ['descuento', rawDiscount],
+      ['transporte', rawTransport],
+      ['seguro', rawInsurance]
+    ] as const) {
+      if (rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== '') {
+        const n = Number(rawVal);
+        if (!Number.isFinite(n) || n < 0) {
+          return res.status(400).json({ error: `El importe de ${label} debe ser un número válido mayor o igual a 0.` });
+        }
+      }
+    }
+  }
+
+  const itemsSubtotal = Math.round(items.reduce((sum, item) => sum + item.subtotal, 0) * 100) / 100;
   const discountAmount = Math.max(0, Number(rawDiscount) || 0);
   const transportCost = Math.max(0, Number(rawTransport) || 0);
   const insuranceFee = Math.max(0, Number(rawInsurance) || 0);
 
   // Insurance is not subject to VAT (exempt). Taxable base only includes goods/services + accessory transport minus discounts.
-  const taxableBase = Math.max(0, itemsSubtotal - discountAmount + transportCost);
+  const taxableBase = Math.max(0, Math.round((itemsSubtotal - discountAmount + transportCost) * 100) / 100);
   const vatRate = 21;
   const vatAmount = Math.round((taxableBase * 0.21) * 100) / 100;
   const totalAmount = Math.round((taxableBase + vatAmount + insuranceFee) * 100) / 100;
+
+  if (!Number.isFinite(totalAmount) || totalAmount < 0) {
+    return res.status(400).json({ error: 'El total de la factura no es válido.' });
+  }
+
+  const normalizedPaymentTermsFingerprint = validatedV2TermsDraft
+    ? {
+        version: 2,
+        mode: validatedV2TermsDraft.mode,
+        installments: validatedV2TermsDraft.installments.map((inst) => ({
+          index: inst.index,
+          percentage: inst.percentage,
+          method: inst.method,
+          methodDetail: inst.methodDetail,
+          sellerIban: inst.sellerIban,
+          timing: inst.timing,
+          note: inst.note
+        }))
+      }
+    : null;
 
   // Idempotency ONLY activates when the client supplies X-Idempotency-Key / idempotencyKey
   // so legitimate repeated manual invoices without a key are never blocked.
@@ -45254,9 +45511,11 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
             transportCost,
             insuranceFee,
             orderId: orderId || null,
-            effectivePaymentMethod,
-            validatedPaymentTermDays,
-            validatedSellerIban
+            paymentTermsVersion: validatedV2TermsDraft ? 2 : 1,
+            paymentTerms: normalizedPaymentTermsFingerprint,
+            effectivePaymentMethod: validatedV2TermsDraft ? null : effectivePaymentMethod,
+            validatedPaymentTermDays: validatedV2TermsDraft ? null : validatedPaymentTermDays,
+            validatedSellerIban: validatedV2TermsDraft ? null : validatedSellerIban
           }),
           'utf8'
         )
@@ -45273,10 +45532,112 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       : sender.name;
 
     const now = new Date();
-    const computedPaymentDueDate: string | null =
+    const emissionIso = existingOrder?.invoicedAt || now.toISOString();
+    const emissionDateObj = new Date(emissionIso);
+    const validEmissionDate = Number.isNaN(emissionDateObj.getTime()) ? now : emissionDateObj;
+    const serverIssuedAt = validEmissionDate.toISOString();
+
+    let finalPaymentTerms: InvoicePaymentTerms | null = null;
+    let finalLegacyPaymentMethod: string = effectivePaymentMethod;
+    let finalLegacyPaymentTermDays: number | null = validatedPaymentTermDays;
+    let finalLegacyPaymentDueDate: string | null =
       validatedPaymentTermDays !== null
-        ? new Date(now.getTime() + validatedPaymentTermDays * 24 * 60 * 60 * 1000).toISOString()
+        ? new Date(validEmissionDate.getTime() + validatedPaymentTermDays * 24 * 60 * 60 * 1000).toISOString()
         : null;
+    let finalLegacySellerIban: string | null = validatedSellerIban;
+
+    if (validatedV2TermsDraft) {
+      const totalCents = Math.round(totalAmount * 100);
+      let allocatedCents = 0;
+
+      const computedInstallments: InvoicePaymentInstallment[] = validatedV2TermsDraft.installments.map((draft, idx, arr) => {
+        const isLast = idx === arr.length - 1;
+        const cents = isLast
+          ? Math.max(0, totalCents - allocatedCents)
+          : Math.round((totalCents * draft.percentage) / 100);
+        allocatedCents += cents;
+        const computedAmount = Number((cents / 100).toFixed(2));
+
+        let computedTiming: InvoicePaymentTiming;
+        if (draft.timing.type === 'contado') {
+          computedTiming = { type: 'contado' };
+        } else if (draft.timing.type === 'anticipado') {
+          computedTiming = { type: 'anticipado' };
+        } else if (draft.timing.type === 'fecha_concreta') {
+          computedTiming = {
+            type: 'fecha_concreta',
+            dueDate: draft.timing.dueDate
+          };
+        } else {
+          const dueIso = new Date(validEmissionDate.getTime() + draft.timing.days * 24 * 60 * 60 * 1000).toISOString();
+          computedTiming = {
+            type: 'plazo_dias',
+            days: draft.timing.days,
+            reference: 'emission_date',
+            referenceDate: serverIssuedAt,
+            dueDate: dueIso
+          };
+        }
+
+        return {
+          index: draft.index,
+          percentage: draft.percentage,
+          amount: computedAmount,
+          method: draft.method,
+          methodDetail: draft.methodDetail,
+          sellerIban: draft.sellerIban,
+          timing: computedTiming,
+          note: draft.note
+        };
+      });
+
+      finalPaymentTerms = {
+        version: 2,
+        mode: validatedV2TermsDraft.mode,
+        daysReferencePolicy: 'natural_days_from_issue_date',
+        issuedAt: serverIssuedAt,
+        installments: computedInstallments
+      };
+
+      if (validatedV2TermsDraft.mode === 'single') {
+        const only = computedInstallments[0];
+        finalLegacySellerIban = only.method === 'transferencia_bancaria' ? (only.sellerIban || null) : null;
+        if (only.timing.type === 'plazo_dias') {
+          finalLegacyPaymentTermDays = only.timing.days;
+          finalLegacyPaymentDueDate = only.timing.dueDate;
+          finalLegacyPaymentMethod =
+            only.method === 'pagare'
+              ? 'plazo_pagare'
+              : only.method === 'transferencia_bancaria'
+                ? 'plazo_transferencia'
+                : only.method;
+        } else if (only.timing.type === 'fecha_concreta') {
+          finalLegacyPaymentTermDays = null;
+          finalLegacyPaymentDueDate = only.timing.dueDate;
+          finalLegacyPaymentMethod =
+            only.method === 'pagare'
+              ? 'plazo_pagare'
+              : only.method === 'transferencia_bancaria'
+                ? 'plazo_transferencia'
+                : only.method;
+        } else {
+          // Pago al contado o anticipado: nunca asignar vencimiento igual a fecha de emisión
+          finalLegacyPaymentTermDays = null;
+          finalLegacyPaymentDueDate = null;
+          finalLegacyPaymentMethod =
+            only.method === 'transferencia_bancaria'
+              ? 'contado_transferencia'
+              : only.method;
+        }
+      } else {
+        // Pago fraccionado: evitar interpretaciones erróneas en campos heredados
+        finalLegacyPaymentMethod = 'fraccionado';
+        finalLegacyPaymentTermDays = null;
+        finalLegacyPaymentDueDate = null;
+        finalLegacySellerIban = null;
+      }
+    }
+
     const year = now.getFullYear();
     const randomNum = Math.floor(1000 + Math.random() * 9000);
     const invoiceNum = `FACT-${year}-${randomNum}`;
@@ -45284,7 +45645,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
     let linkedOrder: any = existingOrder;
     if (linkedOrder) {
       const finalInvoiceNum = linkedOrder.invoiceNumber || invoiceNum;
-      const finalInvoicedAt = linkedOrder.invoicedAt || now.toISOString();
+      const finalInvoicedAt = serverIssuedAt;
 
       linkedOrder.status = 'facturado';
       linkedOrder.invoiceNumber = finalInvoiceNum;
@@ -45308,10 +45669,11 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       linkedOrder.isChatInvoice = true;
       linkedOrder.source = 'chat';
       linkedOrder.announcementId = 'manual_invoice';
-      linkedOrder.paymentMethod = effectivePaymentMethod;
-      linkedOrder.paymentTermDays = validatedPaymentTermDays;
-      linkedOrder.paymentDueDate = computedPaymentDueDate;
-      linkedOrder.sellerIban = validatedSellerIban;
+      linkedOrder.paymentMethod = finalLegacyPaymentMethod;
+      linkedOrder.paymentTermDays = finalLegacyPaymentTermDays;
+      linkedOrder.paymentDueDate = finalLegacyPaymentDueDate;
+      linkedOrder.sellerIban = finalLegacySellerIban;
+      linkedOrder.paymentTerms = finalPaymentTerms;
       linkedOrder.note = concept || 'Factura emitida manualmente por chat de mensajería';
       linkedOrder.items = items.map(i => ({
         announcementId: 'manual_item',
@@ -45324,7 +45686,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       }));
     } else {
       const totalQuantity = items.reduce((acc, i) => acc + i.quantity, 0);
-      const emissionDate = now.toISOString();
+      const emissionDate = serverIssuedAt;
       linkedOrder = {
         id: generateId('ord'),
         studentId: recipientId,
@@ -45366,17 +45728,18 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         requestedAt: emissionDate,
         deliveryAddress: 'Dirección comercial registrada',
         note: concept || 'Factura emitida manualmente por chat de mensajería',
-        paymentMethod: effectivePaymentMethod,
-        paymentTermDays: validatedPaymentTermDays,
-        paymentDueDate: computedPaymentDueDate,
-        sellerIban: validatedSellerIban,
+        paymentMethod: finalLegacyPaymentMethod,
+        paymentTermDays: finalLegacyPaymentTermDays,
+        paymentDueDate: finalLegacyPaymentDueDate,
+        sellerIban: finalLegacySellerIban,
+        paymentTerms: finalPaymentTerms,
         isDirectMessageInvoice: true,
         isChatInvoice: true,
         source: 'chat'
       };
     }
 
-    const finalOrderInvoicedAt = linkedOrder.invoicedAt || now.toISOString();
+    const finalOrderInvoicedAt = linkedOrder.invoicedAt || serverIssuedAt;
     const finalOrderInvoiceNum = linkedOrder.invoiceNumber || invoiceNum;
     const msgContent = `📄 FACTURA EMITIDA: ${finalOrderInvoiceNum} - ${items[0]?.title || 'Productos/Servicios'} (${totalAmount.toFixed(2)} € IVA incl.)`;
 
@@ -45421,10 +45784,11 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         buyerName: recipient.name,
         buyerLevel: recipient.level || 1,
         deliveryAddress: 'Dirección comercial registrada',
-        paymentMethod: effectivePaymentMethod,
-        paymentTermDays: validatedPaymentTermDays,
-        paymentDueDate: computedPaymentDueDate,
-        sellerIban: validatedSellerIban,
+        paymentMethod: finalLegacyPaymentMethod,
+        paymentTermDays: finalLegacyPaymentTermDays,
+        paymentDueDate: finalLegacyPaymentDueDate,
+        sellerIban: finalLegacySellerIban,
+        ...(finalPaymentTerms ? { paymentTerms: finalPaymentTerms } : {}),
         status: 'facturado'
       }
     };

@@ -546,10 +546,11 @@ export interface RawMaterialOrder {
   vatRate?: number;
   vatAmount?: number;
   unitPrice?: number;
-  paymentMethod?: 'contado' | 'pagare' | 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | string;
+  paymentMethod?: 'contado' | 'pagare' | 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | 'fraccionado' | string;
   paymentTermDays?: number | null;
   paymentDueDate?: string | null;
   sellerIban?: string | null;
+  paymentTerms?: InvoicePaymentTerms | null;
   promissoryNoteNumber?: string;
   promissoryDueDate?: string;
   promissoryDaysTerm?: number;
@@ -625,6 +626,55 @@ export interface PromissoryNoteData {
   unpaidFeeTransferId?: string;
 }
 
+export type InvoicePaymentMode = 'single' | 'installments';
+
+export type InvoicePaymentInstrument =
+  | 'transferencia_bancaria'
+  | 'pagare'
+  | 'efectivo'
+  | 'tarjeta'
+  | 'domiciliacion'
+  | 'cheque'
+  | 'otro';
+
+export type InvoicePaymentTiming =
+  | {
+      type: 'contado';
+    }
+  | {
+      type: 'anticipado';
+    }
+  | {
+      type: 'fecha_concreta';
+      dueDate: string;
+    }
+  | {
+      type: 'plazo_dias';
+      days: number;
+      reference: 'emission_date';
+      referenceDate: string;
+      dueDate: string;
+    };
+
+export interface InvoicePaymentInstallment {
+  index: number;
+  percentage: number;
+  amount: number;
+  method: InvoicePaymentInstrument;
+  methodDetail?: string | null;
+  sellerIban?: string | null;
+  timing: InvoicePaymentTiming;
+  note?: string | null;
+}
+
+export interface InvoicePaymentTerms {
+  version: 2;
+  mode: InvoicePaymentMode;
+  daysReferencePolicy: 'natural_days_from_issue_date';
+  issuedAt: string;
+  installments: InvoicePaymentInstallment[];
+}
+
 export interface MarketMessage {
   id: string;
   chatId: string;
@@ -663,10 +713,11 @@ export interface MarketMessage {
     buyerName: string;
     buyerLevel?: number | string;
     deliveryAddress?: string;
-    paymentMethod?: 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | string;
+    paymentMethod?: 'contado_transferencia' | 'plazo_transferencia' | 'plazo_pagare' | 'fraccionado' | string;
     paymentTermDays?: number | null;
     paymentDueDate?: string | null;
     sellerIban?: string | null;
+    paymentTerms?: InvoicePaymentTerms | null;
     status?: 'facturado' | 'cobrado';
   };
   promissoryNoteData?: PromissoryNoteData;
