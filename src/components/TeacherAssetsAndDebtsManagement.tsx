@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
 import { Building2, Wrench, Landmark, Trash2, Edit3, ShieldAlert, CheckCircle2, AlertTriangle, FileText, Search, RefreshCw, X } from 'lucide-react';
@@ -13,97 +13,338 @@ interface TeacherAssetsAndDebtsManagementProps {
   students: User[];
 }
 
+interface CompanyCacheEntry {
+  data: any;
+  fetchedAt: number;
+}
+
+function formatUpdatedTime(ts: number | null): string {
+  if (!ts) return '';
+  return new Date(ts).toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+}
+
+function stripScheduleFromLoan(loan: any): any {
+  if (!loan || typeof loan !== 'object') return loan;
+  const { schedule: _ignored, ...rest } = loan;
+  return { ...rest, schedule: undefined };
+}
+
 export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAssetsAndDebtsManagementProps) {
   const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id || '');
   const [companyData, setCompanyData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<'obligations' | 'acquisitions' | 'machinery' | 'loans'>('obligations');
   const [msg, setMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Edit Modal States
-  const [editingItem, setEditingItem] = useState<{ type: 'acquisition' | 'machinery' | 'loan'; data: any } | null>(null);
+  const [editingItem, setEditingItem] = useState<{ type: 'acquisition' | 'machinery' | 'loan'; data: any; studentId: string } | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editPendingBalance, setEditPendingBalance] = useState('');
   const [isSaving, setIsSaving] = useState(false);
 
-  useEffect(() => {
-    if (selectedStudentId) {
-      fetchCompanyData(selectedStudentId);
-    }
-  }, [selectedStudentId]);
+  // In-memory cache & concurrency guards (no localStorage/sessionStorage)
+  const companyCacheRef = useRef<Map<string, CompanyCacheEntry>>(new Map());
+  const inFlightByStudentRef = useRef<Map<string, Promise<void>>>(new Map());
+  const inFlightForcedByStudentRef = useRef<Map<string, boolean>>(new Map());
+  const latestReqIdByStudentRef = useRef<Map<string, number>>(new Map());
+  const reqSeqRef = useRef(0);
+  const activeStudentIdRef = useRef<string>(selectedStudentId);
+  const isMountedRef = useRef(true);
 
-  const fetchCompanyData = async (studentId: string) => {
-    setLoading(true);
-    try {
-      const res = await authFetch(`/api/company/${studentId}`);
-      const data = await res.json();
-      if (data) {
-        setCompanyData(data);
+  activeStudentIdRef.current = selectedStudentId;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // B5: synchronize initial selection if students arrive asynchronously without overriding manual choice
+  useEffect(() => {
+    if (!students || students.length === 0) return;
+    if (!selectedStudentId) {
+      setSelectedStudentId(students[0].id);
+    }
+  }, [students, selectedStudentId]);
+
+  const updateStudentCache = useCallback((studentId: string, updater: (prev: any) => any) => {
+    const existing = companyCacheRef.current.get(studentId);
+    if (!existing) return;
+    const nextData = updater(existing.data);
+    const updatedAt = Date.now();
+    companyCacheRef.current.set(studentId, { data: nextData, fetchedAt: updatedAt });
+    if (isMountedRef.current && activeStudentIdRef.current === studentId) {
+      setCompanyData(nextData);
+      setLastUpdatedAt(updatedAt);
+    }
+  }, []);
+
+  const fetchCompanyData = useCallback(async (studentId: string, options?: { forceBypassCache?: boolean }) => {
+    if (!studentId) return;
+    const forceBypassCache = Boolean(options?.forceBypassCache);
+
+    if (!forceBypassCache) {
+      const cached = companyCacheRef.current.get(studentId);
+      if (cached) {
+        if (isMountedRef.current && activeStudentIdRef.current === studentId) {
+          setCompanyData(cached.data);
+          setLastUpdatedAt(cached.fetchedAt);
+          setLoadError(null);
+          setLoading(false);
+        }
+        return;
       }
-    } catch (e) {
-      console.error('Error cargando datos de la empresa:', e);
-    } finally {
+    }
+
+    const existingPromise = inFlightByStudentRef.current.get(studentId);
+    const existingForced = Boolean(inFlightForcedByStudentRef.current.get(studentId));
+    if (existingPromise && (!forceBypassCache || existingForced)) {
+      return existingPromise;
+    }
+
+    const reqId = ++reqSeqRef.current;
+    latestReqIdByStudentRef.current.set(studentId, reqId);
+
+    if (isMountedRef.current && activeStudentIdRef.current === studentId) {
+      setLoading(true);
+      setLoadError(null);
+    }
+
+    let promise!: Promise<void>;
+    promise = (async () => {
+      try {
+        const res = await authFetch(
+          `/api/company/${encodeURIComponent(studentId)}`,
+          forceBypassCache ? { headers: { 'x-bypass-cache': 'true' } } : undefined
+        );
+
+        if (res.status === 401) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          throw new Error('Sesión expirada o no autorizada. Inicia sesión de nuevo.');
+        }
+
+        let data: any = null;
+        try {
+          data = await res.json();
+        } catch {
+          throw new Error('Respuesta inválida del servidor al cargar datos de la empresa.');
+        }
+
+        if (!res.ok) {
+          throw new Error(data?.error || `Error HTTP ${res.status} al cargar datos de la empresa.`);
+        }
+
+        if (!data || typeof data !== 'object') {
+          throw new Error('El servidor devolvió datos inválidos para la empresa.');
+        }
+
+        if (latestReqIdByStudentRef.current.get(studentId) === reqId) {
+          const fetchedAt = Date.now();
+          companyCacheRef.current.set(studentId, { data, fetchedAt });
+          if (isMountedRef.current && activeStudentIdRef.current === studentId) {
+            setCompanyData(data);
+            setLastUpdatedAt(fetchedAt);
+            setLoadError(null);
+          }
+        }
+      } catch (e: any) {
+        if (
+          latestReqIdByStudentRef.current.get(studentId) === reqId &&
+          isMountedRef.current &&
+          activeStudentIdRef.current === studentId
+        ) {
+          setLoadError(e?.message || 'Error al cargar los datos de la empresa.');
+        }
+      } finally {
+        if (inFlightByStudentRef.current.get(studentId) === promise) {
+          inFlightByStudentRef.current.delete(studentId);
+          inFlightForcedByStudentRef.current.delete(studentId);
+        }
+        if (
+          isMountedRef.current &&
+          activeStudentIdRef.current === studentId &&
+          latestReqIdByStudentRef.current.get(studentId) === reqId
+        ) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    inFlightByStudentRef.current.set(studentId, promise);
+    inFlightForcedByStudentRef.current.set(studentId, forceBypassCache);
+    return promise;
+  }, []);
+
+  useEffect(() => {
+    if (!selectedStudentId) {
+      setCompanyData(null);
+      setLastUpdatedAt(null);
+      setLoadError(null);
       setLoading(false);
+      return;
+    }
+
+    const cached = companyCacheRef.current.get(selectedStudentId);
+    if (cached) {
+      setCompanyData(cached.data);
+      setLastUpdatedAt(cached.fetchedAt);
+      setLoadError(null);
+      setLoading(false);
+      return;
+    }
+
+    setCompanyData(null);
+    setLastUpdatedAt(null);
+    setLoadError(null);
+    fetchCompanyData(selectedStudentId);
+  }, [selectedStudentId, fetchCompanyData]);
+
+  const parseJsonSafe = async (res: Response): Promise<any> => {
+    try {
+      return await res.json();
+    } catch {
+      return null;
     }
   };
 
   // Delete Handlers
   const handleDeleteObligation = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar esta deuda u obligación de pago?')) return;
+    const targetStudentId = selectedStudentId;
     try {
       const res = await authFetch(`/api/obligations/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setMsg({ type: 'success', text: 'Deuda/Obligación eliminada correctamente.' });
-        fetchCompanyData(selectedStudentId);
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        setMsg({ type: 'error', text: 'Sesión expirada o no autorizada.' });
+        return;
       }
-    } catch (e) {
-      setMsg({ type: 'error', text: 'Error al eliminar la obligación.' });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        setMsg({ type: 'error', text: data?.error || 'Error al eliminar la obligación.' });
+        return;
+      }
+
+      updateStudentCache(targetStudentId, (prev) => ({
+        ...prev,
+        ...(Array.isArray(prev?.obligations)
+          ? { obligations: prev.obligations.filter((o: any) => o.id !== id) }
+          : {}),
+        ...(Array.isArray(prev?.paymentObligations)
+          ? { paymentObligations: prev.paymentObligations.filter((o: any) => o.id !== id) }
+          : {}),
+        ...(Array.isArray(prev?.rentalInvoices)
+          ? { rentalInvoices: prev.rentalInvoices.filter((inv: any) => inv.obligationId !== id) }
+          : {})
+      }));
+      if (isMountedRef.current) {
+        setMsg({ type: 'success', text: 'Deuda/Obligación eliminada correctamente.' });
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setMsg({ type: 'error', text: 'Error de red al eliminar la obligación.' });
+      }
     }
   };
 
   const handleDeleteAcquisition = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este inmueble/alquiler del historial del alumno?')) return;
+    const targetStudentId = selectedStudentId;
     try {
       const res = await authFetch(`/api/acquisitions/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setMsg({ type: 'success', text: 'Inmueble eliminado correctamente.' });
-        fetchCompanyData(selectedStudentId);
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        setMsg({ type: 'error', text: 'Sesión expirada o no autorizada.' });
+        return;
       }
-    } catch (e) {
-      setMsg({ type: 'error', text: 'Error al eliminar el inmueble.' });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        setMsg({ type: 'error', text: data?.error || 'Error al eliminar el inmueble.' });
+        return;
+      }
+
+      if (isMountedRef.current) {
+        setMsg({ type: 'success', text: 'Inmueble eliminado correctamente.' });
+      }
+      // Deleting an acquisition cascades to obligations, rentalInvoices, naveFloorPlans and summary.
+      await fetchCompanyData(targetStudentId, { forceBypassCache: true });
+    } catch {
+      if (isMountedRef.current) {
+        setMsg({ type: 'error', text: 'Error de red al eliminar el inmueble.' });
+      }
     }
   };
 
   const handleDeleteMachinery = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este lote de maquinaria?')) return;
+    const targetStudentId = selectedStudentId;
     try {
       const res = await authFetch(`/api/machinery/acquisitions/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setMsg({ type: 'success', text: 'Maquinaria eliminada correctamente.' });
-        fetchCompanyData(selectedStudentId);
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        setMsg({ type: 'error', text: 'Sesión expirada o no autorizada.' });
+        return;
       }
-    } catch (e) {
-      setMsg({ type: 'error', text: 'Error al eliminar la maquinaria.' });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        setMsg({ type: 'error', text: data?.error || 'Error al eliminar la maquinaria.' });
+        return;
+      }
+
+      if (isMountedRef.current) {
+        setMsg({ type: 'success', text: 'Maquinaria eliminada correctamente.' });
+      }
+      // Deleting machinery unassigns hiredEmployees and updates summary on the backend.
+      await fetchCompanyData(targetStudentId, { forceBypassCache: true });
+    } catch {
+      if (isMountedRef.current) {
+        setMsg({ type: 'error', text: 'Error de red al eliminar la maquinaria.' });
+      }
     }
   };
 
   const handleDeleteLoan = async (id: string) => {
     if (!confirm('¿Seguro que deseas eliminar este préstamo bancario?')) return;
+    const targetStudentId = selectedStudentId;
     try {
       const res = await authFetch(`/api/loans/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        setMsg({ type: 'success', text: 'Préstamo eliminado correctamente.' });
-        fetchCompanyData(selectedStudentId);
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        setMsg({ type: 'error', text: 'Sesión expirada o no autorizada.' });
+        return;
       }
-    } catch (e) {
-      setMsg({ type: 'error', text: 'Error al eliminar el préstamo.' });
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        setMsg({ type: 'error', text: data?.error || 'Error al eliminar el préstamo.' });
+        return;
+      }
+
+      updateStudentCache(targetStudentId, (prev) => ({
+        ...prev,
+        ...(Array.isArray(prev?.loans)
+          ? { loans: prev.loans.filter((l: any) => l.id !== id) }
+          : {})
+      }));
+      if (isMountedRef.current) {
+        setMsg({ type: 'success', text: 'Préstamo eliminado correctamente.' });
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setMsg({ type: 'error', text: 'Error de red al eliminar el préstamo.' });
+      }
     }
   };
 
   // Open Edit Modal
   const handleOpenEdit = (type: 'acquisition' | 'machinery' | 'loan', data: any) => {
-    setEditingItem({ type, data });
+    setEditingItem({ type, data, studentId: selectedStudentId });
     if (type === 'acquisition') {
       setEditTitle(data.propertyTitle || '');
       setEditPrice(String(data.basePrice || data.totalPrice || 0));
@@ -122,8 +363,9 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
   // Save Edit
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingItem) return;
+    if (!editingItem || isSaving) return;
     setIsSaving(true);
+    const targetStudentId = editingItem.studentId || selectedStudentId;
 
     try {
       let endpoint = '';
@@ -156,24 +398,78 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
         body: JSON.stringify(bodyData)
       });
 
-      if (res.ok) {
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        setMsg({ type: 'error', text: 'Sesión expirada o no autorizada.' });
+        return;
+      }
+
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        setMsg({ type: 'error', text: data?.error || 'Error al actualizar.' });
+        return;
+      }
+
+      if (editingItem.type === 'acquisition') {
+        if (data?.acquisition && data.acquisition.id) {
+          updateStudentCache(targetStudentId, (prev) => ({
+            ...prev,
+            acquisitions: Array.isArray(prev?.acquisitions)
+              ? prev.acquisitions.map((a: any) =>
+                  a.id === data.acquisition.id ? { ...a, ...data.acquisition } : a
+                )
+              : prev?.acquisitions
+          }));
+        } else {
+          await fetchCompanyData(targetStudentId, { forceBypassCache: true });
+        }
+      } else if (editingItem.type === 'machinery') {
+        if (data?.machinery && data.machinery.id) {
+          updateStudentCache(targetStudentId, (prev) => ({
+            ...prev,
+            machineryAcquisitions: Array.isArray(prev?.machineryAcquisitions)
+              ? prev.machineryAcquisitions.map((m: any) =>
+                  m.id === data.machinery.id ? { ...m, ...data.machinery } : m
+                )
+              : prev?.machineryAcquisitions
+          }));
+        } else {
+          await fetchCompanyData(targetStudentId, { forceBypassCache: true });
+        }
+      } else if (editingItem.type === 'loan') {
+        if (data?.loan && data.loan.id) {
+          const updatedLoan = stripScheduleFromLoan(data.loan);
+          updateStudentCache(targetStudentId, (prev) => ({
+            ...prev,
+            loans: Array.isArray(prev?.loans)
+              ? prev.loans.map((l: any) =>
+                  l.id === updatedLoan.id ? updatedLoan : l
+                )
+              : prev?.loans
+          }));
+        } else {
+          await fetchCompanyData(targetStudentId, { forceBypassCache: true });
+        }
+      }
+
+      if (isMountedRef.current) {
         setMsg({ type: 'success', text: 'Registro actualizado correctamente.' });
         setEditingItem(null);
-        fetchCompanyData(selectedStudentId);
-      } else {
-        const errJson = await res.json();
-        setMsg({ type: 'error', text: errJson.error || 'Error al actualizar.' });
       }
-    } catch (e) {
-      setMsg({ type: 'error', text: 'Error de red al actualizar.' });
+    } catch {
+      if (isMountedRef.current) {
+        setMsg({ type: 'error', text: 'Error de red al actualizar.' });
+      }
     } finally {
-      setIsSaving(false);
+      if (isMountedRef.current) {
+        setIsSaving(false);
+      }
     }
   };
 
   const selectedStudent = students.find(s => s.id === selectedStudentId);
 
-  const obligationsList = companyData?.paymentObligations || [];
+  const obligationsList = companyData?.obligations || companyData?.paymentObligations || [];
   const acquisitionsList = companyData?.acquisitions || [];
   const machineryList = companyData?.machineryAcquisitions || [];
   const loansList = companyData?.loans || [];
@@ -188,11 +484,14 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
             <p className="text-xs text-slate-500">Edita o elimina los elementos del balance contable de cada alumno (inmuebles, maquinaria, deudas y préstamos).</p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <label className="text-xs font-bold text-slate-700">Seleccionar alumno:</label>
             <select
               value={selectedStudentId}
-              onChange={e => setSelectedStudentId(e.target.value)}
+              onChange={e => {
+                setMsg(null);
+                setSelectedStudentId(e.target.value);
+              }}
               className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500"
             >
               {students.map(s => (
@@ -201,12 +500,44 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={() => fetchCompanyData(selectedStudentId, { forceBypassCache: true })}
+              disabled={loading || !selectedStudentId}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>{loading ? 'Actualizando...' : 'Actualizar empresa'}</span>
+            </button>
+            {lastUpdatedAt && (
+              <span className="text-[11px] text-slate-400 font-medium">
+                Actualizado a las {formatUpdatedTime(lastUpdatedAt)}
+              </span>
+            )}
           </div>
         </div>
 
+        {/* Load Error Banner */}
+        {loadError && (
+          <div className="mb-3 p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs font-medium text-rose-900 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchCompanyData(selectedStudentId, { forceBypassCache: true })}
+              disabled={loading || !selectedStudentId}
+              className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs transition disabled:opacity-50 cursor-pointer"
+            >
+              Reintentar
+            </button>
+          </div>
+        )}
+
         {/* Message Banner */}
         {msg && (
-          <div className={`p-3 rounded-xl border text-xs font-medium flex items-center justify-between ${
+          <div className={`mb-3 p-3 rounded-xl border text-xs font-medium flex items-center justify-between ${
             msg.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-red-50 border-red-200 text-red-900'
           }`}>
             <span>{msg.text}</span>
@@ -259,8 +590,19 @@ export default function TeacherAssetsAndDebtsManagement({ students }: TeacherAss
       </div>
 
       {/* Main Content Area */}
-      {loading ? (
+      {loading && !companyData ? (
         <div className="py-12 text-center text-xs text-slate-400 font-semibold">Cargando registros contables del alumno...</div>
+      ) : loadError && !companyData ? (
+        <div className="bg-white rounded-2xl border border-rose-100 p-12 text-center text-xs text-rose-600 space-y-3 shadow-xs">
+          <p className="font-semibold">No se pudieron cargar los registros contables de la empresa.</p>
+          <button
+            type="button"
+            onClick={() => fetchCompanyData(selectedStudentId, { forceBypassCache: true })}
+            className="px-4 py-1.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs transition cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
       ) : (
         <div className="bg-white rounded-2xl border border-slate-100 p-6 shadow-xs">
           

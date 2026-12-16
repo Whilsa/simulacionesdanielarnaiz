@@ -3,19 +3,35 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
-  Landmark, Shield, CheckCircle2, Clock, AlertCircle, Calculator, 
-  FileText, Search, Filter, Edit3, X, Check, ArrowRight
+  Landmark, Shield, CheckCircle2, Clock, AlertCircle, AlertTriangle, Calculator, 
+  FileText, Search, Filter, Edit3, X, Check, ArrowRight, RefreshCw
 } from 'lucide-react';
 import { BankLoan } from '../types.js';
 import LoanAmortizationTable from './LoanAmortizationTable.js';
 import { formatNumber } from '../lib/formatters.js';
 import { authFetch } from '../lib/authHeaders.js';
 
+function stripLoanScheduleClient(loan: BankLoan): BankLoan {
+  const { schedule: _ignored, ...rest } = loan as BankLoan & { schedule?: unknown };
+  return { ...rest, schedule: undefined } as BankLoan;
+}
+
+function formatUpdatedTime(ts: number | null): string {
+  if (!ts) return '';
+  return new Date(ts).toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+}
+
 export default function TeacherLoanManagement() {
   const [loans, setLoans] = useState<BankLoan[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [selectedTab, setSelectedTab] = useState<'pending' | 'active' | 'offered' | 'all'>('pending');
   const [searchQuery, setSearchQuery] = useState('');
   
@@ -31,26 +47,73 @@ export default function TeacherLoanManagement() {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  useEffect(() => {
-    fetchLoans();
-  }, []);
+  const isMountedRef = useRef(true);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
+  const loadSeqRef = useRef(0);
 
-  const fetchLoans = async () => {
-    setLoading(true);
-    try {
-      const res = await authFetch('/api/loans');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.loans) {
-          setLoans(data.loans);
+  const fetchLoans = useCallback(async () => {
+    if (inFlightPromiseRef.current) {
+      return inFlightPromiseRef.current;
+    }
+
+    const seq = ++loadSeqRef.current;
+    if (isMountedRef.current) {
+      setLoading(true);
+      setLoadError(null);
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await authFetch('/api/loans');
+
+        if (res.status === 401) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          throw new Error('Sesión expirada o no autorizada. Inicia sesión de nuevo.');
+        }
+
+        let data: any = null;
+        try {
+          data = await res.json();
+        } catch {
+          throw new Error('Respuesta inválida del servidor al cargar préstamos.');
+        }
+
+        if (!res.ok) {
+          throw new Error(data?.error || `Error HTTP ${res.status} al cargar préstamos.`);
+        }
+
+        if (!data || !data.success || !Array.isArray(data.loans)) {
+          throw new Error('El servidor devolvió un formato inesperado de préstamos.');
+        }
+
+        if (isMountedRef.current && seq === loadSeqRef.current) {
+          setLoans(data.loans.map((l: BankLoan) => stripLoanScheduleClient(l)));
+          setLastUpdatedAt(Date.now());
+          setLoadError(null);
+        }
+      } catch (e: any) {
+        if (isMountedRef.current && seq === loadSeqRef.current) {
+          setLoadError(e?.message || 'Error al cargar los préstamos.');
+        }
+      } finally {
+        inFlightPromiseRef.current = null;
+        if (isMountedRef.current && seq === loadSeqRef.current) {
+          setLoading(false);
         }
       }
-    } catch (e) {
-      console.error('Error fetching teacher loans:', e);
-    } finally {
-      setLoading(false);
-    }
-  };
+    })();
+
+    inFlightPromiseRef.current = promise;
+    return promise;
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    fetchLoans();
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, [fetchLoans]);
 
   const handleOpenReview = (loan: BankLoan) => {
     setReviewLoan(loan);
@@ -63,7 +126,7 @@ export default function TeacherLoanManagement() {
   };
 
   const handleReviewSubmit = async (action: 'approve' | 'deny') => {
-    if (!reviewLoan) return;
+    if (!reviewLoan || submitting) return;
     setSubmitting(true);
     setMsg('');
     setErr('');
@@ -82,16 +145,45 @@ export default function TeacherLoanManagement() {
         })
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error al guardar la revisión del préstamo.');
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+        throw new Error('Sesión expirada o no autorizada. Inicia sesión de nuevo.');
+      }
 
-      setMsg(data.message);
-      setReviewLoan(null);
-      fetchLoans();
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error('Respuesta inválida del servidor al guardar la revisión.');
+      }
+
+      if (!res.ok) {
+        throw new Error(data?.error || 'Error al guardar la revisión del préstamo.');
+      }
+
+      if (data?.loan && data.loan.id) {
+        const updatedLoan = stripLoanScheduleClient(data.loan as BankLoan);
+        if (isMountedRef.current) {
+          setLoans(prev => prev.map(l => (l.id === updatedLoan.id ? updatedLoan : l)));
+          setSelectedLoanForTable(prev => (prev && prev.id === updatedLoan.id ? updatedLoan : prev));
+          setLastUpdatedAt(Date.now());
+          setMsg(data.message || 'Revisión del préstamo guardada correctamente.');
+          setReviewLoan(null);
+        }
+      } else {
+        if (isMountedRef.current) {
+          setReviewLoan(null);
+          setErr('La revisión se procesó, pero la respuesta no incluyó el préstamo actualizado. Pulsa «Actualizar préstamos» para verificar su estado.');
+        }
+      }
     } catch (e: any) {
-      setErr(e.message || 'Error al procesar la revisión.');
+      if (isMountedRef.current) {
+        setErr(e?.message || 'Error al procesar la revisión.');
+      }
     } finally {
-      setSubmitting(false);
+      if (isMountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -126,15 +218,46 @@ export default function TeacherLoanManagement() {
             </div>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="bg-amber-50 text-amber-900 border border-amber-200 px-3 py-1 rounded-full text-xs font-bold">
               {pendingCount} pendientes de profesor
             </span>
             <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-3 py-1 rounded-full text-xs font-bold">
               {activeCount} concedidos activos
             </span>
+            <button
+              type="button"
+              onClick={() => fetchLoans()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>{loading ? 'Actualizando...' : 'Actualizar préstamos'}</span>
+            </button>
+            {lastUpdatedAt && (
+              <span className="text-[11px] text-slate-400 font-medium">
+                Actualizado a las {formatUpdatedTime(lastUpdatedAt)}
+              </span>
+            )}
           </div>
         </div>
+
+        {loadError && (
+          <div className="mb-4 bg-rose-50 border-l-4 border-rose-500 p-3 rounded-r-lg text-xs font-semibold text-rose-700 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchLoans()}
+              disabled={loading}
+              className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs transition disabled:opacity-50 cursor-pointer"
+            >
+              Reintentar
+            </button>
+          </div>
+        )}
 
         {msg && (
           <div className="mb-4 bg-emerald-50 border-l-4 border-emerald-500 p-3 rounded-r-lg text-xs font-semibold text-emerald-700 flex items-center justify-between">
@@ -201,8 +324,19 @@ export default function TeacherLoanManagement() {
       </div>
 
       {/* Loans Grid / Table */}
-      {loading ? (
+      {loading && loans.length === 0 ? (
         <div className="py-12 text-center text-slate-400 text-xs">Cargando préstamos...</div>
+      ) : loadError && loans.length === 0 ? (
+        <div className="bg-white border border-rose-100 rounded-2xl p-12 text-center text-rose-600 text-xs space-y-3">
+          <p className="font-semibold">No se pudieron cargar las solicitudes de préstamo.</p>
+          <button
+            type="button"
+            onClick={() => fetchLoans()}
+            className="px-4 py-1.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs transition cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
       ) : filteredLoans.length === 0 ? (
         <div className="bg-white border border-slate-100 rounded-2xl p-12 text-center text-slate-500 text-xs">
           No hay solicitudes de préstamo que coincidan con el filtro seleccionado.
@@ -403,12 +537,18 @@ export default function TeacherLoanManagement() {
                 />
               </div>
 
+              {err && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 p-2.5 rounded-xl text-xs font-semibold">
+                  {err}
+                </div>
+              )}
+
               <div className="flex justify-end space-x-3 pt-3 border-t border-slate-100">
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => handleReviewSubmit('deny')}
-                  className="px-4 py-2 bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold rounded-xl transition cursor-pointer"
+                  className="px-4 py-2 bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold rounded-xl transition cursor-pointer disabled:opacity-50"
                 >
                   Denegar préstamo
                 </button>
@@ -416,7 +556,7 @@ export default function TeacherLoanManagement() {
                   type="button"
                   disabled={submitting}
                   onClick={() => handleReviewSubmit('approve')}
-                  className="px-5 py-2 bg-amber-800 hover:bg-amber-900 text-white font-bold rounded-xl transition cursor-pointer flex items-center space-x-1"
+                  className="px-5 py-2 bg-amber-800 hover:bg-amber-900 text-white font-bold rounded-xl transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
                 >
                   <span>Aprobar y enviar oferta</span>
                   <ArrowRight className="w-4 h-4" />

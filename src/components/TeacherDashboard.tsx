@@ -112,19 +112,14 @@ const TEACHER_PRODUCT_PRESETS = {
   }
 };
 
-type TeacherSyncResource = 'users' | 'transfers' | 'logs' | 'supabaseStatus' | 'rmAnnouncements' | 'rmOrders';
-
-const TEACHER_POLL_TICK_MS = 5000;
-const TEACHER_RESOURCE_INTERVALS_MS = {
-  users: 30000,
-  transfersActive: 15000,
-  transfersBackground: 30000,
-  rmOrdersActive: 15000,
-  rmOrdersBackground: 30000,
-  rmAnnouncements: 30000,
-  logs: 45000,
-  supabaseStatus: 90000,
-} as const;
+type TeacherSyncResource =
+  | 'users'
+  | 'transfers'
+  | 'logs'
+  | 'supabaseStatus'
+  | 'rmAnnouncements'
+  | 'rmOrders'
+  | 'teacherAccount';
 
 const ALL_TEACHER_SYNC_RESOURCES: TeacherSyncResource[] = [
   'users',
@@ -133,26 +128,75 @@ const ALL_TEACHER_SYNC_RESOURCES: TeacherSyncResource[] = [
   'rmAnnouncements',
   'logs',
   'supabaseStatus',
+  'teacherAccount',
 ];
 
-function getTeacherResourceIntervalMs(resource: TeacherSyncResource, tab: TeacherDashboardTab): number | null {
-  switch (resource) {
-    case 'users':
-      return TEACHER_RESOURCE_INTERVALS_MS.users;
+const TEACHER_RESOURCE_LABELS: Record<TeacherSyncResource, string> = {
+  users: 'las cuentas de alumnos',
+  transfers: 'las transferencias',
+  logs: 'los registros de auditoría',
+  supabaseStatus: 'el estado de Supabase',
+  rmAnnouncements: 'los anuncios de materias primas',
+  rmOrders: 'los pedidos de materias primas',
+  teacherAccount: 'la cuenta bancaria del profesor',
+};
+
+function createResourceBooleanMap(initialValue: boolean): Record<TeacherSyncResource, boolean> {
+  return {
+    users: initialValue,
+    transfers: initialValue,
+    logs: initialValue,
+    supabaseStatus: initialValue,
+    rmAnnouncements: initialValue,
+    rmOrders: initialValue,
+    teacherAccount: initialValue,
+  };
+}
+
+function createResourceNumberMap(initialValue: number): Record<TeacherSyncResource, number> {
+  return {
+    users: initialValue,
+    transfers: initialValue,
+    logs: initialValue,
+    supabaseStatus: initialValue,
+    rmAnnouncements: initialValue,
+    rmOrders: initialValue,
+    teacherAccount: initialValue,
+  };
+}
+
+function createResourceErrorMap(): Record<TeacherSyncResource, string | null> {
+  return {
+    users: null,
+    transfers: null,
+    logs: null,
+    supabaseStatus: null,
+    rmAnnouncements: null,
+    rmOrders: null,
+    teacherAccount: null,
+  };
+}
+
+function getTabRequiredResources(tab: TeacherDashboardTab): TeacherSyncResource[] {
+  switch (tab) {
+    case 'students':
+    case 'assets':
+      return ['users'];
     case 'transfers':
-      return tab === 'transfers'
-        ? TEACHER_RESOURCE_INTERVALS_MS.transfersActive
-        : TEACHER_RESOURCE_INTERVALS_MS.transfersBackground;
-    case 'rmOrders':
-      return tab === 'raw_materials'
-        ? TEACHER_RESOURCE_INTERVALS_MS.rmOrdersActive
-        : TEACHER_RESOURCE_INTERVALS_MS.rmOrdersBackground;
-    case 'rmAnnouncements':
-      return tab === 'raw_materials' ? TEACHER_RESOURCE_INTERVALS_MS.rmAnnouncements : null;
+      return ['transfers'];
+    case 'raw_materials':
+      return ['rmOrders', 'rmAnnouncements', 'users'];
     case 'logs':
-      return tab === 'logs' ? TEACHER_RESOURCE_INTERVALS_MS.logs : null;
-    case 'supabaseStatus':
-      return tab === 'reset' ? TEACHER_RESOURCE_INTERVALS_MS.supabaseStatus : null;
+      return ['logs'];
+    case 'reset':
+      return ['supabaseStatus'];
+    case 'teacher_account':
+      return ['teacherAccount'];
+    case 'loans':
+    case 'verification':
+    case 'screwdriver_listings':
+    case 'popups':
+      return [];
   }
 }
 
@@ -289,9 +333,22 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   const [teacherIbanCopied, setTeacherIbanCopied] = useState(false);
   const [teacherIbanError, setTeacherIbanError] = useState('');
   const [teacherIbanSuccess, setTeacherIbanSuccess] = useState('');
-  const [isLoadingTeacherAccount, setIsLoadingTeacherAccount] = useState(false);
   const [isGeneratingTeacherIban, setIsGeneratingTeacherIban] = useState(false);
   const [isSavingTeacherIban, setIsSavingTeacherIban] = useState(false);
+
+  const [loadedResources, setLoadedResources] = useState<Record<TeacherSyncResource, boolean>>(() =>
+    createResourceBooleanMap(false)
+  );
+  const [loadingByResource, setLoadingByResource] = useState<Record<TeacherSyncResource, boolean>>(() =>
+    createResourceBooleanMap(false)
+  );
+  const [errorByResource, setErrorByResource] = useState<Record<TeacherSyncResource, string | null>>(() =>
+    createResourceErrorMap()
+  );
+  const [lastUpdatedByResource, setLastUpdatedByResource] = useState<Record<TeacherSyncResource, number>>(() =>
+    createResourceNumberMap(0)
+  );
+  const isLoadingTeacherAccount = loadingByResource.teacherAccount;
 
   const activeTabRef = useRef<TeacherDashboardTab>(activeTab);
   activeTabRef.current = activeTab;
@@ -300,19 +357,14 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   currentUserRef.current = currentUser;
 
   const isMountedRef = useRef(true);
-  const isCycleRunningRef = useRef(false);
-  const pendingRecheckRef = useRef(false);
-  const pendingMutationRefreshRef = useRef(false);
   const cacheEpochRef = useRef(0);
-  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastFetchedAtRef = useRef<Record<TeacherSyncResource, number>>({
-    users: 0,
-    transfers: 0,
-    logs: 0,
-    supabaseStatus: 0,
-    rmAnnouncements: 0,
-    rmOrders: 0,
-  });
+  const requestSeqRef = useRef(0);
+  const loadedResourcesRef = useRef<Set<TeacherSyncResource>>(new Set());
+  const staleResourcesRef = useRef<Set<TeacherSyncResource>>(new Set());
+  const inFlightPromisesRef = useRef<Partial<Record<TeacherSyncResource, Promise<void>>>>({});
+  const pendingFollowUpRef = useRef<Partial<Record<TeacherSyncResource, { syncTeacherIbanInput?: boolean }>>>({});
+  const activeRequestIdRef = useRef<Record<TeacherSyncResource, number>>(createResourceNumberMap(0));
+  const resourceEpochRef = useRef<Record<TeacherSyncResource, number>>(createResourceNumberMap(0));
 
   const getTeacherAuthHeaders = (includeJson = false): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -341,7 +393,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       const data = await res.json();
       if (res.ok && data.success) {
         setSupabaseMsg(data.message || 'Conectado a Supabase correctamente.');
-        fetchData();
+        await invalidateAllAndRefreshAfterReset();
       } else {
         setSupabaseErr(data.error || 'Error al conectar con Supabase.');
       }
@@ -364,7 +416,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       const data = await res.json();
       if (res.ok && data.success) {
         setSupabaseMsg(data.message || 'Sincronización completada.');
-        fetchData();
+        await invalidateAllAndRefreshAfterReset();
       } else {
         setSupabaseErr(data.error || 'Error en la sincronización.');
       }
@@ -387,7 +439,10 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       const data = await res.json();
       if (res.ok && data.success) {
         setSupabaseMsg(data.message || 'Conciliación completada.');
-        fetchData();
+        const hadUsersLoaded = loadedResourcesRef.current.has('users');
+        invalidateResources(['users', 'transfers', 'teacherAccount', 'logs', 'supabaseStatus'], { clearData: true });
+        const targets: TeacherSyncResource[] = hadUsersLoaded ? ['supabaseStatus', 'users'] : ['supabaseStatus'];
+        await loadResources(targets, { force: true, queueIfInFlight: true });
       } else {
         setSupabaseErr(data.error || 'Error en la conciliación.');
       }
@@ -398,11 +453,119 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     }
   };
 
-  const fetchSingleResource = async (
+  const clearResourceData = (resource: TeacherSyncResource) => {
+    switch (resource) {
+      case 'users':
+        setUsers([]);
+        break;
+      case 'transfers':
+        setTransfers([]);
+        break;
+      case 'logs':
+        setLogs([]);
+        break;
+      case 'supabaseStatus':
+        setSupabaseStatus(null);
+        break;
+      case 'rmAnnouncements':
+        setRmAnnouncements([]);
+        break;
+      case 'rmOrders':
+        setRmOrders([]);
+        break;
+      case 'teacherAccount': {
+        const fallbackAcc = {
+          id: 'profesor-1',
+          name: currentUserRef.current?.name || 'Profesor de Contabilidad',
+          balance: Number(currentUserRef.current?.balance || 0),
+          accountNumber: currentUserRef.current?.accountNumber || PLACEHOLDER_TEACHER_IBAN
+        };
+        setTeacherAccount(fallbackAcc);
+        setTeacherMovements([]);
+        break;
+      }
+    }
+  };
+
+  const markResourcesStale = (resources: TeacherSyncResource[]) => {
+    resources.forEach((resource) => {
+      if (loadedResourcesRef.current.has(resource)) {
+        staleResourcesRef.current.add(resource);
+      }
+    });
+  };
+
+  const invalidateResources = (
+    resources: TeacherSyncResource[],
+    options: { clearData?: boolean } = {}
+  ) => {
+    const { clearData = false } = options;
+    const unique = Array.from(new Set(resources));
+    unique.forEach((resource) => {
+      resourceEpochRef.current[resource] += 1;
+      activeRequestIdRef.current[resource] = ++requestSeqRef.current;
+      delete inFlightPromisesRef.current[resource];
+      delete pendingFollowUpRef.current[resource];
+      loadedResourcesRef.current.delete(resource);
+      staleResourcesRef.current.add(resource);
+      if (clearData) {
+        clearResourceData(resource);
+      }
+    });
+    if (isMountedRef.current) {
+      setLoadedResources((prev) => {
+        const next = { ...prev };
+        unique.forEach((r) => {
+          next[r] = false;
+        });
+        return next;
+      });
+      setLoadingByResource((prev) => {
+        const next = { ...prev };
+        unique.forEach((r) => {
+          next[r] = false;
+        });
+        return next;
+      });
+      setErrorByResource((prev) => {
+        const next = { ...prev };
+        unique.forEach((r) => {
+          next[r] = null;
+        });
+        return next;
+      });
+      if (clearData) {
+        setLastUpdatedByResource((prev) => {
+          const next = { ...prev };
+          unique.forEach((r) => {
+            next[r] = 0;
+          });
+          return next;
+        });
+      }
+    }
+  };
+
+  const sortTransfersByDateDesc = (items: Transfer[]): Transfer[] => {
+    return [...items].sort((a: Transfer, b: Transfer) => {
+      const timeA = new Date(a.timestamp || (a as any).fecha || (a as any).date || 0).getTime();
+      const timeB = new Date(b.timestamp || (b as any).fecha || (b as any).date || 0).getTime();
+      if (timeA !== timeB) {
+        return timeB - timeA;
+      }
+      return String(b.id || '').localeCompare(String(a.id || ''));
+    });
+  };
+
+  const fetchSingleResource = (
     resource: TeacherSyncResource,
-    authHeaders: Record<string, string>,
-    startEpoch: number
-  ): Promise<boolean> => {
+    options: { syncTeacherIbanInput?: boolean } = {}
+  ): Promise<void> => {
+    const existingPromise = inFlightPromisesRef.current[resource];
+    if (existingPromise) {
+      return existingPromise;
+    }
+
     const endpointMap: Record<TeacherSyncResource, string> = {
       users: '/api/users?role=teacher',
       transfers: '/api/transfers?role=teacher',
@@ -410,260 +573,228 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       supabaseStatus: '/api/supabase-status',
       rmAnnouncements: '/api/raw-materials/announcements',
       rmOrders: '/api/raw-materials/orders?studentId=profesor-1',
+      teacherAccount: '/api/accounts/profesor-1',
     };
 
-    try {
-      const res = await fetch(endpointMap[resource], { headers: authHeaders });
-      if (!isMountedRef.current) return false;
-
-      if (res.status === 401) {
-        return true;
-      }
-
-      if (!res.ok) {
-        return false;
-      }
-
-      const isJson = res.headers.get('content-type')?.includes('application/json');
-      if (
-        (resource === 'users' || resource === 'transfers' || resource === 'logs') &&
-        !isJson
-      ) {
-        return false;
-      }
-
-      const data = await res.json();
-      if (!isMountedRef.current || cacheEpochRef.current !== startEpoch) {
-        return false;
-      }
-
-      switch (resource) {
-        case 'users':
-          setUsers(data.users || []);
-          break;
-        case 'transfers': {
-          const sortedTransfers = (data.transfers || []).sort((a: Transfer, b: Transfer) => {
-            const timeA = new Date(a.timestamp || (a as any).fecha || (a as any).date || 0).getTime();
-            const timeB = new Date(b.timestamp || (b as any).fecha || (b as any).date || 0).getTime();
-            if (timeA !== timeB) {
-              return timeB - timeA;
-            }
-            return String(b.id || '').localeCompare(String(a.id || ''));
-          });
-          setTransfers(sortedTransfers);
-          break;
-        }
-        case 'logs':
-          setLogs(data.logs || []);
-          break;
-        case 'supabaseStatus':
-          setSupabaseStatus(data);
-          if (data.dbUrlMasked) {
-            setSupabaseUrlInput((prev) => prev || data.dbUrlMasked);
-          }
-          break;
-        case 'rmAnnouncements':
-          if (data.announcements) setRmAnnouncements(data.announcements);
-          break;
-        case 'rmOrders':
-          if (data.orders) setRmOrders(data.orders);
-          break;
-      }
-
-      return false;
-    } catch (err) {
-      console.error(`Error fetching dashboard resource (${resource}):`, err);
-      return false;
-    } finally {
-      if (isMountedRef.current && cacheEpochRef.current === startEpoch) {
-        lastFetchedAtRef.current[resource] = Date.now();
-      }
-    }
-  };
-
-  const runSyncCycle = async (options: { force?: boolean; allowWhenHidden?: boolean } = {}) => {
-    const { force = false, allowWhenHidden = false } = options;
-    if (!isMountedRef.current) return;
-    if (!allowWhenHidden && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
-    }
-
-    if (isCycleRunningRef.current) {
-      if (force) {
-        pendingMutationRefreshRef.current = true;
-      } else {
-        pendingRecheckRef.current = true;
-      }
-      return;
-    }
-
-    const now = Date.now();
-    const tab = activeTabRef.current;
-    const dueResources = ALL_TEACHER_SYNC_RESOURCES.filter((resource) => {
-      const intervalMs = getTeacherResourceIntervalMs(resource, tab);
-      if (intervalMs === null) return false;
-      const lastFetched = lastFetchedAtRef.current[resource];
-      return force || lastFetched === 0 || now - lastFetched >= intervalMs;
-    });
-
-    if (dueResources.length === 0) {
-      return;
-    }
-
-    isCycleRunningRef.current = true;
     const startEpoch = cacheEpochRef.current;
+    const startResourceEpoch = resourceEpochRef.current[resource];
+    const reqId = ++requestSeqRef.current;
+    activeRequestIdRef.current[resource] = reqId;
+    const authHeaders = getTeacherAuthHeaders();
 
-    try {
-      const authHeaders = getTeacherAuthHeaders();
-      const results = await Promise.allSettled(
-        dueResources.map((resource) => fetchSingleResource(resource, authHeaders, startEpoch))
-      );
+    if (isMountedRef.current) {
+      setLoadingByResource((prev) => ({ ...prev, [resource]: true }));
+      setErrorByResource((prev) => ({ ...prev, [resource]: null }));
+    }
 
-      if (!isMountedRef.current) return;
+    const run = (async () => {
+      try {
+        const res = await fetch(endpointMap[resource], { headers: authHeaders });
+        const isCurrent =
+          activeRequestIdRef.current[resource] === reqId &&
+          cacheEpochRef.current === startEpoch &&
+          resourceEpochRef.current[resource] === startResourceEpoch;
 
-      const hasUnauthorized = results.some(
-        (result) => result.status === 'fulfilled' && result.value === true
-      );
-      if (hasUnauthorized) {
-        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
-      }
-    } catch (err) {
-      console.error('Error in dashboard sync cycle:', err);
-    } finally {
-      isCycleRunningRef.current = false;
-      if (isMountedRef.current) {
-        const shouldForceFollowUp = pendingMutationRefreshRef.current;
-        const shouldRecheckFollowUp = pendingRecheckRef.current;
-        pendingMutationRefreshRef.current = false;
-        pendingRecheckRef.current = false;
+        if (!isCurrent || !isMountedRef.current) {
+          return;
+        }
 
-        if (shouldForceFollowUp) {
-          void runSyncCycle({ force: true });
-        } else if (shouldRecheckFollowUp && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
-          void runSyncCycle();
+        if (res.status === 401) {
+          window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+          return;
+        }
+
+        if (!res.ok) {
+          let errMsg = `No se pudo actualizar ${TEACHER_RESOURCE_LABELS[resource]} (HTTP ${res.status}).`;
+          try {
+            const errData = await res.json();
+            if (errData?.error) errMsg = String(errData.error);
+          } catch {
+            // keep default error message
+          }
+          setErrorByResource((prev) => ({ ...prev, [resource]: errMsg }));
+          return;
+        }
+
+        const isJson = res.headers.get('content-type')?.includes('application/json');
+        if (!isJson) {
+          setErrorByResource((prev) => ({
+            ...prev,
+            [resource]: `Respuesta inválida del servidor al cargar ${TEACHER_RESOURCE_LABELS[resource]}.`
+          }));
+          return;
+        }
+
+        const data = await res.json();
+        const stillCurrent =
+          activeRequestIdRef.current[resource] === reqId &&
+          cacheEpochRef.current === startEpoch &&
+          resourceEpochRef.current[resource] === startResourceEpoch;
+
+        if (!stillCurrent || !isMountedRef.current) {
+          return;
+        }
+
+        switch (resource) {
+          case 'users':
+            setUsers(Array.isArray(data?.users) ? data.users : []);
+            break;
+          case 'transfers':
+            setTransfers(sortTransfersByDateDesc(Array.isArray(data?.transfers) ? data.transfers : []));
+            break;
+          case 'logs':
+            setLogs(Array.isArray(data?.logs) ? data.logs : []);
+            break;
+          case 'supabaseStatus':
+            setSupabaseStatus(data);
+            if (data?.dbUrlMasked) {
+              setSupabaseUrlInput((prev) => prev || data.dbUrlMasked);
+            }
+            break;
+          case 'rmAnnouncements':
+            setRmAnnouncements(Array.isArray(data?.announcements) ? data.announcements : []);
+            break;
+          case 'rmOrders':
+            setRmOrders(Array.isArray(data?.orders) ? data.orders : []);
+            break;
+          case 'teacherAccount': {
+            if (!data?.account) {
+              setErrorByResource((prev) => ({
+                ...prev,
+                teacherAccount: 'No se recibieron los datos de la cuenta bancaria del profesor.'
+              }));
+              return;
+            }
+            const nextAcc = {
+              id: String(data.account.id || 'profesor-1'),
+              name: String(data.account.name || currentUserRef.current?.name || 'Profesor de Contabilidad'),
+              balance: Number(data.account.balance ?? 0),
+              accountNumber: String(data.account.accountNumber || PLACEHOLDER_TEACHER_IBAN)
+            };
+            setTeacherAccount(nextAcc);
+            if (options.syncTeacherIbanInput) {
+              setTeacherIbanInput(formatTeacherIban(nextAcc.accountNumber));
+              setTeacherIbanPendingConfirm(false);
+            }
+            try {
+              const rawStored = localStorage.getItem('bes_sim_user');
+              if (rawStored) {
+                const parsed = JSON.parse(rawStored);
+                if (parsed && (parsed.id === 'profesor-1' || parsed.role === 'teacher')) {
+                  localStorage.setItem(
+                    'bes_sim_user',
+                    JSON.stringify({
+                      ...parsed,
+                      balance: nextAcc.balance,
+                      accountNumber: nextAcc.accountNumber
+                    })
+                  );
+                }
+              }
+            } catch {
+              // ignore storage errors
+            }
+            setTeacherMovements(
+              sortTransfersByDateDesc(Array.isArray(data.account.movements) ? data.account.movements : [])
+            );
+            break;
+          }
+        }
+
+        const nowTs = Date.now();
+        loadedResourcesRef.current.add(resource);
+        staleResourcesRef.current.delete(resource);
+        setLoadedResources((prev) => ({ ...prev, [resource]: true }));
+        setLastUpdatedByResource((prev) => ({ ...prev, [resource]: nowTs }));
+        setErrorByResource((prev) => ({ ...prev, [resource]: null }));
+      } catch (err: any) {
+        const isCurrent =
+          activeRequestIdRef.current[resource] === reqId &&
+          cacheEpochRef.current === startEpoch &&
+          resourceEpochRef.current[resource] === startResourceEpoch;
+        if (!isCurrent || !isMountedRef.current) {
+          return;
+        }
+        console.error(`Error fetching dashboard resource (${resource}):`, err);
+        setErrorByResource((prev) => ({
+          ...prev,
+          [resource]: `Error de conexión al cargar ${TEACHER_RESOURCE_LABELS[resource]}.`
+        }));
+      } finally {
+        const isOwner = activeRequestIdRef.current[resource] === reqId;
+        if (isOwner) {
+          delete inFlightPromisesRef.current[resource];
+          if (isMountedRef.current) {
+            setLoadingByResource((prev) => ({ ...prev, [resource]: false }));
+          }
+          const followUp = pendingFollowUpRef.current[resource];
+          delete pendingFollowUpRef.current[resource];
+          if (followUp && isMountedRef.current) {
+            void fetchSingleResource(resource, followUp);
+          }
         }
       }
+    })();
+
+    inFlightPromisesRef.current[resource] = run;
+    return run;
+  };
+
+  const loadResources = async (
+    resources: TeacherSyncResource[],
+    options: { force?: boolean; queueIfInFlight?: boolean; syncTeacherIbanInput?: boolean } = {}
+  ): Promise<void> => {
+    const { force = false, queueIfInFlight = false, syncTeacherIbanInput = false } = options;
+    if (!isMountedRef.current) return;
+
+    const unique = Array.from(new Set(resources));
+    const tasks: Promise<void>[] = [];
+
+    for (const resource of unique) {
+      const isInFlight = Boolean(inFlightPromisesRef.current[resource]);
+      const isLoaded = loadedResourcesRef.current.has(resource);
+      const isStale = staleResourcesRef.current.has(resource);
+
+      if (isInFlight) {
+        if (queueIfInFlight) {
+          pendingFollowUpRef.current[resource] = { syncTeacherIbanInput };
+        }
+        tasks.push(inFlightPromisesRef.current[resource]!);
+        continue;
+      }
+
+      if (force || !isLoaded || isStale) {
+        const shouldSyncInput =
+          resource === 'teacherAccount'
+            ? syncTeacherIbanInput || (!force && (!isLoaded || isStale))
+            : false;
+        tasks.push(fetchSingleResource(resource, { syncTeacherIbanInput: shouldSyncInput }));
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
   };
 
-  const fetchData = async () => {
+  const invalidateAllAndRefreshAfterReset = async (): Promise<void> => {
+    const hadUsersLoaded = loadedResourcesRef.current.has('users');
+    const hadCurrentTabResources = getTabRequiredResources(activeTabRef.current);
     cacheEpochRef.current += 1;
-    ALL_TEACHER_SYNC_RESOURCES.forEach((resource) => {
-      lastFetchedAtRef.current[resource] = 0;
-    });
-    await runSyncCycle({ force: true, allowWhenHidden: true });
+    invalidateResources(ALL_TEACHER_SYNC_RESOURCES, { clearData: true });
+    const targets = new Set<TeacherSyncResource>(['supabaseStatus', ...hadCurrentTabResources]);
+    if (hadUsersLoaded) {
+      targets.add('users');
+    }
+    await loadResources(Array.from(targets), { force: true, queueIfInFlight: true });
   };
 
   useEffect(() => {
     isMountedRef.current = true;
-
-    const stopPollingInterval = () => {
-      if (pollIntervalRef.current !== null) {
-        clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = null;
-      }
-    };
-
-    const startPollingInterval = () => {
-      stopPollingInterval();
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      pollIntervalRef.current = setInterval(() => {
-        void runSyncCycle();
-      }, TEACHER_POLL_TICK_MS);
-    };
-
-    const handleVisibilityChange = () => {
-      if (!isMountedRef.current) return;
-      if (document.visibilityState === 'hidden') {
-        stopPollingInterval();
-      } else {
-        startPollingInterval();
-        void runSyncCycle();
-      }
-    };
-
-    startPollingInterval();
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-
     return () => {
       isMountedRef.current = false;
-      stopPollingInterval();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
     };
   }, []);
-
-  const fetchTeacherBankAccount = async (syncInput = false) => {
-    setIsLoadingTeacherAccount(true);
-    try {
-      const authHeaders = getTeacherAuthHeaders();
-      const [accRes, txRes] = await Promise.all([
-        fetch('/api/accounts/profesor-1', { headers: authHeaders }),
-        fetch('/api/transfers?userId=profesor-1', { headers: authHeaders })
-      ]);
-
-      if (accRes.status === 401 || txRes.status === 401) {
-        window.dispatchEvent(new CustomEvent('auth:unauthorized'));
-        return;
-      }
-
-      if (accRes.ok && accRes.headers.get('content-type')?.includes('application/json')) {
-        const accData = await accRes.json();
-        if (isMountedRef.current && accData?.account) {
-          const nextAcc = {
-            id: String(accData.account.id || 'profesor-1'),
-            name: String(accData.account.name || currentUserRef.current?.name || 'Profesor de Contabilidad'),
-            balance: Number(accData.account.balance ?? 0),
-            accountNumber: String(accData.account.accountNumber || PLACEHOLDER_TEACHER_IBAN)
-          };
-          setTeacherAccount(nextAcc);
-          if (syncInput) {
-            setTeacherIbanInput(formatTeacherIban(nextAcc.accountNumber));
-            setTeacherIbanPendingConfirm(false);
-          }
-          try {
-            const rawStored = localStorage.getItem('bes_sim_user');
-            if (rawStored) {
-              const parsed = JSON.parse(rawStored);
-              if (parsed && (parsed.id === 'profesor-1' || parsed.role === 'teacher')) {
-                localStorage.setItem(
-                  'bes_sim_user',
-                  JSON.stringify({
-                    ...parsed,
-                    balance: nextAcc.balance,
-                    accountNumber: nextAcc.accountNumber
-                  })
-                );
-              }
-            }
-          } catch {
-            // ignore storage errors
-          }
-          if (Array.isArray(accData.account.movements) && !txRes.ok) {
-            setTeacherMovements(accData.account.movements);
-          }
-        }
-      }
-
-      if (txRes.ok && txRes.headers.get('content-type')?.includes('application/json')) {
-        const txData = await txRes.json();
-        if (isMountedRef.current && Array.isArray(txData?.transfers)) {
-          setTeacherMovements(txData.transfers);
-        }
-      }
-    } catch (err) {
-      console.error('Error cargando la cuenta bancaria del profesor:', err);
-    } finally {
-      if (isMountedRef.current) {
-        setIsLoadingTeacherAccount(false);
-      }
-    }
-  };
 
   const handleGenerateTeacherIban = async () => {
     setTeacherIbanError('');
@@ -726,7 +857,13 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       setTeacherIbanInput(formatTeacherIban(savedNormalized));
       setTeacherIbanPendingConfirm(false);
       setTeacherIbanSuccess('IBAN del profesor guardado correctamente. Ya puede recibir transferencias de los alumnos.');
-      await Promise.all([fetchTeacherBankAccount(false), fetchData()]);
+      const refreshTargets: TeacherSyncResource[] = ['teacherAccount'];
+      if (loadedResourcesRef.current.has('users')) {
+        refreshTargets.push('users');
+      } else {
+        markResourcesStale(['users']);
+      }
+      await loadResources(refreshTargets, { force: true, queueIfInFlight: true, syncTeacherIbanInput: false });
       setTimeout(() => {
         if (isMountedRef.current) setTeacherIbanSuccess('');
       }, 5000);
@@ -752,9 +889,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
   };
 
   useEffect(() => {
-    void runSyncCycle();
-    if (activeTab === 'teacher_account') {
-      void fetchTeacherBankAccount(true);
+    const required = getTabRequiredResources(activeTab);
+    if (required.length > 0) {
+      void loadResources(required);
     }
   }, [activeTab]);
 
@@ -883,7 +1020,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       if (response.ok && data?.success) {
         setBackupSuccess(data.message || 'Copia de seguridad importada y restaurada de forma exitosa.');
         handleCancelRestorePreview();
-        fetchData();
+        await invalidateAllAndRefreshAfterReset();
       } else {
         setBackupError(data?.error || 'Error al restaurar la copia de seguridad en el servidor.');
       }
@@ -937,8 +1074,13 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       setNewUserInitialBalance('1000');
       setNewUserLevel('1');
       
-      // Refresh list
-      fetchData();
+      // Selective refresh
+      const staleAfterCreate: TeacherSyncResource[] = ['logs', 'supabaseStatus'];
+      if (Number(newUserInitialBalance) > 0) {
+        staleAfterCreate.push('transfers');
+      }
+      markResourcesStale(staleAfterCreate);
+      void loadResources(['users'], { force: true, queueIfInFlight: true });
       setTimeout(() => {
         setShowCreateModal(false);
         setCreateSuccess('');
@@ -986,7 +1128,14 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       setAdjustAmount('');
       setAdjustConcept('');
       setSelectedUser(null);
-      fetchData();
+      const refreshAfterAdjust: TeacherSyncResource[] = ['users'];
+      if (loadedResourcesRef.current.has('transfers')) {
+        refreshAfterAdjust.push('transfers');
+      } else {
+        markResourcesStale(['transfers']);
+      }
+      markResourcesStale(['logs', 'supabaseStatus']);
+      void loadResources(refreshAfterAdjust, { force: true, queueIfInFlight: true });
     } catch (err: any) {
       setAdjustError(err.message || 'Error de red.');
     }
@@ -1028,7 +1177,8 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
         setEditError(data.error || 'Error al actualizar los datos del alumno');
       } else {
         setEditSuccess('¡Datos del alumno actualizados con éxito!');
-        fetchData();
+        markResourcesStale(['logs']);
+        void loadResources(['users'], { force: true, queueIfInFlight: true });
         setTimeout(() => {
           setEditUserTarget(null);
           setEditSuccess('');
@@ -1049,7 +1199,8 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
         body: JSON.stringify({ level })
       });
       if (res.ok) {
-        fetchData();
+        markResourcesStale(['logs']);
+        void loadResources(['users'], { force: true, queueIfInFlight: true });
       }
     } catch (e) {
       console.error('Error updating student level:', e);
@@ -1145,7 +1296,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       if (res.ok) {
         setIsAnnModalOpen(false);
         setEditingAnnFullId(null);
-        fetchData();
+        void loadResources(['rmAnnouncements'], { force: true, queueIfInFlight: true });
       } else {
         const data = await res.json().catch(() => ({}));
         setAnnError(data.error || 'Error al guardar el anuncio.');
@@ -1177,7 +1328,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       });
       if (res.ok) {
         setDeletingAnn(null);
-        fetchData();
+        void loadResources(['rmAnnouncements'], { force: true, queueIfInFlight: true });
       } else {
         const data = await res.json().catch(() => ({}));
         alert(data.error || 'Error al eliminar el anuncio.');
@@ -1201,7 +1352,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       if (res.ok) {
         setEditingAnnId(null);
         setEditPriceInput('');
-        fetchData();
+        void loadResources(['rmAnnouncements'], { force: true, queueIfInFlight: true });
       }
     } catch (e) {
       console.error(e);
@@ -1216,7 +1367,8 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
         body: JSON.stringify({ userId: 'profesor-1' })
       });
       if (res.ok) {
-        fetchData();
+        markResourcesStale(['transfers', 'teacherAccount', 'rmAnnouncements', 'supabaseStatus']);
+        void loadResources(['rmOrders', 'users'], { force: true, queueIfInFlight: true });
       } else {
         const d = await res.json();
         alert(d.error || 'Error al aprobar solicitud');
@@ -1234,7 +1386,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
         body: JSON.stringify({ userId: 'profesor-1', rejectionReason: 'Rechazado por el profesor' })
       });
       if (res.ok) {
-        fetchData();
+        void loadResources(['rmOrders'], { force: true, queueIfInFlight: true });
       }
     } catch (e) {
       console.error(e);
@@ -1264,7 +1416,8 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
       }
 
       setDeleteTarget(null);
-      fetchData();
+      markResourcesStale(['logs', 'transfers', 'supabaseStatus', 'rmOrders', 'rmAnnouncements']);
+      void loadResources(['users'], { force: true, queueIfInFlight: true });
     } catch (err: any) {
       setDeleteError(err.message || 'Error de red al eliminar usuario.');
     }
@@ -1304,7 +1457,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
 
       setResetSuccess('¡Simulación restablecida con éxito!');
       setResetConfirmText('');
-      fetchData();
+      await invalidateAllAndRefreshAfterReset();
       setTimeout(() => setResetSuccess(''), 3000);
     } catch (err: any) {
       alert(err.message || 'Error de red.');
@@ -1324,6 +1477,72 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
     .reduce((sum, u) => sum + u.balance, 0);
 
   const totalStudents = users.filter(u => u.role === 'student').length;
+  const pendingRmOrdersCount = rmOrders.filter(o => (o.status as string) === 'pending' || o.status === 'pendiente').length;
+
+  const formatLastUpdated = (timestamp?: number): string => {
+    if (!timestamp) return 'Sin actualizar';
+    return `Actualizado a las ${new Date(timestamp).toLocaleTimeString('es-ES')}`;
+  };
+
+  const getSectionSyncMeta = (resources: TeacherSyncResource[]) => {
+    const isLoading = resources.some((r) => loadingByResource[r]);
+    const errors = resources
+      .map((r) => errorByResource[r])
+      .filter((msg): msg is string => Boolean(msg));
+    const timestamps = resources
+      .map((r) => lastUpdatedByResource[r])
+      .filter((ts): ts is number => ts > 0);
+    const lastUpdated = timestamps.length > 0 ? Math.min(...timestamps) : undefined;
+    return { isLoading, errors, lastUpdated };
+  };
+
+  const renderSectionRefreshControls = (
+    resources: TeacherSyncResource[],
+    options: { label?: string; syncTeacherIbanInput?: boolean } = {}
+  ) => {
+    const { label = 'Actualizar datos', syncTeacherIbanInput = false } = options;
+    const { isLoading, lastUpdated } = getSectionSyncMeta(resources);
+    return (
+      <div className="flex flex-wrap items-center gap-2.5">
+        <span className="text-[11px] font-medium text-slate-400">
+          {isLoading ? 'Actualizando...' : formatLastUpdated(lastUpdated)}
+        </span>
+        <button
+          type="button"
+          onClick={() => void loadResources(resources, { force: true, syncTeacherIbanInput })}
+          disabled={isLoading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+          <span>{label}</span>
+        </button>
+      </div>
+    );
+  };
+
+  const renderSectionSyncErrors = (resources: TeacherSyncResource[]) => {
+    const { errors } = getSectionSyncMeta(resources);
+    if (errors.length === 0) return null;
+    return (
+      <div className="p-3 bg-rose-50 border border-rose-200/80 rounded-xl text-xs text-rose-800 font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            {errors.map((err, idx) => (
+              <p key={idx}>{err}</p>
+            ))}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadResources(resources, { force: true })}
+          className="px-2.5 py-1 bg-white hover:bg-rose-100 border border-rose-200 text-rose-700 rounded-lg text-[11px] font-semibold cursor-pointer self-start sm:self-auto shrink-0"
+        >
+          Reintentar
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 font-sans">
@@ -1415,7 +1634,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             </div>
             <div>
               <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Alumnos registrados</p>
-              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5">{totalStudents}</p>
+              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5">
+                {loadedResources.users ? totalStudents : '—'}
+              </p>
             </div>
           </div>
 
@@ -1425,7 +1646,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             </div>
             <div>
               <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Masa monetaria total</p>
-              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5 font-mono">{formatNumber(totalMoneySupply)} €</p>
+              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5 font-mono">
+                {loadedResources.users ? `${formatNumber(totalMoneySupply)} €` : '—'}
+              </p>
             </div>
           </div>
 
@@ -1435,7 +1658,9 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             </div>
             <div>
               <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Transferencias hechas</p>
-              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5">{transfers.length}</p>
+              <p className="text-2xl font-bold text-slate-900 font-display mt-0.5">
+                {loadedResources.transfers ? transfers.length : '—'}
+              </p>
             </div>
           </div>
         </div>
@@ -1484,7 +1709,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
             }`}
           >
             <Package className="w-4 h-4" />
-            <span>Materias primas ({rmOrders.filter(o => (o.status as string) === 'pending' || o.status === 'pendiente').length})</span>
+            <span>Materias primas ({loadedResources.rmOrders ? pendingRmOrdersCount : '—'})</span>
           </button>
           <button 
             onClick={() => setActiveTab('screwdriver_listings')}
@@ -1592,10 +1817,18 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                       className="block w-full pl-9 pr-3 py-2 border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500 rounded-xl text-sm"
                     />
                   </div>
-                  <div className="text-xs font-semibold text-slate-400 self-center">
-                    Mostrando {filteredStudents.length} de {totalStudents} alumnos
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="text-xs font-semibold text-slate-400">
+                      {!loadedResources.users && loadingByResource.users
+                        ? 'Cargando alumnos...'
+                        : loadedResources.users
+                          ? `Mostrando ${filteredStudents.length} de ${totalStudents} alumnos`
+                          : 'Datos aún no cargados'}
+                    </div>
+                    {renderSectionRefreshControls(['users'])}
                   </div>
                 </div>
+                {renderSectionSyncErrors(['users'])}
 
                 {filteredStudents.length === 0 ? (
                   <div className="py-12 text-center text-slate-400">
@@ -1712,16 +1945,14 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                       Configura el IBAN español del profesor (<span className="font-mono font-semibold text-slate-700">profesor-1</span>) para recibir transferencias de los alumnos y consultar su saldo y movimientos.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void fetchTeacherBankAccount(false)}
-                    disabled={isLoadingTeacherAccount}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-semibold rounded-xl transition-colors cursor-pointer self-start sm:self-auto"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingTeacherAccount ? 'animate-spin' : ''}`} />
-                    <span>Actualizar cuenta</span>
-                  </button>
+                  <div className="self-start sm:self-auto">
+                    {renderSectionRefreshControls(['teacherAccount'], {
+                      label: 'Actualizar cuenta',
+                      syncTeacherIbanInput: false
+                    })}
+                  </div>
                 </div>
+                {renderSectionSyncErrors(['teacherAccount'])}
 
                 {/* Summary Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1979,6 +2210,13 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 exit={{ opacity: 0, y: -10 }}
                 className="space-y-8"
               >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <p className="text-xs text-slate-500">
+                    Gestión de anuncios oficiales y solicitudes de compra de nivel 1 bajo demanda.
+                  </p>
+                  {renderSectionRefreshControls(['rmOrders', 'rmAnnouncements'])}
+                </div>
+                {renderSectionSyncErrors(['rmOrders', 'rmAnnouncements'])}
                 {/* Section A: Catalog & Pricing */}
                 {(() => {
                   const officialAnnouncements = rmAnnouncements.filter(a => !a.isDesTornillo && a.materialType !== 'producto_final' && (a.sellerLevel === 'official' || a.sellerId === 'proveedor-materia-prima' || a.sellerId === 'profesor-1' || !a.sellerId));
@@ -2132,7 +2370,7 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                       </p>
                     </div>
                     <span className="px-3 py-1 bg-amber-100 text-amber-800 text-xs font-bold rounded-full border border-amber-200">
-                      {rmOrders.filter(o => (o.status as string) === 'pending' || o.status === 'pendiente').length} pendientes
+                      {loadedResources.rmOrders ? `${pendingRmOrdersCount} pendientes` : '— pendientes'}
                     </span>
                   </div>
 
@@ -2338,12 +2576,18 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 exit={{ opacity: 0, y: -10 }}
                 className="space-y-4"
               >
-                <div className="flex justify-between items-center pb-2">
-                  <h3 className="font-display font-bold text-slate-800 text-base">Libro diario de asientos de transferencia</h3>
-                  <span className="text-xs font-semibold text-slate-400 bg-slate-100 px-2.5 py-1 rounded-full">
-                    {transfers.length} {transfers.length === 1 ? 'operación' : 'operaciones'}
-                  </span>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <h3 className="font-display font-bold text-slate-800 text-base">Libro diario de asientos de transferencia</h3>
+                    <span className="text-xs font-semibold text-slate-400 bg-slate-100 px-2.5 py-1 rounded-full">
+                      {loadedResources.transfers
+                        ? `${transfers.length} ${transfers.length === 1 ? 'operación' : 'operaciones'}`
+                        : '—'}
+                    </span>
+                  </div>
+                  {renderSectionRefreshControls(['transfers'])}
                 </div>
+                {renderSectionSyncErrors(['transfers'])}
 
                 {transfers.length === 0 ? (
                   <div className="py-12 text-center text-slate-400">
@@ -2405,10 +2649,14 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                 exit={{ opacity: 0, y: -10 }}
                 className="space-y-4"
               >
-                <div className="flex justify-between items-center pb-2">
-                  <h3 className="font-display font-bold text-slate-800 text-base">Registro de acciones del banco central (profesor)</h3>
-                  <p className="text-xs text-slate-400">Historial de auditoría inmutable de creaciones, eliminaciones y regulaciones de capital.</p>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2">
+                  <div>
+                    <h3 className="font-display font-bold text-slate-800 text-base">Registro de acciones del banco central (profesor)</h3>
+                    <p className="text-xs text-slate-400">Historial de auditoría inmutable de creaciones, eliminaciones y regulaciones de capital.</p>
+                  </div>
+                  {renderSectionRefreshControls(['logs'])}
                 </div>
+                {renderSectionSyncErrors(['logs'])}
 
                 {logs.length === 0 ? (
                   <div className="py-12 text-center text-slate-400">
@@ -2571,10 +2819,14 @@ export default function TeacherDashboard({ currentUser, initialTab, onLogout, on
                       ) : (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-amber-700 bg-amber-100/80 rounded-lg">
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                          Sin conexión
+                          {loadedResources.supabaseStatus ? 'Sin conexión' : 'Sin comprobar'}
                         </span>
                       )}
                     </div>
+                    <div className="flex items-center justify-end">
+                      {renderSectionRefreshControls(['supabaseStatus'])}
+                    </div>
+                    {renderSectionSyncErrors(['supabaseStatus'])}
 
                     {/* Messages */}
                     {supabaseMsg && (

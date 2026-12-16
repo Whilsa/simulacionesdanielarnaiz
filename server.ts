@@ -1954,6 +1954,31 @@ function invalidateStudentSessionCache(studentId?: string, domain?: keyof Studen
   delete globalCatalogCache.studentsList;
 }
 
+function invalidateStudentCompanyCache(...identifiers: Array<string | undefined | null>) {
+  const cleanIds = new Set(
+    identifiers
+      .map((v) => (v ? String(v).trim() : ''))
+      .filter(Boolean)
+  );
+  if (cleanIds.size === 0) return;
+
+  const lowerIds = new Set(Array.from(cleanIds).map((id) => id.toLowerCase()));
+  for (const [cacheKey, entry] of studentSessionCache.entries()) {
+    if (!entry?.company) continue;
+    const cachedCompany = entry.company.data?.company;
+    const keyMatches = cleanIds.has(cacheKey) || lowerIds.has(cacheKey.toLowerCase());
+    const companyMatches =
+      cachedCompany &&
+      ((cachedCompany.id && cleanIds.has(String(cachedCompany.id))) ||
+        (cachedCompany.username && lowerIds.has(String(cachedCompany.username).toLowerCase())));
+    if (keyMatches || companyMatches) {
+      entry.company = undefined;
+      entry.version = (entry.version || 0) + 1;
+      entry.lastUpdated = Date.now();
+    }
+  }
+}
+
 function invalidateGlobalCatalogCache(key?: keyof GlobalCatalogCache) {
   if (key) {
     delete globalCatalogCache[key];
@@ -15702,10 +15727,12 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
       };
 
       // Reconciliación transaccional en PostgreSQL de maquinaria en reubicación o fin de montaje inicial
+      // Se consultan todas las columnas ordenadas para reutilizar este resultado cuando no se requiera transacción
       const machPreCheck = await safeDbQuery(
-        `SELECT id, estado, fecha_fin_montaje, relocation_status
+        `SELECT *
          FROM maquinaria_adquisiciones
-         WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2)`,
+         WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2)
+         ORDER BY fecha_compra DESC`,
         [effectiveSid, studentUsername]
       );
       const needsMachTx = (machPreCheck?.rows || []).some((row: any) =>
@@ -15787,20 +15814,25 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
         pgEmpRes,
         pgVehRes,
         pgPayrollRes,
-        pgTaxRes,
-        naveFloorPlans
+        pgTaxRes
       ] = await Promise.all([
         safeDbQuery(`SELECT * FROM adquisiciones WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
-        safeDbQuery(`SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
+        needsMachTx
+          ? safeDbQuery(`SELECT * FROM maquinaria_adquisiciones WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername])
+          : Promise.resolve(machPreCheck),
         safeDbQuery(`SELECT * FROM obligaciones_pago WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_vencimiento ASC`, [effectiveSid, studentUsername]),
         safeDbQuery(`SELECT * FROM facturas_alquiler WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_emision DESC`, [effectiveSid, studentUsername]),
         safeDbQuery(`SELECT * FROM prestamos WHERE (alumno_id = $1 OR ($2 != '' AND alumno_id = $2)) AND estado = 'active' ORDER BY fecha_creacion DESC`, [effectiveSid, studentUsername]),
         safeDbQuery(`SELECT * FROM empleados_contratados WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_contratacion DESC`, [effectiveSid, studentUsername]),
         safeDbQuery(`SELECT * FROM vehiculos_comprados WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_compra DESC`, [effectiveSid, studentUsername]),
         safeDbQuery(`SELECT * FROM registros_nomina WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_nomina DESC`, [effectiveSid, studentUsername]),
-        safeDbQuery(`SELECT * FROM obligaciones_fiscales WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_vencimiento ASC`, [effectiveSid, studentUsername]),
-        getStudentFloorPlansAsync(effectiveSid)
+        safeDbQuery(`SELECT * FROM obligaciones_fiscales WHERE alumno_id = $1 OR ($2 != '' AND alumno_id = $2) ORDER BY fecha_vencimiento ASC`, [effectiveSid, studentUsername])
       ]);
+
+      const naveFloorPlans = await getStudentFloorPlansAsync(effectiveSid, undefined, {
+        canonicalAccount: { id: effectiveSid, usuario: studentUsername },
+        acquisitionRows: pgAcqRes?.rows || []
+      });
 
       const acquisitions = (pgAcqRes?.rows || []).map(mapAcquisitionRowFromPg);
       const machineryAcquisitions = (pgMachRes?.rows || []).map((row: any) => {
@@ -24559,7 +24591,7 @@ app.get('/api/loans', requireAuth, async (req, res) => {
           id, alumno_id, alumno_nombre, alumno_cuenta, importe_solicitado, importe_ofrecido, importe_concedido, 
           plazo_meses, tipo_interes, euribor, diferencial, comision_apertura, cuota_mensual, 
           garantia_tipo, garantia_inmueble_id, garantia_inmueble_titulo, garantia_superficie_m2, garantia_valor_tasacion, 
-          estado, requiere_profesor, notas_profesor, fecha_creacion, fecha_aceptacion, tabla_amortizacion,
+          estado, requiere_profesor, notas_profesor, fecha_creacion, fecha_aceptacion,
           modalidad, cuota_periodica
         FROM prestamos
       `;
@@ -24589,17 +24621,6 @@ app.get('/api/loans', requireAuth, async (req, res) => {
         return res.status(503).json({ error: 'Error al consultar los préstamos en la base de datos.' });
       }
       const mappedLoans: BankLoan[] = resLoans.rows.map(row => {
-        let schedule: any[] = [];
-        if (typeof row.tabla_amortizacion === 'string') {
-          try {
-            schedule = JSON.parse(row.tabla_amortizacion);
-          } catch (e) {
-            schedule = [];
-          }
-        } else if (Array.isArray(row.tabla_amortizacion)) {
-          schedule = row.tabla_amortizacion;
-        }
-
         const approvedAmt = row.importe_concedido
           ? Number(row.importe_concedido)
           : ((row.estado === 'offered' || row.estado === 'active' || row.estado === 'teacher_offered') ? Number(row.importe_ofrecido || 0) : undefined);
@@ -24635,7 +24656,7 @@ app.get('/api/loans', requireAuth, async (req, res) => {
           teacherNotes: row.notas_profesor ? String(row.notas_profesor) : undefined,
           createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : new Date().toISOString(),
           acceptedAt: row.fecha_aceptacion ? new Date(row.fecha_aceptacion).toISOString() : undefined,
-          schedule
+          schedule: []
         };
       });
 
@@ -28193,9 +28214,12 @@ app.delete('/api/obligations/:id', requireTeacher, async (req, res) => {
         await client.query('DELETE FROM obligaciones_pago WHERE id = $1', [id]);
         return {
           id: String(row.id),
+          studentId: String(row.alumno_id || ''),
           studentName: String(row.alumno_nombre || row.alumno_id || '')
         };
       });
+
+      invalidateStudentCompanyCache(deleted.studentId);
 
       try {
         const db = readDb();
@@ -28247,6 +28271,7 @@ app.delete('/api/obligations/:id', requireTeacher, async (req, res) => {
   });
 
   writeDb(db);
+  invalidateStudentCompanyCache(ob.studentId);
   res.json({ success: true, message: 'Deuda eliminada' });
 });
 
@@ -28314,6 +28339,7 @@ app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
         console.warn('[Delete Acquisition Post-COMMIT db.json Sync Warning]:', cacheErr);
       }
 
+      invalidateStudentCompanyCache(deleted.studentId);
       bumpStudentMarketGateRevision(deleted.studentId);
       return res.json({ success: true, message: 'Inmueble eliminado' });
     } catch (err: any) {
@@ -28344,6 +28370,7 @@ app.delete('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   });
 
   writeDb(db);
+  invalidateStudentCompanyCache(acq.studentId);
   bumpStudentMarketGateRevision(acq.studentId);
   res.json({ success: true, message: 'Inmueble eliminado' });
 });
@@ -28396,6 +28423,7 @@ app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
         console.warn('[Update Acquisition Post-COMMIT db.json Sync Warning]:', cacheErr);
       }
 
+      invalidateStudentCompanyCache(updatedAcq.studentId);
       bumpStudentMarketGateRevision(updatedAcq.studentId);
       return res.json({ success: true, acquisition: updatedAcq });
     } catch (err: any) {
@@ -28416,6 +28444,7 @@ app.put('/api/acquisitions/:id', requireTeacher, async (req, res) => {
   if (monthlyRent !== undefined) acq.monthlyRent = Number(monthlyRent);
 
   writeDb(db);
+  invalidateStudentCompanyCache(acq.studentId);
   bumpStudentMarketGateRevision(acq.studentId);
   res.json({ success: true, acquisition: acq });
 });
@@ -28445,10 +28474,13 @@ app.delete('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) =
 
         return {
           id: String(row.id),
+          studentId: String(row.alumno_id || ''),
           studentName: String(row.alumno_nombre || row.alumno_id || ''),
           lineTitle: String(row.linea_titulo || '')
         };
       });
+
+      invalidateStudentCompanyCache(deleted.studentId);
 
       try {
         const db = readDb();
@@ -28506,6 +28538,7 @@ app.delete('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) =
   });
 
   writeDb(db);
+  invalidateStudentCompanyCache(mac.studentId);
   res.json({ success: true, message: 'Maquinaria eliminada' });
 });
 
@@ -28553,6 +28586,7 @@ app.put('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
         console.warn('[Update Machinery Post-COMMIT db.json Sync Warning]:', cacheErr);
       }
 
+      invalidateStudentCompanyCache(updatedMach.studentId);
       return res.json({ success: true, machinery: updatedMach });
     } catch (err: any) {
       console.error('[Update Machinery Error]:', err);
@@ -28570,6 +28604,7 @@ app.put('/api/machinery/acquisitions/:id', requireTeacher, async (req, res) => {
   if (requiredStaff !== undefined) mac.requiredStaff = Number(requiredStaff);
 
   writeDb(db);
+  invalidateStudentCompanyCache(mac.studentId);
   res.json({ success: true, machinery: mac });
 });
 
@@ -28667,6 +28702,7 @@ app.delete('/api/loans/:id', requireTeacher, async (req, res) => {
           timestamp: new Date().toISOString()
         });
         writeDb(db);
+        invalidateStudentCompanyCache(loan.studentId);
         return { success: true, message: 'Préstamo eliminado' };
       }
     });
@@ -28675,6 +28711,7 @@ app.delete('/api/loans/:id', requireTeacher, async (req, res) => {
     if (result && (result as any)._postCommitData) {
       try {
         const pc = (result as any)._postCommitData;
+        invalidateStudentCompanyCache(pc.studentId);
         const db = readDb();
         if (isMinimalEmergencyDbState(db, [pc.studentId])) {
           console.warn('[Loan Delete Post-Commit Cache Warning]: readDb() devolvió estado mínimo sin el alumno; se omite writeDb.');
@@ -28915,6 +28952,7 @@ app.put('/api/loans/:id', requireTeacher, async (req, res) => {
         loan.schedule = schedule;
 
         writeDb(db);
+        invalidateStudentCompanyCache(loan.studentId);
         return { success: true, loan };
       }
     });
@@ -28923,6 +28961,7 @@ app.put('/api/loans/:id', requireTeacher, async (req, res) => {
     if (result && (result as any)._postCommitData) {
       try {
         const pc = (result as any)._postCommitData;
+        invalidateStudentCompanyCache(pc.loan?.studentId);
         const db = readDb();
         if (isMinimalEmergencyDbState(db, [pc.loan?.studentId])) {
           console.warn('[Loan PUT Post-Commit Cache Warning]: readDb() devolvió estado mínimo sin el alumno; se omite writeDb.');
@@ -29517,14 +29556,20 @@ function getStudentFloorPlans(db: any, studentId: string): NaveFloorPlan[] {
   return plans;
 }
 
-async function getStudentFloorPlansAsync(studentId: string, fallbackDb?: any): Promise<NaveFloorPlan[]> {
+async function getStudentFloorPlansAsync(
+  studentId: string,
+  fallbackDb?: any,
+  prefetched?: { canonicalAccount?: { id: string; usuario?: string }; acquisitionRows?: any[] }
+): Promise<NaveFloorPlan[]> {
   if (!studentId) return [];
   if (!dbPool) {
     const db = fallbackDb || readDb();
     return getStudentFloorPlans(db, studentId);
   }
 
-  const canon = await resolveCanonicalStudentAccount(studentId);
+  const canon = prefetched?.canonicalAccount?.id
+    ? prefetched.canonicalAccount
+    : await resolveCanonicalStudentAccount(studentId);
   const effectiveSid = canon ? canon.id : studentId;
   const studentUsername = canon && canon.usuario ? canon.usuario : studentId;
 
@@ -29536,19 +29581,40 @@ async function getStudentFloorPlansAsync(studentId: string, fallbackDb?: any): P
     [effectiveSid, studentUsername]
   );
 
-  // 2. Consultar naves industriales del alumno en PostgreSQL (1 query directa)
-  const acqRes = await safeDbQuery(
-    `SELECT * FROM adquisiciones
-     WHERE (alumno_id = $1 OR LOWER(alumno_id) = LOWER($2))
-       AND (
-         LOWER(COALESCE(inmueble_tipo, '')) LIKE '%nave%'
-         OR LOWER(COALESCE(inmueble_tipo, '')) LIKE '%industrial%'
-         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
-         OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%industrial%'
-       )
-     ORDER BY fecha_compra ASC`,
-    [effectiveSid, studentUsername]
-  );
+  // 2. Reutilizar adquisiciones ya obtenidas cuando se proporcionen, o consultar PostgreSQL en caso contrario
+  let naveRows: any[] = [];
+  if (Array.isArray(prefetched?.acquisitionRows)) {
+    naveRows = prefetched.acquisitionRows
+      .filter((row: any) => {
+        const tipo = String(row?.inmueble_tipo || '').toLowerCase();
+        const titulo = String(row?.inmueble_titulo || '').toLowerCase();
+        return (
+          tipo.includes('nave') ||
+          tipo.includes('industrial') ||
+          titulo.includes('nave') ||
+          titulo.includes('industrial')
+        );
+      })
+      .sort((a: any, b: any) => {
+        const ta = a?.fecha_compra ? new Date(a.fecha_compra).getTime() : 0;
+        const tb = b?.fecha_compra ? new Date(b.fecha_compra).getTime() : 0;
+        return ta - tb;
+      });
+  } else {
+    const acqRes = await safeDbQuery(
+      `SELECT * FROM adquisiciones
+       WHERE (alumno_id = $1 OR LOWER(alumno_id) = LOWER($2))
+         AND (
+           LOWER(COALESCE(inmueble_tipo, '')) LIKE '%nave%'
+           OR LOWER(COALESCE(inmueble_tipo, '')) LIKE '%industrial%'
+           OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%nave%'
+           OR LOWER(COALESCE(inmueble_titulo, '')) LIKE '%industrial%'
+         )
+       ORDER BY fecha_compra ASC`,
+      [effectiveSid, studentUsername]
+    );
+    naveRows = acqRes?.rows || [];
+  }
 
   const persistedPlans: NaveFloorPlan[] = (planRes?.rows || []).map((row: any) => ({
     id: String(row.id),
@@ -29570,7 +29636,7 @@ async function getStudentFloorPlansAsync(studentId: string, fallbackDb?: any): P
   const plans: NaveFloorPlan[] = [...persistedPlans];
 
   const pgNaveAcquisitions: Array<{ id: string; inmueble_id: string; inmueble_titulo: string; superficie_m2: number }> = [];
-  for (const row of (acqRes?.rows || [])) {
+  for (const row of naveRows) {
     pgNaveAcquisitions.push({
       id: String(row.id),
       inmueble_id: String(row.inmueble_id || row.id),
