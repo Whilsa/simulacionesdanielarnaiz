@@ -9,9 +9,9 @@ import {
   Printer, X, FileText, Landmark, Building2, CheckCircle2, 
   Copy, Check, Info, ShieldCheck, ArrowDown, Receipt, Calculator, Wrench, Clock, Truck, Download, RefreshCw, AlertTriangle
 } from 'lucide-react';
-import { PropertyAcquisition, BankLoan, AmortizationRow, PaymentObligation, MachineryAcquisition, Transfer, HiredEmployee, PayrollRecord, RelocationInvoice, PurchasedVehicle, FiniquitoData, RentalInstallmentInvoice } from '../types.js';
+import { PropertyAcquisition, BankLoan, AmortizationRow, PaymentObligation, MachineryAcquisition, Transfer, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, RelocationInvoice, PurchasedVehicle, FiniquitoData, RentalInstallmentInvoice } from '../types.js';
 import { formatNumber } from '../lib/formatters.js';
-import { downloadElementAsPDF, printElementFallback } from '../lib/pdfUtils.js';
+import { downloadElementAsPDF, printElementFallback, sanitizePdfFilenamePart } from '../lib/pdfUtils.js';
 import { fetchLoanScheduleOnDemand, getCachedLoanSchedule } from '../lib/loanSchedule.js';
 import {
   DEFAULT_LANDLORD_ADDRESS,
@@ -48,6 +48,7 @@ export interface DocumentViewerData {
   // Payroll payslip fields
   hiredEmployee?: HiredEmployee;
   payrollRecord?: PayrollRecord;
+  payrollBreakdown?: EmployeePayrollBreakdown;
   employeeName?: string;
   studentName?: string;
   studentNifCif?: string;
@@ -61,6 +62,232 @@ export interface DocumentViewerData {
   netSalary?: number;
   ssCompanyAmount?: number;
   totalCompanyCost?: number;
+}
+
+const PAYROLL_SPANISH_MONTHS = [
+  'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+  'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+];
+
+export function formatPayrollPeriodEs(month: number, year: number): string {
+  const mIdx = Math.floor(Number(month)) - 1;
+  const monthName = PAYROLL_SPANISH_MONTHS[mIdx] || `mes ${month}`;
+  return `${monthName} de ${year}`;
+}
+
+export function formatPayrollRoleLabel(role?: string): string | undefined {
+  if (!role) return undefined;
+  const clean = String(role).trim();
+  if (!clean) return undefined;
+  if (clean === 'camionero') return 'Camionero';
+  if (clean === 'carretillero') return 'Carretillero';
+  if (clean === 'mozo_almacen') return 'Mozo de almacén';
+  if (clean === 'operario') return 'Operario industrial';
+  return clean;
+}
+
+export interface ResolvedPayrollPayslipModel {
+  isStrictHistorical: boolean;
+  isPreviewMode: boolean;
+  compName: string;
+  compNifCif?: string;
+  compCcc?: string;
+  compAddress?: string;
+  compAccountNumber?: string;
+  empName: string;
+  empId?: string;
+  empRoleLabel?: string;
+  empShift?: number;
+  hireDateIso?: string;
+  baseMonthlyGross?: number;
+  periodLabel: string;
+  workedDays?: number;
+  totalDays?: number;
+  isProportional: boolean;
+  gross: number;
+  ssEmp: number;
+  irpf: number;
+  totalDeductions: number;
+  net: number;
+  ssComp: number;
+  totalCost: number;
+  collectiveCode?: string;
+  documentCode?: string;
+  documentCodeOrigin?: string;
+  documentIssuedAt?: string;
+  isRetrospectiveArchive: boolean;
+  paidAt?: string;
+  transferId?: string;
+  hasAnyCompanyFiscalOrAddress: boolean;
+  hasEmployeeSnapshot: boolean;
+}
+
+export function resolvePayrollPayslipModel(data: DocumentViewerData): ResolvedPayrollPayslipModel {
+  const record = data.payrollRecord;
+  const breakdown = data.payrollBreakdown;
+  const isStrictHistorical = Boolean(record && breakdown);
+
+  if (isStrictHistorical && record && breakdown) {
+    const gross = Number(breakdown.grossSalary);
+    const ssEmp = Number(breakdown.employeeSS);
+    const irpf = Number(breakdown.employeeIRPF);
+    const net = Number(breakdown.netSalary);
+    const ssComp = Number(breakdown.companySS);
+    const totalDeductions = Math.round((ssEmp + irpf) * 100) / 100;
+    const totalCost = Math.round((gross + ssComp) * 100) / 100;
+
+    const empSnap = breakdown.employeeSnapshot;
+    const compSnap = breakdown.companySnapshot || record.companySnapshot;
+
+    const compName =
+      (compSnap?.companyName && compSnap.companyName.trim()) ||
+      (record.studentName && record.studentName.trim()) ||
+      (data.studentName && data.studentName.trim()) ||
+      'Empresa no especificada';
+    const compNifCif = compSnap?.nifCif?.trim() || undefined;
+    const compCcc = compSnap?.ccc?.trim() || undefined;
+    const compAddress = compSnap?.address?.trim() || undefined;
+    const compAccountNumber = compSnap?.accountNumber?.trim() || undefined;
+
+    const empName =
+      (empSnap?.employeeName && empSnap.employeeName.trim()) ||
+      (breakdown.employeeName && breakdown.employeeName.trim()) ||
+      (data.employeeName && data.employeeName.trim()) ||
+      'Trabajador/a';
+    const empRoleLabel = formatPayrollRoleLabel(empSnap?.role ? String(empSnap.role) : undefined);
+    const hireDateIso = empSnap?.hireDate?.trim() || undefined;
+    const baseMonthlyGross =
+      typeof empSnap?.baseMonthlyGross === 'number' && Number.isFinite(empSnap.baseMonthlyGross)
+        ? empSnap.baseMonthlyGross
+        : undefined;
+    const empShift =
+      typeof empSnap?.shift === 'number' && Number.isFinite(empSnap.shift)
+        ? empSnap.shift
+        : undefined;
+
+    const workedDays =
+      typeof breakdown.workedDays === 'number' && Number.isFinite(breakdown.workedDays)
+        ? breakdown.workedDays
+        : undefined;
+    const totalDays =
+      typeof breakdown.totalMonthDays === 'number' && Number.isFinite(breakdown.totalMonthDays)
+        ? breakdown.totalMonthDays
+        : undefined;
+
+    const collectiveCode = (breakdown.collectiveCode || record.collectiveCode || '').trim() || undefined;
+    const documentCode = (breakdown.documentCode || '').trim() || undefined;
+    const documentCodeOrigin = (breakdown.documentCodeOrigin || record.documentCodeOrigin || '').trim() || undefined;
+    const documentIssuedAt = (breakdown.documentIssuedAt || record.documentIssuedAt || '').trim() || undefined;
+    const isRetrospectiveArchive = documentCodeOrigin === 'retrospective_archive';
+
+    return {
+      isStrictHistorical: true,
+      isPreviewMode: false,
+      compName,
+      compNifCif,
+      compCcc,
+      compAddress,
+      compAccountNumber,
+      empName,
+      empId: breakdown.employeeId,
+      empRoleLabel,
+      empShift,
+      hireDateIso,
+      baseMonthlyGross,
+      periodLabel: formatPayrollPeriodEs(record.periodMonth, record.periodYear),
+      workedDays,
+      totalDays,
+      isProportional: Boolean(
+        breakdown.isProportional ||
+          (workedDays !== undefined && totalDays !== undefined && workedDays < totalDays)
+      ),
+      gross,
+      ssEmp,
+      irpf,
+      totalDeductions,
+      net,
+      ssComp,
+      totalCost,
+      collectiveCode,
+      documentCode,
+      documentCodeOrigin,
+      documentIssuedAt,
+      isRetrospectiveArchive,
+      paidAt: breakdown.paidAt?.trim() || undefined,
+      transferId: breakdown.transferId?.trim() || undefined,
+      hasAnyCompanyFiscalOrAddress: Boolean(compNifCif || compCcc || compAddress || compAccountNumber),
+      hasEmployeeSnapshot: Boolean(empSnap)
+    };
+  }
+
+  // Mode A: Current month preview (estimated / pending official issuance)
+  const emp = data.hiredEmployee;
+  const empName = (data.employeeName || emp?.employeeName || 'Empleado/a').trim();
+  const compName = (data.studentName || 'Empresa').trim();
+  const compNifCif = data.studentNifCif?.trim() || undefined;
+  const gross =
+    data.proportionalGross !== undefined
+      ? Number(data.proportionalGross)
+      : emp
+        ? Number(emp.grossSalaryMonthly)
+        : 0;
+  const irpf = data.irpfAmount !== undefined ? Number(data.irpfAmount) : Math.round(gross * 0.17 * 100) / 100;
+  const ssEmp = data.ssEmployeeAmount !== undefined ? Number(data.ssEmployeeAmount) : Math.round(gross * 0.0648 * 100) / 100;
+  const net = data.netSalary !== undefined ? Number(data.netSalary) : Math.round((gross - irpf - ssEmp) * 100) / 100;
+  const ssComp = data.ssCompanyAmount !== undefined ? Number(data.ssCompanyAmount) : Math.round(gross * 0.75 * 100) / 100;
+  const totalDeductions = Math.round((ssEmp + irpf) * 100) / 100;
+  const totalCost =
+    data.totalCompanyCost !== undefined
+      ? Number(data.totalCompanyCost)
+      : Math.round((gross + ssComp) * 100) / 100;
+  const workedDays =
+    typeof data.workedDays === 'number' && Number.isFinite(data.workedDays) ? data.workedDays : undefined;
+  const totalDays =
+    typeof data.totalMonthDays === 'number' && Number.isFinite(data.totalMonthDays) ? data.totalMonthDays : undefined;
+
+  return {
+    isStrictHistorical: false,
+    isPreviewMode: true,
+    compName,
+    compNifCif,
+    empName,
+    empId: emp?.id,
+    empRoleLabel: formatPayrollRoleLabel(emp?.role ? String(emp.role) : undefined),
+    empShift: typeof emp?.shift === 'number' ? emp.shift : undefined,
+    hireDateIso: emp?.hireDate,
+    baseMonthlyGross: emp ? Number(emp.grossSalaryMonthly) : undefined,
+    periodLabel:
+      data.periodMonth ||
+      (record ? formatPayrollPeriodEs(record.periodMonth, record.periodYear) : new Date().toLocaleDateString('es-ES', { month: 'long', year: 'numeric' })),
+    workedDays,
+    totalDays,
+    isProportional: Boolean(workedDays !== undefined && totalDays !== undefined && workedDays < totalDays),
+    gross,
+    ssEmp,
+    irpf,
+    totalDeductions,
+    net,
+    ssComp,
+    totalCost,
+    isRetrospectiveArchive: false,
+    hasAnyCompanyFiscalOrAddress: Boolean(compNifCif),
+    hasEmployeeSnapshot: Boolean(emp)
+  };
+}
+
+export function buildPayrollPayslipFilename(data: DocumentViewerData): string {
+  const vm = resolvePayrollPayslipModel(data);
+  const safeEmp = sanitizePdfFilenamePart(vm.empName, 'Empleado');
+  if (vm.documentCode) {
+    return `Nomina_${sanitizePdfFilenamePart(vm.documentCode)}_${safeEmp}`;
+  }
+  const rec = data.payrollRecord;
+  const periodPart = rec
+    ? `${rec.periodYear}-${String(rec.periodMonth).padStart(2, '0')}`
+    : data.periodMonth
+      ? sanitizePdfFilenamePart(data.periodMonth, 'Periodo')
+      : `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  return `Nomina_${periodPart}_${safeEmp}`;
 }
 
 interface DocumentViewerModalProps {
@@ -150,7 +377,7 @@ export default function DocumentViewerModal({ data, onClose }: DocumentViewerMod
     if (data.type === 'obligation_statement') return `Extracto_Pago_Aplazado_${data.obligation?.id || 'OBL'}`;
     if (data.type === 'loan_statement') return `Extracto_Prestamo_Bancario_${data.loan?.id || 'PR'}`;
     if (data.type === 'transfer_statement') return `Extracto_Transferencia_${data.transfer?.id || 'TX'}`;
-    if (data.type === 'payroll_payslip') return `Nomina_${data.payrollRecord?.periodMonth || 'Mes'}-${data.payrollRecord?.periodYear || '2026'}_${data.employeeName || data.hiredEmployee?.employeeName || 'Empleado'}`;
+    if (data.type === 'payroll_payslip') return buildPayrollPayslipFilename(data);
     if (data.type === 'finiquito_document') return `Finiquito_${data.employeeName || data.hiredEmployee?.employeeName || 'Empleado'}_${data.finiquitoData?.dismissalDate ? data.finiquitoData.dismissalDate.split('T')[0] : '2026'}`;
     return 'Documento_Contable';
   };
@@ -418,6 +645,57 @@ DETALLES DE LA TRANSACCIÓN:
 Concepto: ${tx?.concept || 'Transferencia bancaria'}
 Importe Operación: ${formatNumber(tx?.amount || 0)} €
 Estado Contable: EJECUTADO Y ABONADO
+================================================`;
+    } else if (data.type === 'payroll_payslip') {
+      const vm = resolvePayrollPayslipModel(data);
+      const docCodeLine = vm.documentCode
+        ? `Código individual: ${vm.documentCode}${vm.collectiveCode ? ` (Colectivo: ${vm.collectiveCode})` : ''}${vm.isRetrospectiveArchive ? ' [Código de archivo retrospectivo]' : ''}`
+        : `Código documental: ${vm.isPreviewMode ? 'Sin código documental (previsualización)' : 'Sin código documental asignado'}${vm.collectiveCode ? ` (Colectivo: ${vm.collectiveCode})` : ''}`;
+
+      const companyLines = [
+        `Empresa: ${vm.compName}`,
+        vm.compNifCif ? `CIF / NIF: ${vm.compNifCif}` : null,
+        vm.compCcc ? `C.C.C. Seg. Social: ${vm.compCcc}` : null,
+        vm.compAddress ? `Domicilio: ${vm.compAddress}` : null,
+        vm.compAccountNumber ? `Cuenta bancaria: ${vm.compAccountNumber}` : null
+      ].filter(Boolean).join('\n');
+
+      const employeeLines = [
+        `Trabajador/a: ${vm.empName}`,
+        vm.empId ? `ID trabajador: ${vm.empId}` : null,
+        vm.empRoleLabel ? `Categoría / puesto: ${vm.empRoleLabel}` : null,
+        vm.hireDateIso ? `Fecha de alta: ${new Date(vm.hireDateIso).toLocaleDateString('es-ES')}` : null
+      ].filter(Boolean).join('\n');
+
+      const paidLine = vm.isStrictHistorical
+        ? vm.paidAt
+          ? `Abonado el ${new Date(vm.paidAt).toLocaleString('es-ES')}${vm.transferId ? ` (Ref.: ${vm.transferId})` : ''}`
+          : `Fecha de pago no registrada${vm.transferId ? ` (Ref.: ${vm.transferId})` : ''}`
+        : 'Previsión de abono por transferencia bancaria (día 26 del mes correspondiente)';
+
+      textContent = `================================================
+${vm.isPreviewMode ? 'PREVISUALIZACIÓN ESTIMADA DE NÓMINA (PENDIENTE DE EMISIÓN OFICIAL)\n' : ''}NÓMINA INDIVIDUAL DE SALARIOS
+Periodo de liquidación: ${vm.periodLabel}${vm.workedDays !== undefined && vm.totalDays !== undefined ? ` (${vm.workedDays}/${vm.totalDays} días)` : ''}
+${docCodeLine}
+------------------------------------------------
+${companyLines}
+
+${employeeLines}
+------------------------------------------------
+DEVENGOS:
+A. Total devengado (sueldo bruto): ${formatNumber(vm.gross)} €
+
+DEDUCCIONES:
+- Aportaciones Seguridad Social del trabajador (tipo aplicado 6,48 %): ${formatNumber(vm.ssEmp)} €
+- Retención a cuenta del IRPF (17,00 %): ${formatNumber(vm.irpf)} €
+B. Total deducciones (SS + IRPF): ${formatNumber(vm.totalDeductions)} €
+
+LÍQUIDO A PERCIBIR (SUELDO NETO): ${formatNumber(vm.net)} €
+${paidLine}
+------------------------------------------------
+COSTE EMPRESA:
+Aportación empresa SS (75,00 %): ${formatNumber(vm.ssComp)} €
+Coste total empresa: ${formatNumber(vm.totalCost)} €${vm.isRetrospectiveArchive ? '\n------------------------------------------------\nNota: Código documental asignado con posterioridad a la liquidación original de noviembre de 2026 a efectos de archivo y consulta. Los importes y fechas reflejan el registro histórico original.' : ''}
 ================================================`;
     }
 
@@ -1640,29 +1918,49 @@ Estado Contable: EJECUTADO Y ABONADO
 
           {/* DOCUMENT TYPE 6: OFFICIAL PAYROLL PAYSLIP */}
           {data.type === 'payroll_payslip' && (() => {
-            const emp = data.hiredEmployee;
-            const empName = data.employeeName || emp?.employeeName || 'Empleado/a';
-            const compName = data.studentName || 'Alumno';
-            const compCif = data.studentNifCif || 'B-99887766';
-            const monthStr = data.periodMonth || new Date().toLocaleDateString('es-ES', { month: 'long', year: 'numeric' });
-            
-            const hireDateStr = emp?.hireDate ? new Date(emp.hireDate).toLocaleDateString('es-ES') : new Date().toLocaleDateString('es-ES');
-            
-            const gross = data.proportionalGross !== undefined 
-              ? data.proportionalGross 
-              : (emp ? emp.grossSalaryMonthly : 2000);
-            
-            const irpf = data.irpfAmount !== undefined ? data.irpfAmount : Math.round(gross * 0.17 * 100) / 100;
-            const ssEmp = data.ssEmployeeAmount !== undefined ? data.ssEmployeeAmount : Math.round(gross * 0.0648 * 100) / 100;
-            const net = data.netSalary !== undefined ? data.netSalary : Math.round((gross - irpf - ssEmp) * 100) / 100;
-            const ssComp = data.ssCompanyAmount !== undefined ? data.ssCompanyAmount : Math.round(gross * 0.75 * 100) / 100;
-            const totalCost = data.totalCompanyCost !== undefined ? data.totalCompanyCost : Math.round((gross + ssComp) * 100) / 100;
-
-            const workedDays = data.workedDays || 31;
-            const totalDays = data.totalMonthDays || 31;
+            const vm = resolvePayrollPayslipModel(data);
+            const hireDateStr = vm.hireDateIso
+              ? new Date(vm.hireDateIso).toLocaleDateString('es-ES')
+              : undefined;
+            const hireDayNum = vm.hireDateIso
+              ? (() => {
+                  const p = String(vm.hireDateIso).split('T')[0].split('-');
+                  const day = parseInt(p[2] || '', 10);
+                  return Number.isFinite(day) ? day : undefined;
+                })()
+              : undefined;
+            const paidAtStr = vm.paidAt
+              ? new Date(vm.paidAt).toLocaleString('es-ES', {
+                  year: 'numeric',
+                  month: '2-digit',
+                  day: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit'
+                })
+              : undefined;
+            const issuedAtStr = vm.documentIssuedAt
+              ? new Date(vm.documentIssuedAt).toLocaleDateString('es-ES', {
+                  year: 'numeric',
+                  month: '2-digit',
+                  day: '2-digit'
+                })
+              : undefined;
 
             return (
               <div className="space-y-6">
+                {/* Preview banner (Mode A only) */}
+                {vm.isPreviewMode && (
+                  <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2.5">
+                    <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block">Previsualización estimada del mes en curso (pendiente de emisión oficial)</span>
+                      <span className="text-[11px] text-amber-800">
+                        Los importes mostrados son una estimación previa según la ficha activa actual y carecen de código documental emitido.
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Header */}
                 <div className="flex flex-col sm:flex-row justify-between items-start gap-4 border-b-2 border-slate-900 pb-5">
                   <div>
@@ -1671,40 +1969,111 @@ Estado Contable: EJECUTADO Y ABONADO
                       <span>Nómina individual de salarios</span>
                     </div>
                     <p className="text-[11px] text-slate-500 mt-1 font-mono">
-                      Recibo oficial de salarios • Ley de contrato de trabajo
+                      Recibo de salarios • Liquidación salarial de la simulación contable
                     </p>
+
+                    {/* Documentary Code Identification */}
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+                      {vm.documentCode ? (
+                        <span className="font-mono font-bold px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-900 border border-slate-300">
+                          Cód. ind.: {vm.documentCode}
+                        </span>
+                      ) : (
+                        <span className="font-mono px-2.5 py-0.5 rounded-md bg-slate-50 text-slate-500 border border-slate-200">
+                          {vm.isPreviewMode ? 'Sin código documental (previsualización)' : 'Sin código documental asignado'}
+                        </span>
+                      )}
+
+                      {vm.collectiveCode && (
+                        <span className="font-mono px-2.5 py-0.5 rounded-md bg-slate-50 text-slate-700 border border-slate-200">
+                          Colectivo: {vm.collectiveCode}
+                        </span>
+                      )}
+
+                      {vm.documentCode && vm.isRetrospectiveArchive && (
+                        <span className="font-semibold px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200">
+                          Código de archivo retrospectivo
+                        </span>
+                      )}
+
+                      {vm.documentCode && !vm.isRetrospectiveArchive && issuedAtStr && (
+                        <span className="text-slate-500 font-mono">
+                          Emitido el {issuedAtStr}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="bg-blue-50 p-3.5 rounded-xl border border-blue-200 text-right w-full sm:w-auto font-mono">
                     <span className="text-[10px] uppercase font-bold text-blue-800 block">Periodo de liquidación</span>
-                    <span className="text-sm font-extrabold text-slate-900 block capitalize">{monthStr}</span>
-                    <span className="text-[11px] text-blue-700 font-semibold block mt-0.5">
-                      {workedDays} días trabajados (Base {totalDays} días)
-                    </span>
+                    <span className="text-sm font-extrabold text-slate-900 block capitalize">{vm.periodLabel}</span>
+                    {vm.workedDays !== undefined && vm.totalDays !== undefined ? (
+                      <span className="text-[11px] text-blue-700 font-semibold block mt-0.5">
+                        {vm.workedDays} días trabajados (Base {vm.totalDays} días)
+                      </span>
+                    ) : vm.workedDays !== undefined ? (
+                      <span className="text-[11px] text-blue-700 font-semibold block mt-0.5">
+                        {vm.workedDays} días trabajados
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-500 block mt-0.5">
+                        Días trabajados: No registrados
+                      </span>
+                    )}
                   </div>
                 </div>
 
-                {/* Company & Employee Data Grid */}
+                {/* Company & Employee Data Grid (Strictly stored/captured data, zero invented placeholders) */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                   <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-1">
                     <span className="text-[10px] uppercase font-bold text-slate-400 block border-b border-slate-200 pb-1">
                       Datos de la empresa
                     </span>
-                    <p className="font-bold text-slate-900">{compName}</p>
-                    <p className="text-slate-600">CIF / NIF: <span className="font-mono">{compCif}</span></p>
-                    <p className="text-slate-600">C.C.C. Seg. Social: <span className="font-mono">28/1234567/89</span></p>
-                    <p className="text-slate-600">Domicilio: Polígono Industrial de España, Naves 1-4</p>
+                    <p className="font-bold text-slate-900">{vm.compName}</p>
+                    {vm.compNifCif && (
+                      <p className="text-slate-600">CIF / NIF: <span className="font-mono">{vm.compNifCif}</span></p>
+                    )}
+                    {vm.compCcc && (
+                      <p className="text-slate-600">C.C.C. Seg. Social: <span className="font-mono">{vm.compCcc}</span></p>
+                    )}
+                    {vm.compAddress && (
+                      <p className="text-slate-600">Domicilio: {vm.compAddress}</p>
+                    )}
+                    {vm.compAccountNumber && (
+                      <p className="text-slate-600">Cuenta bancaria: <span className="font-mono">{vm.compAccountNumber}</span></p>
+                    )}
+                    {!vm.hasAnyCompanyFiscalOrAddress && (
+                      <p className="text-[11px] text-slate-400 italic">
+                        Datos fiscales y domicilio: No registrados en la emisión original
+                      </p>
+                    )}
                   </div>
 
                   <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-1">
                     <span className="text-[10px] uppercase font-bold text-slate-400 block border-b border-slate-200 pb-1">
                       Datos del trabajador / trabajadora
                     </span>
-                    <p className="font-bold text-slate-900">{empName}</p>
-                    <p className="text-slate-600">NIF / NIE: <span className="font-mono">12345678-Z</span></p>
-                    <p className="text-slate-600">N.º Afiliación S.S.: <span className="font-mono">28 98765432 10</span></p>
-                    <p className="text-slate-600">Categoría / puesto: Operario industrial de producción</p>
-                    <p className="text-slate-600">Fecha de alta / antigüedad: <span className="font-mono">{hireDateStr}</span></p>
+                    <p className="font-bold text-slate-900">{vm.empName}</p>
+                    {vm.empId && (
+                      <p className="text-slate-600">ID trabajador: <span className="font-mono">{vm.empId}</span></p>
+                    )}
+                    {vm.empRoleLabel && (
+                      <p className="text-slate-600">Categoría / puesto: {vm.empRoleLabel}</p>
+                    )}
+                    {hireDateStr && (
+                      <p className="text-slate-600">Fecha de alta / antigüedad: <span className="font-mono">{hireDateStr}</span></p>
+                    )}
+                    {vm.empShift !== undefined && (
+                      <p className="text-slate-600">Turno registrado: <span className="font-mono">Turno {vm.empShift}</span></p>
+                    )}
+                    {vm.baseMonthlyGross !== undefined && (
+                      <p className="text-slate-600">Salario base mensual (ficha): <span className="font-mono">{formatNumber(vm.baseMonthlyGross)} €</span></p>
+                    )}
+                    {vm.isStrictHistorical && !vm.hasEmployeeSnapshot && (
+                      <p className="text-[11px] text-slate-400 italic">
+                        Puesto, antigüedad y datos personales adicionales: No registrados en la emisión original
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -1723,9 +2092,13 @@ Estado Contable: EJECUTADO Y ABONADO
                       <tr className="bg-slate-50/70 font-semibold text-slate-800">
                         <td className="p-2.5 font-sans">
                           1. Devengos (percepciones salariales)
-                          {workedDays < totalDays && (
+                          {vm.isProportional && (
                             <span className="block text-[10px] text-blue-700 font-medium">
-                              * Ajuste proporcional por contratación el día {new Date(emp?.hireDate || Date.now()).getDate()} ({workedDays}/{totalDays} días)
+                              {hireDayNum !== undefined && vm.workedDays !== undefined && vm.totalDays !== undefined
+                                ? `* Ajuste proporcional por contratación el día ${hireDayNum} (${vm.workedDays}/${vm.totalDays} días)`
+                                : vm.workedDays !== undefined && vm.totalDays !== undefined
+                                  ? `* Liquidación proporcional (${vm.workedDays}/${vm.totalDays} días)`
+                                  : `* Liquidación proporcional`}
                             </span>
                           )}
                         </td>
@@ -1733,15 +2106,15 @@ Estado Contable: EJECUTADO Y ABONADO
                         <td className="p-2.5 text-right"></td>
                       </tr>
                       <tr>
-                        <td className="p-2.5 pl-6 font-sans text-slate-700">Salario base del puesto / turno asignado</td>
-                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(gross)} €</td>
+                        <td className="p-2.5 pl-6 font-sans text-slate-700">Salario base devengado del periodo</td>
+                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(vm.gross)} €</td>
                         <td className="p-2.5 text-right"></td>
                       </tr>
 
                       {/* TOTAL DEVENGADO */}
                       <tr className="bg-blue-50/50 font-bold border-t border-b border-blue-200">
                         <td className="p-2.5 font-sans text-blue-900 uppercase text-[10px]">A. Total devengado (sueldo bruto)</td>
-                        <td className="p-2.5 text-right text-blue-900">{formatNumber(gross)} €</td>
+                        <td className="p-2.5 text-right text-blue-900">{formatNumber(vm.gross)} €</td>
                         <td className="p-2.5 text-right"></td>
                       </tr>
 
@@ -1752,36 +2125,23 @@ Estado Contable: EJECUTADO Y ABONADO
                         <td className="p-2.5 text-right"></td>
                       </tr>
                       <tr>
-                        <td className="p-2.5 pl-6 font-sans text-slate-700">Aportación Seg. Social - Contingencias comunes (4,70%)</td>
+                        <td className="p-2.5 pl-6 font-sans text-slate-800 font-semibold">
+                          Aportaciones Seguridad Social del trabajador (tipo aplicado 6,48 %)
+                        </td>
                         <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-slate-800">{formatNumber(Math.round(gross * 0.047 * 100) / 100)} €</td>
-                      </tr>
-                      <tr>
-                        <td className="p-2.5 pl-6 font-sans text-slate-700">Aportación Seg. Social - Desempleo (1,55%)</td>
-                        <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-slate-800">{formatNumber(Math.round(gross * 0.0155 * 100) / 100)} €</td>
-                      </tr>
-                      <tr>
-                        <td className="p-2.5 pl-6 font-sans text-slate-700">Aportación Seg. Social - Formación profesional (0,10%)</td>
-                        <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-slate-800">{formatNumber(Math.round(gross * 0.001 * 100) / 100)} €</td>
-                      </tr>
-                      <tr className="bg-slate-50/50">
-                        <td className="p-2.5 pl-6 font-sans text-slate-800 font-bold">Subtotal aportaciones Seguridad Social trabajador (6,48%)</td>
-                        <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(ssEmp)} €</td>
+                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(vm.ssEmp)} €</td>
                       </tr>
                       <tr>
                         <td className="p-2.5 pl-6 font-sans text-slate-700">Retención a cuenta del IRPF (17,00%)</td>
                         <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(irpf)} €</td>
+                        <td className="p-2.5 text-right text-slate-900 font-bold">{formatNumber(vm.irpf)} €</td>
                       </tr>
 
                       {/* TOTAL DEDUCCIONES */}
                       <tr className="bg-amber-50/50 font-bold border-t border-b border-amber-200">
                         <td className="p-2.5 font-sans text-amber-900 uppercase text-[10px]">B. Total deducciones (SS + IRPF)</td>
                         <td className="p-2.5 text-right"></td>
-                        <td className="p-2.5 text-right text-amber-900">{formatNumber(ssEmp + irpf)} €</td>
+                        <td className="p-2.5 text-right text-amber-900">{formatNumber(vm.totalDeductions)} €</td>
                       </tr>
                     </tbody>
                   </table>
@@ -1791,10 +2151,16 @@ Estado Contable: EJECUTADO Y ABONADO
                 <div className="bg-emerald-50 border-2 border-emerald-300 rounded-xl p-4 flex justify-between items-center font-mono">
                   <div>
                     <span className="text-xs font-sans font-bold text-emerald-950 uppercase block">Líquido total a percibir (sueldo neto):</span>
-                    <span className="text-[11px] text-emerald-800 font-sans">Abonado por transferencia bancaria el día 26 de cada mes</span>
+                    <span className="text-[11px] text-emerald-800 font-sans block">
+                      {vm.isStrictHistorical
+                        ? paidAtStr
+                          ? `Abonado por transferencia bancaria el ${paidAtStr}${vm.transferId ? ` • Ref.: ${vm.transferId}` : ''}`
+                          : `Fecha de pago no registrada${vm.transferId ? ` • Ref.: ${vm.transferId}` : ''}`
+                        : 'Previsión de abono por transferencia bancaria (día 26 del mes correspondiente)'}
+                    </span>
                   </div>
                   <span className="text-2xl font-black px-4 py-1.5 rounded-lg border text-emerald-900 bg-white border-emerald-400 shadow-xs">
-                    {formatNumber(net)} €
+                    {formatNumber(vm.net)} €
                   </span>
                 </div>
 
@@ -1806,21 +2172,29 @@ Estado Contable: EJECUTADO Y ABONADO
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono text-xs">
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
                       <span className="text-[10px] text-slate-400 font-sans block">Base cotización contingencias</span>
-                      <span className="font-bold text-slate-900">{formatNumber(gross)} €</span>
+                      <span className="font-bold text-slate-900">{formatNumber(vm.gross)} €</span>
                     </div>
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
                       <span className="text-[10px] text-slate-400 font-sans block">Aportación empresa SS (75,00%)</span>
-                      <span className="font-bold text-indigo-900">{formatNumber(ssComp)} €</span>
+                      <span className="font-bold text-indigo-900">{formatNumber(vm.ssComp)} €</span>
                     </div>
                     <div className="bg-white p-2.5 rounded-lg border border-slate-200">
                       <span className="text-[10px] text-slate-400 font-sans block">Coste total empresa</span>
-                      <span className="font-bold text-slate-900">{formatNumber(totalCost)} €</span>
+                      <span className="font-bold text-slate-900">{formatNumber(vm.totalCost)} €</span>
                     </div>
                   </div>
                 </div>
 
-                <div className="pt-6 border-t border-slate-200 text-center text-[10px] text-slate-400">
-                  Documento e impreso oficial de nómina generado por el simulador contable corporativo.
+                {/* FOOTER & RETROSPECTIVE ARCHIVE NOTE */}
+                <div className="pt-5 border-t border-slate-200 text-center space-y-1.5 text-[10px] text-slate-500">
+                  {vm.isRetrospectiveArchive && (
+                    <p className="text-indigo-800 bg-indigo-50/70 border border-indigo-200 rounded-lg px-3 py-2 text-[10px] leading-relaxed">
+                      Código documental asignado con posterioridad a la liquidación original de noviembre de 2026 a efectos de archivo y consulta. Los importes y fechas reflejan el registro histórico original.
+                    </p>
+                  )}
+                  <p className="text-slate-400">
+                    Documento e impreso oficial de nómina generado por el simulador contable corporativo.
+                  </p>
                 </div>
               </div>
             );

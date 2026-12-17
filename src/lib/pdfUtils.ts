@@ -1,4 +1,6 @@
 import html2pdf from 'html2pdf.js';
+import html2canvas from 'html2canvas';
+import { jsPDF } from 'jspdf';
 
 // Canvas 2D context for native browser color parsing
 const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
@@ -487,4 +489,265 @@ export async function printElementFallback(
 
   // 3. Fallback to direct PDF download
   return await downloadElementAsPDF(element, filename);
+}
+
+export interface MultiSectionPdfOptions {
+  documentCode?: string;
+  footerLabel?: string;
+  sectionFooterLabels?: Array<string | undefined>;
+  marginMm?: number;
+  bottomMarginMm?: number;
+  scale?: number;
+}
+
+export function sanitizePdfFilenamePart(value: string, fallback: string = 'documento'): string {
+  const clean = String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, '_');
+  return clean || fallback;
+}
+
+let isMultiSectionPdfInProgress = false;
+
+async function waitForCloneAssetsReady(clone: HTMLElement): Promise<void> {
+  try {
+    if (typeof document !== 'undefined' && (document as any).fonts?.ready) {
+      await Promise.race([
+        (document as any).fonts.ready,
+        new Promise((resolve) => setTimeout(resolve, 1000))
+      ]);
+    }
+    const imgs = Array.from(clone.querySelectorAll('img'));
+    if (imgs.length > 0) {
+      await Promise.race([
+        Promise.allSettled(
+          imgs.map((img) => {
+            if (img.complete) return Promise.resolve();
+            return new Promise<void>((resolve) => {
+              const done = () => resolve();
+              img.addEventListener('load', done, { once: true });
+              img.addEventListener('error', done, { once: true });
+            });
+          })
+        ),
+        new Promise((resolve) => setTimeout(resolve, 2500))
+      ]);
+    }
+  } catch {
+    // Non-fatal asset wait failure
+  }
+}
+
+function collectSafeBreakOffsetsPx(clone: HTMLElement, scaleY: number): number[] {
+  try {
+    const rootRect = clone.getBoundingClientRect();
+    const candidates = clone.querySelectorAll('tr, h1, h2, h3, h4, p, .pdf-avoid-break');
+    const offsets = new Set<number>();
+    candidates.forEach((node) => {
+      const rect = (node as HTMLElement).getBoundingClientRect();
+      const bottomRel = (rect.bottom - rootRect.top) * scaleY;
+      if (Number.isFinite(bottomRel) && bottomRel > 10) {
+        offsets.add(Math.round(bottomRel));
+      }
+    });
+    return Array.from(offsets).sort((a, b) => a - b);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Renders multiple HTML sections sequentially into a single A4 PDF using html2canvas + jsPDF,
+ * supporting oversized sections without clipping, uniform margins, footers (Page X of Y),
+ * and strict cleanup + concurrency protection.
+ */
+export async function downloadMultiSectionAsPDF(
+  sections: HTMLElement[],
+  filename: string = 'documento.pdf',
+  options: MultiSectionPdfOptions = {}
+): Promise<boolean> {
+  if (!Array.isArray(sections) || sections.length === 0) {
+    return false;
+  }
+  if (isMultiSectionPdfInProgress) {
+    console.warn('[PDF] Generación multipágina ya en curso; se ignora invocación duplicada.');
+    return false;
+  }
+
+  isMultiSectionPdfInProgress = true;
+  const marginMm = typeof options.marginMm === 'number' && options.marginMm >= 4 ? options.marginMm : 10;
+  const bottomMarginMm = typeof options.bottomMarginMm === 'number' && options.bottomMarginMm >= 12 ? options.bottomMarginMm : 14;
+  const renderScale = typeof options.scale === 'number' && options.scale >= 1 ? options.scale : 2;
+  const pageWidthMm = 210;
+  const pageHeightMm = 297;
+  const contentWidthMm = pageWidthMm - marginMm * 2;
+  const contentHeightMm = pageHeightMm - marginMm - bottomMarginMm;
+
+  try {
+    const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait', compress: true });
+    let totalPagesAdded = 0;
+    const pageMetaList: Array<{ sectionCode?: string }> = [];
+
+    for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+      const sourceEl = sections[sIdx];
+      if (!sourceEl) {
+        throw new Error(`Sección PDF vacía en índice ${sIdx}`);
+      }
+
+      const clone = sourceEl.cloneNode(true) as HTMLElement;
+      inlineComputedStylesToClone(sourceEl, clone);
+
+      const noPrintElements = clone.querySelectorAll('.print\\:hidden, .no-print');
+      noPrintElements.forEach((el) => el.remove());
+
+      clone.style.width = '100%';
+      clone.style.maxWidth = '800px';
+      clone.style.boxSizing = 'border-box';
+      clone.style.padding = '20px';
+      clone.style.margin = '0 auto';
+      clone.style.backgroundColor = '#ffffff';
+      clone.style.fontSize = '12px';
+      clone.style.borderRadius = '0px';
+      clone.style.boxShadow = 'none';
+      clone.style.overflowWrap = 'break-word';
+
+      const container = document.createElement('div');
+      container.style.position = 'fixed';
+      container.style.left = '-99999px';
+      container.style.top = '0px';
+      container.style.width = '800px';
+      container.style.backgroundColor = '#ffffff';
+      container.style.pointerEvents = 'none';
+      container.style.zIndex = '-1';
+      container.appendChild(clone);
+      document.body.appendChild(container);
+
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        await waitForCloneAssetsReady(clone);
+
+        const cloneRect = clone.getBoundingClientRect();
+        canvas = await html2canvas(clone, {
+          scale: renderScale,
+          useCORS: true,
+          backgroundColor: '#ffffff',
+          logging: false,
+          windowWidth: 800,
+          onclone: (clonedDoc: Document) => {
+            sanitizeClonedDocumentStyles(clonedDoc);
+          }
+        });
+
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+          throw new Error(`Renderizado vacío en sección ${sIdx}`);
+        }
+
+        const scaleY = cloneRect.height > 0 ? canvas.height / cloneRect.height : renderScale;
+        const safeBreaks = collectSafeBreakOffsetsPx(clone, scaleY);
+        const mmPerPx = contentWidthMm / canvas.width;
+        const maxSliceHeightPx = Math.max(100, Math.floor(contentHeightMm / mmPerPx));
+        const sectionFooter = options.sectionFooterLabels?.[sIdx];
+
+        let offsetPx = 0;
+        while (offsetPx < canvas.height) {
+          if (offsetPx > 0 && canvas.height - offsetPx <= 2) break;
+          let endPx = Math.min(canvas.height, offsetPx + maxSliceHeightPx);
+          if (endPx < canvas.height && safeBreaks.length > 0) {
+            const minAcceptablePx = offsetPx + Math.floor(maxSliceHeightPx * 0.45);
+            for (let b = safeBreaks.length - 1; b >= 0; b--) {
+              const cand = safeBreaks[b];
+              if (cand <= endPx && cand >= minAcceptablePx) {
+                endPx = cand;
+                break;
+              }
+            }
+          }
+
+          const sliceHeightPx = Math.max(1, endPx - offsetPx);
+          const sliceHeightMm = sliceHeightPx * mmPerPx;
+
+          if (totalPagesAdded > 0) {
+            pdf.addPage('a4', 'portrait');
+          }
+          totalPagesAdded++;
+          pageMetaList.push({ sectionCode: sectionFooter });
+
+          if (offsetPx === 0 && endPx === canvas.height) {
+            const imgData = canvas.toDataURL('image/jpeg', 0.96);
+            pdf.addImage(imgData, 'JPEG', marginMm, marginMm, contentWidthMm, Math.min(sliceHeightMm, contentHeightMm), undefined, 'FAST');
+          } else {
+            const sliceCanvas = document.createElement('canvas');
+            sliceCanvas.width = canvas.width;
+            sliceCanvas.height = sliceHeightPx;
+            const sliceCtx = sliceCanvas.getContext('2d');
+            if (!sliceCtx) {
+              throw new Error('No se pudo inicializar contexto 2D para paginación PDF.');
+            }
+            sliceCtx.fillStyle = '#ffffff';
+            sliceCtx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+            sliceCtx.drawImage(canvas, 0, offsetPx, canvas.width, sliceHeightPx, 0, 0, canvas.width, sliceHeightPx);
+            const sliceData = sliceCanvas.toDataURL('image/jpeg', 0.96);
+            pdf.addImage(sliceData, 'JPEG', marginMm, marginMm, contentWidthMm, Math.min(sliceHeightMm, contentHeightMm), undefined, 'FAST');
+            sliceCanvas.width = 0;
+            sliceCanvas.height = 0;
+          }
+
+          offsetPx = endPx;
+        }
+      } finally {
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        if (container.parentNode) {
+          container.parentNode.removeChild(container);
+        }
+      }
+    }
+
+    if (totalPagesAdded === 0) {
+      return false;
+    }
+
+    // Add uniform header/footer across all rendered pages before saving
+    const totalPages = pdf.getNumberOfPages();
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      pdf.setPage(pageNum);
+      pdf.setDrawColor(203, 213, 225);
+      pdf.setLineWidth(0.25);
+      pdf.line(marginMm, pageHeightMm - 10, pageWidthMm - marginMm, pageHeightMm - 10);
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(100, 116, 139);
+
+      const pageMeta = pageMetaList[pageNum - 1];
+      const leftParts: string[] = [];
+      if (options.documentCode) {
+        leftParts.push(`Doc. colectivo: ${options.documentCode}`);
+      }
+      if (pageMeta?.sectionCode) {
+        leftParts.push(pageMeta.sectionCode);
+      } else if (options.footerLabel) {
+        leftParts.push(options.footerLabel);
+      }
+      const leftFooter = leftParts.join('  •  ');
+      if (leftFooter) {
+        pdf.text(leftFooter, marginMm, pageHeightMm - 5.5, { maxWidth: contentWidthMm - 35 });
+      }
+      pdf.text(`Página ${pageNum} de ${totalPages}`, pageWidthMm - marginMm, pageHeightMm - 5.5, { align: 'right' });
+    }
+
+    const finalFilename = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
+    pdf.save(finalFilename);
+    return true;
+  } catch (error) {
+    console.error('[downloadMultiSectionAsPDF Error]:', error);
+    return false;
+  } finally {
+    isMultiSectionPdfInProgress = false;
+  }
 }

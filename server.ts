@@ -13,7 +13,7 @@ import { createServer as createViteServer } from 'vite';
 import pg from 'pg';
 import crypto from 'crypto';
 import tls from 'tls';
-import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData, TeacherPopupType, TeacherPopupConfig, TeacherPopupStudentItem, TeacherPopupViewStat, InvoicePaymentTerms, InvoicePaymentInstallment, InvoicePaymentTiming } from './src/types.js';
+import { DatabaseSchema, User, Transfer, SystemLog, PropertyListing, PropertyAcquisition, PaymentObligation, RentalInstallmentInvoice, PropertyType, OperationType, LocationScope, DeferredPaymentConfig, BankLoan, AmortizationRow, LoanScheduleSummary, LoanStatus, UpcomingPaymentItem, MachineryItem, MachineryAcquisition, MachineryLineOption, JobListing, HiredEmployee, PayrollRecord, EmployeePayrollBreakdown, PayrollEmployeeSnapshot, PayrollCompanySnapshot, TaxObligation, ElectricityContract, ElectricityBill, NaveFloorPlan, ElectricityPropertyBreakdown, TelecomContract, TelecomInvoice, OfficePurchaseOrder, OfficePurchaseOrderItem, RelocationInvoice, PurchasedVehicle, RawMaterialAnnouncement, RawMaterialOrder, RawMaterialOrderItem, RawMaterialInventory, AppNotification, NegotiationHistoryEntry, MarketMessage, MarketInvoice, CompanyProfile, MarketContact, CourtLawsuit, CourtLawsuitType, CourtLawsuitSubtype, CourtAttachment, PromissoryNoteData, DeferredPaymentsAuditReport, DeferredPaymentVerificationRecord, DeferredPaymentCategory, FiniquitoData, TeacherScrewdriverListing, TeacherScrewdriverHistoryEntry, PublicClassmate, StudentPaymentStatusData, StudentCompanyData, StudentSessionData, TeacherPopupType, TeacherPopupConfig, TeacherPopupStudentItem, TeacherPopupViewStat, InvoicePaymentTerms, InvoicePaymentInstallment, InvoicePaymentTiming } from './src/types.js';
 import { SPANISH_REGIONS, PROPERTY_IMAGES, generateLandPercentage, generateLocation, calculateRealisticPrice, getRandomElement, getRandomInt } from './src/lib/realEstateData.js';
 import { calculateSpanishDistanceKm, calculateUnifiedTransportCost, calculateOwnVehicleTransportCost, calculateRequestedPallets, FINISHED_PRODUCT_UNIT_WEIGHT_KG, roundCurrency2, calculateExteriorTransportAccounting, calculateOwnVehicleFuelAccounting, OwnTransportVehicleKind } from './src/lib/spanishDistances.js';
 import { TELECOM_PLANS, OFFICE_STORE_CATALOG } from './src/lib/officeStoreData.js';
@@ -4528,45 +4528,7 @@ async function restoreFullLocalCacheFromSupabase(
     // 11. Reconstruct db.payrollRecords from Supabase "registros_nomina"
     db.payrollRecords =
       resPayrolls && resPayrolls.rows
-        ? resPayrolls.rows.map((row: any) => {
-            let paidEmployeeIds: string[] | undefined = undefined;
-            if (row.paid_employee_ids) {
-              try {
-                paidEmployeeIds = Array.isArray(row.paid_employee_ids)
-                  ? row.paid_employee_ids
-                  : JSON.parse(row.paid_employee_ids);
-              } catch (e) {}
-            }
-            let employeeBreakdown: EmployeePayrollBreakdown[] | undefined = undefined;
-            if (row.detalles_empleados) {
-              try {
-                employeeBreakdown = Array.isArray(row.detalles_empleados)
-                  ? row.detalles_empleados
-                  : JSON.parse(row.detalles_empleados);
-              } catch (e) {}
-            }
-            return {
-              id: String(row.id),
-              studentId: String(row.alumno_id),
-              studentName: String(row.alumno_nombre),
-              payrollDate: new Date(row.fecha_nomina).toISOString(),
-              periodMonth: Number(row.mes),
-              periodYear: Number(row.anio),
-              employeeCount: Number(row.num_empleados),
-              totalGrossSalary: Number(row.total_bruto),
-              totalEmployeeSS: Number(row.total_ss_empleado),
-              totalEmployeeIRPF: Number(row.total_irpf),
-              totalNetSalaryPaid: Number(row.total_liquido),
-              totalCompanySS: Number(row.total_ss_empresa),
-              isProportional: Boolean(row.es_proporcional),
-              status: 'paid' as const,
-              createdAt: row.fecha_creacion
-                ? new Date(row.fecha_creacion).toISOString()
-                : new Date().toISOString(),
-              paidEmployeeIds,
-              employeeBreakdown,
-            };
-          })
+        ? resPayrolls.rows.map((row: any) => mapPayrollRecordRowFromPg(row))
         : [];
 
     // 12. Reconstruct db.taxObligations from Supabase "obligaciones_fiscales"
@@ -7960,6 +7922,287 @@ function isEmployeePayrollPaid(
   return inTransfers;
 }
 
+const PAYROLL_DOC_CODE_VERSION = 'v1';
+const PAYROLL_DOC_CODE_ADVISORY_LOCK_NS = 88421001;
+const PAYROLL_COLLECTIVE_CODE_REGEX = /^NOM-(\d{4})-(\d{2})-(\d{4,})$/;
+const PAYROLL_INDIVIDUAL_CODE_REGEX = /^NOM-(\d{4})-(\d{2})-(\d{4,})-\d{3,}$/;
+
+function formatPayrollCollectiveCode(year: number, month: number, sequence: number): string {
+  const yyyy = String(year).padStart(4, '0');
+  const mm = String(month).padStart(2, '0');
+  const nnnn = String(Math.max(1, Math.floor(sequence))).padStart(4, '0');
+  return `NOM-${yyyy}-${mm}-${nnnn}`;
+}
+
+function formatPayrollEmployeeDocumentCode(collectiveCode: string, employeeIndex1Based: number): string {
+  return `${collectiveCode}-${String(Math.max(1, Math.floor(employeeIndex1Based))).padStart(3, '0')}`;
+}
+
+function extractMaxPayrollSequenceFromBreakdowns(
+  rows: Array<{ detalles_empleados?: any; employeeBreakdown?: any }>,
+  year: number,
+  month: number
+): number {
+  let maxSeq = 0;
+  for (const row of rows || []) {
+    const raw = row.detalles_empleados !== undefined ? row.detalles_empleados : row.employeeBreakdown;
+    const parsed = Array.isArray(raw) ? raw : safeParseJsonField<any[]>(raw, []);
+    if (!Array.isArray(parsed)) continue;
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.collectiveCode === 'string') {
+        const match = entry.collectiveCode.trim().match(PAYROLL_COLLECTIVE_CODE_REGEX);
+        if (match && Number(match[1]) === year && Number(match[2]) === month) {
+          const seq = Number(match[3]);
+          if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        }
+      }
+      if (typeof entry.documentCode === 'string') {
+        const match = entry.documentCode.trim().match(PAYROLL_INDIVIDUAL_CODE_REGEX);
+        if (match && Number(match[1]) === year && Number(match[2]) === month) {
+          const seq = Number(match[3]);
+          if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        }
+      }
+    }
+  }
+  return maxSeq;
+}
+
+function extractPayrollDocumentMetadata(breakdown?: EmployeePayrollBreakdown[]): {
+  collectiveCode?: string;
+  documentIssuedAt?: string;
+  documentCodeVersion?: string;
+  documentCodeOrigin?: string;
+  companySnapshot?: PayrollCompanySnapshot;
+} {
+  if (!Array.isArray(breakdown) || breakdown.length === 0) return {};
+  let collectiveCode: string | undefined;
+  let documentIssuedAt: string | undefined;
+  let documentCodeVersion: string | undefined;
+  let documentCodeOrigin: string | undefined;
+  let companySnapshot: PayrollCompanySnapshot | undefined;
+  for (const item of breakdown) {
+    if (!item || typeof item !== 'object') continue;
+    if (!collectiveCode && typeof item.collectiveCode === 'string' && item.collectiveCode.trim()) {
+      collectiveCode = item.collectiveCode.trim();
+    }
+    if (!documentIssuedAt && typeof item.documentIssuedAt === 'string' && item.documentIssuedAt.trim()) {
+      documentIssuedAt = item.documentIssuedAt.trim();
+    }
+    if (!documentCodeVersion && typeof item.documentCodeVersion === 'string' && item.documentCodeVersion.trim()) {
+      documentCodeVersion = item.documentCodeVersion.trim();
+    }
+    if (!documentCodeOrigin && typeof item.documentCodeOrigin === 'string' && item.documentCodeOrigin.trim()) {
+      documentCodeOrigin = item.documentCodeOrigin.trim();
+    }
+    if (!companySnapshot && item.companySnapshot && typeof item.companySnapshot === 'object') {
+      companySnapshot = item.companySnapshot;
+    }
+    if (collectiveCode && documentIssuedAt && documentCodeVersion && documentCodeOrigin && companySnapshot) break;
+  }
+  return { collectiveCode, documentIssuedAt, documentCodeVersion, documentCodeOrigin, companySnapshot };
+}
+
+function buildPayrollCompanySnapshot(params: {
+  studentId: string;
+  accountDisplayName?: string;
+  companyName?: string;
+  username?: string;
+  accountNumber?: string;
+  level?: number;
+  profileId?: string;
+  nifCif?: string;
+  address?: string;
+  ccc?: string;
+  capturedAt: string;
+}): PayrollCompanySnapshot {
+  const cleanCompanyName = (params.companyName && params.companyName.trim())
+    || (params.accountDisplayName && params.accountDisplayName.trim())
+    || params.studentId;
+  const snapshot: PayrollCompanySnapshot = {
+    studentId: String(params.studentId),
+    companyName: cleanCompanyName,
+    capturedAt: params.capturedAt
+  };
+  if (params.accountDisplayName && params.accountDisplayName.trim()) {
+    snapshot.accountDisplayName = params.accountDisplayName.trim();
+  }
+  if (params.username && params.username.trim()) {
+    snapshot.username = params.username.trim();
+  }
+  if (params.accountNumber && params.accountNumber.trim()) {
+    snapshot.accountNumber = params.accountNumber.trim();
+  }
+  if (typeof params.level === 'number' && Number.isFinite(params.level)) {
+    snapshot.level = params.level;
+  }
+  if (params.profileId && params.profileId.trim()) {
+    snapshot.profileId = params.profileId.trim();
+  }
+  if (params.nifCif && params.nifCif.trim()) {
+    snapshot.nifCif = params.nifCif.trim();
+  }
+  if (params.address && params.address.trim()) {
+    snapshot.address = params.address.trim();
+  }
+  if (params.ccc && params.ccc.trim()) {
+    snapshot.ccc = params.ccc.trim();
+  }
+  return snapshot;
+}
+
+function buildPayrollEmployeeSnapshot(emp: any, empName: string, capturedAt: string): PayrollEmployeeSnapshot {
+  const snapshot: PayrollEmployeeSnapshot = {
+    employeeId: String(emp.id),
+    employeeName: empName,
+    capturedAt
+  };
+  const jobOfferId = emp.jobOfferId || emp.jobListingId;
+  if (jobOfferId && String(jobOfferId).trim()) {
+    snapshot.jobOfferId = String(jobOfferId).trim();
+  }
+  if (emp.role && String(emp.role).trim()) {
+    snapshot.role = String(emp.role).trim();
+  }
+  if (emp.gender && String(emp.gender).trim()) {
+    snapshot.gender = String(emp.gender).trim();
+  }
+  if (emp.shift !== undefined && emp.shift !== null && Number.isFinite(Number(emp.shift))) {
+    snapshot.shift = Number(emp.shift);
+  }
+  if (emp.hireDate && String(emp.hireDate).trim()) {
+    snapshot.hireDate = String(emp.hireDate).trim();
+  }
+  if (emp.age !== undefined && emp.age !== null && Number.isFinite(Number(emp.age))) {
+    snapshot.age = Number(emp.age);
+  }
+  if (emp.grossSalaryMonthly !== undefined && emp.grossSalaryMonthly !== null && Number.isFinite(Number(emp.grossSalaryMonthly))) {
+    snapshot.baseMonthlyGross = Number(emp.grossSalaryMonthly);
+  }
+  if (emp.status && String(emp.status).trim()) {
+    snapshot.statusAtIssuance = String(emp.status).trim();
+  }
+  if (emp.assignedMachineryId && String(emp.assignedMachineryId).trim()) {
+    snapshot.assignedMachineryId = String(emp.assignedMachineryId).trim();
+  }
+  if (emp.assignedMachineryTitle && String(emp.assignedMachineryTitle).trim()) {
+    snapshot.assignedMachineryTitle = String(emp.assignedMachineryTitle).trim();
+  }
+  if (emp.assignedVehicleId && String(emp.assignedVehicleId).trim()) {
+    snapshot.assignedVehicleId = String(emp.assignedVehicleId).trim();
+  }
+  if (emp.assignedVehicleTitle && String(emp.assignedVehicleTitle).trim()) {
+    snapshot.assignedVehicleTitle = String(emp.assignedVehicleTitle).trim();
+  }
+  if (emp.assignedWarehouseIndex !== undefined && emp.assignedWarehouseIndex !== null && Number.isFinite(Number(emp.assignedWarehouseIndex))) {
+    snapshot.assignedWarehouseIndex = Number(emp.assignedWarehouseIndex);
+  }
+  if (emp.vacationDaysTaken !== undefined && emp.vacationDaysTaken !== null && Number.isFinite(Number(emp.vacationDaysTaken))) {
+    snapshot.vacationDaysTaken = Number(emp.vacationDaysTaken);
+  }
+  return snapshot;
+}
+
+function attachPayrollDocumentMetadataAndSnapshots(params: {
+  year: number;
+  month: number;
+  sequence: number;
+  issuedAt: string;
+  companySnapshot: PayrollCompanySnapshot;
+  breakdown: EmployeePayrollBreakdown[];
+  employeesById: Map<string, any>;
+}): {
+  collectiveCode: string;
+  documentIssuedAt: string;
+  documentCodeVersion: string;
+  companySnapshot: PayrollCompanySnapshot;
+  breakdown: EmployeePayrollBreakdown[];
+} {
+  const collectiveCode = formatPayrollCollectiveCode(params.year, params.month, params.sequence);
+  const documentIssuedAt = params.issuedAt;
+  const documentCodeVersion = PAYROLL_DOC_CODE_VERSION;
+  const companySnapshot = { ...params.companySnapshot };
+
+  // Assign individual document codes deterministically by (hireDate ASC, employeeId ASC)
+  const orderedIds = [...params.breakdown]
+    .sort((a, b) => {
+      const empA = params.employeesById.get(a.employeeId);
+      const empB = params.employeesById.get(b.employeeId);
+      const dateA = empA?.hireDate ? String(empA.hireDate) : '';
+      const dateB = empB?.hireDate ? String(empB.hireDate) : '';
+      if (dateA !== dateB) return dateA.localeCompare(dateB);
+      return String(a.employeeId).localeCompare(String(b.employeeId));
+    })
+    .map(item => item.employeeId);
+
+  const codeByEmpId = new Map<string, string>();
+  orderedIds.forEach((empId, idx) => {
+    codeByEmpId.set(empId, formatPayrollEmployeeDocumentCode(collectiveCode, idx + 1));
+  });
+
+  const enrichedBreakdown: EmployeePayrollBreakdown[] = params.breakdown.map(item => {
+    const emp = params.employeesById.get(item.employeeId);
+    const employeeSnapshot = emp
+      ? buildPayrollEmployeeSnapshot(emp, item.employeeName, documentIssuedAt)
+      : buildPayrollEmployeeSnapshot({ id: item.employeeId }, item.employeeName, documentIssuedAt);
+    return {
+      ...item,
+      collectiveCode,
+      documentCode: codeByEmpId.get(item.employeeId) || formatPayrollEmployeeDocumentCode(collectiveCode, 1),
+      documentIssuedAt,
+      documentCodeVersion,
+      employeeSnapshot,
+      companySnapshot: { ...companySnapshot }
+    };
+  });
+
+  return {
+    collectiveCode,
+    documentIssuedAt,
+    documentCodeVersion,
+    companySnapshot,
+    breakdown: enrichedBreakdown
+  };
+}
+
+function mapPayrollRecordRowFromPg(row: any, fallbackStudentId?: string, fallbackStudentName?: string): PayrollRecord {
+  const paidEmployeeIds = row.paid_employee_ids
+    ? safeParseJsonField<string[]>(row.paid_employee_ids, undefined as any)
+    : undefined;
+  const employeeBreakdown = row.detalles_empleados
+    ? safeParseJsonField<EmployeePayrollBreakdown[]>(row.detalles_empleados, undefined as any)
+    : undefined;
+  const docMeta = extractPayrollDocumentMetadata(Array.isArray(employeeBreakdown) ? employeeBreakdown : undefined);
+  const record: PayrollRecord = {
+    id: String(row.id),
+    studentId: fallbackStudentId || String(row.alumno_id),
+    studentName: String(row.alumno_nombre || fallbackStudentName || ''),
+    payrollDate: row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString(),
+    periodMonth: Number(row.mes || 1),
+    periodYear: Number(row.anio || new Date().getFullYear()),
+    employeeCount: Number(row.num_empleados || 0),
+    totalGrossSalary: Number(row.total_bruto || 0),
+    totalEmployeeSS: Number(row.total_ss_empleado || 0),
+    totalEmployeeIRPF: Number(row.total_irpf || 0),
+    totalNetSalaryPaid: Number(row.total_liquido || 0),
+    totalCompanySS: Number(row.total_ss_empresa || 0),
+    isProportional: Boolean(row.es_proporcional),
+    status: 'paid',
+    createdAt: row.fecha_creacion
+      ? new Date(row.fecha_creacion).toISOString()
+      : (row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString()),
+    paidEmployeeIds: Array.isArray(paidEmployeeIds) ? paidEmployeeIds : undefined,
+    employeeBreakdown: Array.isArray(employeeBreakdown) ? employeeBreakdown : undefined
+  };
+  if (docMeta.collectiveCode) record.collectiveCode = docMeta.collectiveCode;
+  if (docMeta.documentIssuedAt) record.documentIssuedAt = docMeta.documentIssuedAt;
+  if (docMeta.documentCodeVersion) record.documentCodeVersion = docMeta.documentCodeVersion;
+  if (docMeta.documentCodeOrigin) record.documentCodeOrigin = docMeta.documentCodeOrigin;
+  if (docMeta.companySnapshot) record.companySnapshot = docMeta.companySnapshot;
+  return record;
+}
+
 async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Promise<void> {
   const now = new Date();
   const currentDay = now.getDate();
@@ -8025,6 +8268,13 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
               gender: r.genero,
               age: r.edad,
               role: r.puesto,
+              shift: r.turno !== null && r.turno !== undefined ? Number(r.turno) : undefined,
+              assignedMachineryId: r.maquinaria_asignada_id ? String(r.maquinaria_asignada_id) : undefined,
+              assignedMachineryTitle: r.maquinaria_asignada_titulo ? String(r.maquinaria_asignada_titulo) : undefined,
+              assignedVehicleId: r.vehiculo_asignado_id ? String(r.vehiculo_asignado_id) : undefined,
+              assignedVehicleTitle: r.vehiculo_asignado_titulo ? String(r.vehiculo_asignado_titulo) : undefined,
+              assignedWarehouseIndex: r.almacen_asignado_index !== null && r.almacen_asignado_index !== undefined ? Number(r.almacen_asignado_index) : undefined,
+              vacationDaysTaken: r.dias_vacaciones_disfrutadas !== null && r.dias_vacaciones_disfrutadas !== undefined ? Number(r.dias_vacaciones_disfrutadas) : undefined,
               status: r.estado || 'activo'
             }));
 
@@ -8182,9 +8432,54 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
               );
             }
 
-            // Persist PayrollRecord in PostgreSQL
+            // Capture company snapshot (strictly real available data, never inventing fiscal fields)
+            const profileRes = await client.query(
+              'SELECT id, company_name, level FROM perfiles_empresa WHERE student_id = $1 LIMIT 1',
+              [studentRow.id]
+            );
+            const profileRow = profileRes?.rows?.[0];
+            const companySnapshot = buildPayrollCompanySnapshot({
+              studentId: studentRow.id,
+              accountDisplayName: studentRow.alumno,
+              companyName: profileRow?.company_name ? String(profileRow.company_name) : studentRow.alumno,
+              username: studentRow.usuario ? String(studentRow.usuario) : undefined,
+              accountNumber: studentRow.account_number ? String(studentRow.account_number) : undefined,
+              level: profileRow?.level !== undefined && profileRow?.level !== null
+                ? Number(profileRow.level)
+                : (studentRow.level !== undefined && studentRow.level !== null ? Number(studentRow.level) : undefined),
+              profileId: profileRow?.id ? String(profileRow.id) : undefined,
+              capturedAt: nowIso
+            });
+
+            // Serialize monthly document code sequence globally across concurrent companies/instances
+            // (cooperative transaction-scoped advisory lock; no schema changes required)
+            await client.query(
+              'SELECT pg_advisory_xact_lock($1::int, $2::int)',
+              [PAYROLL_DOC_CODE_ADVISORY_LOCK_NS, currentYear * 100 + currentMonth]
+            );
+            const existingMonthDocsRes = await client.query(
+              'SELECT detalles_empleados FROM registros_nomina WHERE anio = $1 AND mes = $2 AND detalles_empleados IS NOT NULL',
+              [currentYear, currentMonth]
+            );
+            const nextSequence = extractMaxPayrollSequenceFromBreakdowns(
+              existingMonthDocsRes?.rows || [],
+              currentYear,
+              currentMonth
+            ) + 1;
+            const employeesById = new Map<string, any>(unpaidEmployees.map(e => [String(e.id), e]));
+            const docResult = attachPayrollDocumentMetadataAndSnapshots({
+              year: currentYear,
+              month: currentMonth,
+              sequence: nextSequence,
+              issuedAt: nowIso,
+              companySnapshot,
+              breakdown: employeeBreakdown,
+              employeesById
+            });
+
+            // Persist PayrollRecord in PostgreSQL (never overwrite an existing record/codes on conflict)
             const prId = generateId('payroll');
-            const detailsJson = JSON.stringify(employeeBreakdown);
+            const detailsJson = JSON.stringify(docResult.breakdown);
             const paidIdsJson = JSON.stringify(newlyPaidEmployeeIds);
 
             await client.query(
@@ -8193,9 +8488,7 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
                 total_bruto, total_ss_empleado, total_irpf, total_liquido, total_ss_empresa,
                 es_proporcional, detalles_empleados, paid_employee_ids
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-              ON CONFLICT (id) DO UPDATE SET
-                detalles_empleados = EXCLUDED.detalles_empleados,
-                paid_employee_ids = EXCLUDED.paid_employee_ids`,
+              ON CONFLICT (id) DO NOTHING`,
               [prId, studentRow.id, studentRow.alumno, nowIso, currentMonth, currentYear, newlyPaidEmployeeIds.length, totalGross, totalEmployeeSS, totalEmployeeIRPF, totalNetPaid, totalCompanySS, isProportionalPayroll, detailsJson, paidIdsJson]
             );
 
@@ -8327,7 +8620,11 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
                   status: 'paid',
                   createdAt: nowIso,
                   paidEmployeeIds: newlyPaidEmployeeIds,
-                  employeeBreakdown: employeeBreakdown
+                  employeeBreakdown: docResult.breakdown,
+                  collectiveCode: docResult.collectiveCode,
+                  documentIssuedAt: docResult.documentIssuedAt,
+                  documentCodeVersion: docResult.documentCodeVersion,
+                  companySnapshot: docResult.companySnapshot
                 };
                 currentDb.payrollRecords.push(memoryPR);
                 dbDirty = true;
@@ -8694,13 +8991,42 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
       totalNetPaid = Math.round(totalNetPaid * 100) / 100;
       totalCompanySS = Math.round(totalCompanySS * 100) / 100;
 
-      // Register / update PayrollRecord
+      // Register PayrollRecord with immutable snapshots and documentary codes (synchronous local fallback)
+      const issuedAtIso = now.toISOString();
+      const localProfile = (db.companyProfiles || []).find(p => p.studentId === student.id);
+      const localCompanySnapshot = buildPayrollCompanySnapshot({
+        studentId: student.id,
+        accountDisplayName: student.name,
+        companyName: localProfile?.companyName || student.name,
+        username: student.username,
+        accountNumber: student.accountNumber,
+        level: localProfile?.level ?? student.level,
+        profileId: localProfile?.id,
+        nifCif: student.nifCif,
+        capturedAt: issuedAtIso
+      });
+      const localNextSeq = extractMaxPayrollSequenceFromBreakdowns(
+        db.payrollRecords.filter(pr => pr.periodYear === currentYear && pr.periodMonth === currentMonth),
+        currentYear,
+        currentMonth
+      ) + 1;
+      const localEmployeesById = new Map<string, any>(unpaidEmployees.map(e => [String(e.id), e]));
+      const localDocResult = attachPayrollDocumentMetadataAndSnapshots({
+        year: currentYear,
+        month: currentMonth,
+        sequence: localNextSeq,
+        issuedAt: issuedAtIso,
+        companySnapshot: localCompanySnapshot,
+        breakdown: employeeBreakdown,
+        employeesById: localEmployeesById
+      });
+
       const prId = generateId('payroll');
       const newPR: PayrollRecord = {
         id: prId,
         studentId: student.id,
         studentName: student.name,
-        payrollDate: now.toISOString(),
+        payrollDate: issuedAtIso,
         periodMonth: currentMonth,
         periodYear: currentYear,
         employeeCount: unpaidEmployees.length,
@@ -8711,9 +9037,13 @@ async function checkAndProcessAutomatedPayrollAndTaxes(_db?: DatabaseSchema): Pr
         totalCompanySS: totalCompanySS,
         isProportional: isProportionalPayroll,
         status: 'paid',
-        createdAt: now.toISOString(),
+        createdAt: issuedAtIso,
         paidEmployeeIds: newlyPaidEmployeeIds,
-        employeeBreakdown: employeeBreakdown
+        employeeBreakdown: localDocResult.breakdown,
+        collectiveCode: localDocResult.collectiveCode,
+        documentIssuedAt: localDocResult.documentIssuedAt,
+        documentCodeVersion: localDocResult.documentCodeVersion,
+        companySnapshot: localDocResult.companySnapshot
       };
       db.payrollRecords.push(newPR);
 
@@ -15896,25 +16226,9 @@ app.get('/api/company/:studentId', requireAuth, async (req, res) => {
       });
       const studentHiredEmployees = (pgEmpRes?.rows || []).map(mapHiredEmployeeRow);
       const purchasedVehicles = (pgVehRes?.rows || []).map(mapVehicleRowFromPg);
-      const studentPayrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) => ({
-        id: String(row.id),
-        studentId: String(row.alumno_id),
-        studentName: String(row.alumno_nombre || ''),
-        payrollDate: row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString(),
-        periodMonth: Number(row.mes || 1),
-        periodYear: Number(row.anio || new Date().getFullYear()),
-        employeeCount: Number(row.num_empleados || 0),
-        totalGrossSalary: Number(row.total_bruto || 0),
-        totalEmployeeSS: Number(row.total_ss_empleado || 0),
-        totalEmployeeIRPF: Number(row.total_irpf || 0),
-        totalNetSalaryPaid: Number(row.total_liquido || 0),
-        totalCompanySS: Number(row.total_ss_empresa || 0),
-        isProportional: Boolean(row.es_proporcional),
-        status: 'paid',
-        createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : (row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString()),
-        employeeBreakdown: row.detalles_empleados ? safeParseJsonField<any[]>(row.detalles_empleados, undefined as any) : undefined,
-        paidEmployeeIds: row.paid_employee_ids ? safeParseJsonField<string[]>(row.paid_employee_ids, undefined as any) : undefined
-      }));
+      const studentPayrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) =>
+        mapPayrollRecordRowFromPg(row)
+      );
       const studentTaxObligations: TaxObligation[] = (pgTaxRes?.rows || []).map((row: any) => ({
         id: String(row.id),
         studentId: String(row.alumno_id),
@@ -20666,25 +20980,9 @@ async function buildStudentPgAuditSnapshot(studentId: string): Promise<DatabaseS
     studentId: canonicalId
   }));
 
-  const payrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) => ({
-    id: String(row.id),
-    studentId: canonicalId,
-    studentName: String(row.alumno_nombre || canon.alumno),
-    payrollDate: row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString(),
-    periodMonth: Number(row.mes || 1),
-    periodYear: Number(row.anio || new Date().getFullYear()),
-    employeeCount: Number(row.num_empleados || 0),
-    totalGrossSalary: Number(row.total_bruto || 0),
-    totalEmployeeSS: Number(row.total_ss_empleado || 0),
-    totalEmployeeIRPF: Number(row.total_irpf || 0),
-    totalNetSalaryPaid: Number(row.total_liquido || 0),
-    totalCompanySS: Number(row.total_ss_empresa || 0),
-    isProportional: Boolean(row.es_proporcional),
-    status: 'paid',
-    createdAt: row.fecha_creacion ? new Date(row.fecha_creacion).toISOString() : (row.fecha_nomina ? new Date(row.fecha_nomina).toISOString() : new Date().toISOString()),
-    employeeBreakdown: row.detalles_empleados ? safeParseJsonField<any[]>(row.detalles_empleados, undefined as any) : undefined,
-    paidEmployeeIds: row.paid_employee_ids ? safeParseJsonField<string[]>(row.paid_employee_ids, undefined as any) : undefined
-  }));
+  const payrollRecords: PayrollRecord[] = (pgPayrollRes?.rows || []).map((row: any) =>
+    mapPayrollRecordRowFromPg(row, canonicalId, canon.alumno)
+  );
 
   const transfers: Transfer[] = (pgMovRes?.rows || []).map((r: any) => {
     const rawSender = r.sender_id ? String(r.sender_id) : (r.cuenta_id ? String(r.cuenta_id) : '');
@@ -26965,6 +27263,128 @@ app.get('/api/student/employees', requireAuth, async (req, res) => {
     effectiveStudentId ? String(e.studentId) === effectiveStudentId : authUser.role === 'teacher'
   );
   return res.json({ success: true, employees: list });
+});
+
+app.get('/api/student/payrolls', requireAuth, async (req, res) => {
+  const authUser = (req as any).authUser as AuthenticatedUser | undefined;
+  if (!authUser) {
+    return res.status(401).json({ error: 'No autorizado: se requiere una sesión válida.' });
+  }
+
+  const rawReqStudentId = req.query?.studentId || req.query?.userId || req.query?.companyId;
+  const requestedStudentId = rawReqStudentId ? String(rawReqStudentId).trim() : '';
+  if (authUser.role !== 'teacher' && requestedStudentId && requestedStudentId !== authUser.id) {
+    console.warn(`[Security Alert N1] Usuario ${authUser.id} intentó consultar nóminas de ${requestedStudentId}`);
+    return res.status(403).json({ error: 'Acceso denegado: no tienes permiso para consultar las nóminas de otra empresa.' });
+  }
+  const effectiveStudentId = authUser.role === 'teacher' ? requestedStudentId : authUser.id;
+
+  const rawMonth = req.query?.month ?? req.query?.mes;
+  let filterMonth: number | null = null;
+  if (rawMonth !== undefined && rawMonth !== null && String(rawMonth).trim() !== '') {
+    const parsedMonth = Number(String(rawMonth).trim());
+    if (!Number.isInteger(parsedMonth) || parsedMonth < 1 || parsedMonth > 12) {
+      return res.status(400).json({ error: 'Parámetro month inválido: debe ser un entero entre 1 y 12.' });
+    }
+    filterMonth = parsedMonth;
+  }
+
+  const rawYear = req.query?.year ?? req.query?.anio;
+  let filterYear: number | null = null;
+  if (rawYear !== undefined && rawYear !== null && String(rawYear).trim() !== '') {
+    const parsedYear = Number(String(rawYear).trim());
+    if (!Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
+      return res.status(400).json({ error: 'Parámetro year inválido: debe ser un entero entre 2000 y 2100.' });
+    }
+    filterYear = parsedYear;
+  }
+
+  if (dbPool) {
+    try {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      let resolvedStudentFilter: string | null = null;
+
+      if (effectiveStudentId) {
+        const canonicalId = await resolveStudentFilterIdInPg(effectiveStudentId);
+        resolvedStudentFilter = canonicalId;
+        params.push(canonicalId);
+        conditions.push(`alumno_id = $${params.length}`);
+      }
+      if (filterMonth !== null) {
+        params.push(filterMonth);
+        conditions.push(`mes = $${params.length}`);
+      }
+      if (filterYear !== null) {
+        params.push(filterYear);
+        conditions.push(`anio = $${params.length}`);
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const queryRes = await safeDbQuery(
+        `SELECT id, alumno_id, alumno_nombre, fecha_nomina, mes, anio, num_empleados,
+                total_bruto, total_ss_empleado, total_irpf, total_liquido, total_ss_empresa,
+                es_proporcional, fecha_creacion, detalles_empleados, paid_employee_ids
+         FROM registros_nomina
+         ${whereClause}
+         ORDER BY anio DESC, mes DESC, fecha_nomina DESC, fecha_creacion DESC`,
+        params
+      );
+      if (!queryRes || !Array.isArray(queryRes.rows)) {
+        return res.status(503).json({ error: 'Error al consultar las nóminas en la base de datos.' });
+      }
+      const payrolls = queryRes.rows.map((row: any) => mapPayrollRecordRowFromPg(row));
+      return res.json({
+        success: true,
+        payrolls,
+        count: payrolls.length,
+        filters: {
+          studentId: resolvedStudentFilter,
+          month: filterMonth,
+          year: filterYear
+        }
+      });
+    } catch (err) {
+      console.error('[GET /api/student/payrolls PG Error]:', err);
+      return res.status(503).json({ error: 'Error al consultar las nóminas en la base de datos.' });
+    }
+  }
+
+  const db = readDb();
+  const payrolls = (db.payrollRecords || [])
+    .filter(pr => {
+      if (effectiveStudentId && String(pr.studentId) !== effectiveStudentId) return false;
+      if (!effectiveStudentId && authUser.role !== 'teacher') return false;
+      if (filterMonth !== null && Number(pr.periodMonth) !== filterMonth) return false;
+      if (filterYear !== null && Number(pr.periodYear) !== filterYear) return false;
+      return true;
+    })
+    .map(pr => {
+      const meta = extractPayrollDocumentMetadata(pr.employeeBreakdown);
+      const projected: PayrollRecord = { ...pr };
+      if (!projected.collectiveCode && meta.collectiveCode) projected.collectiveCode = meta.collectiveCode;
+      if (!projected.documentIssuedAt && meta.documentIssuedAt) projected.documentIssuedAt = meta.documentIssuedAt;
+      if (!projected.documentCodeVersion && meta.documentCodeVersion) projected.documentCodeVersion = meta.documentCodeVersion;
+      if (!projected.documentCodeOrigin && meta.documentCodeOrigin) projected.documentCodeOrigin = meta.documentCodeOrigin;
+      if (!projected.companySnapshot && meta.companySnapshot) projected.companySnapshot = meta.companySnapshot;
+      return projected;
+    })
+    .sort((a, b) => {
+      if (b.periodYear !== a.periodYear) return b.periodYear - a.periodYear;
+      if (b.periodMonth !== a.periodMonth) return b.periodMonth - a.periodMonth;
+      return Date.parse(b.payrollDate) - Date.parse(a.payrollDate);
+    });
+
+  return res.json({
+    success: true,
+    payrolls,
+    count: payrolls.length,
+    filters: {
+      studentId: effectiveStudentId || null,
+      month: filterMonth,
+      year: filterYear
+    }
+  });
 });
 
 app.put('/api/student/employees/:id/assign-machinery', requireAuth, async (req, res) => {

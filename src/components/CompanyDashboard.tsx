@@ -74,10 +74,12 @@ import {
   Boxes,
   Plus,
   Trash2,
+  Archive,
 } from "lucide-react";
 import DocumentViewerModal, {
   DocumentViewerData,
 } from "./DocumentViewerModal.js";
+import PayrollHistorySection from "./PayrollHistorySection.js";
 import LoanAmortizationTable from "./LoanAmortizationTable.js";
 import Footer from "./Footer.js";
 import { NaveFloorPlanViewer } from "./NaveFloorPlanViewer.js";
@@ -556,8 +558,45 @@ function buildCompanyDataFromSession(
     purchasedVehicles,
     hiredEmployees,
     naveFloorPlans: session.company?.floorPlans || [],
-    payrollRecords: [],
-    taxObligations: [],
+    payrollRecords: Array.isArray((session as any).payrollRecords)
+      ? ((session as any).payrollRecords as PayrollRecord[])
+      : Array.isArray((session.company as any)?.payrollRecords)
+        ? ((session.company as any).payrollRecords as PayrollRecord[])
+        : [],
+    taxObligations: Array.isArray((session as any).taxObligations)
+      ? ((session as any).taxObligations as TaxObligation[])
+      : Array.isArray((session.company as any)?.taxObligations)
+        ? ((session.company as any).taxObligations as TaxObligation[])
+        : [],
+  };
+}
+
+export function mergeSessionCompanyData(
+  prev: CompanyDataResponse | null,
+  session: StudentSessionData,
+  activeUser: User,
+): CompanyDataResponse {
+  const computed = buildCompanyDataFromSession(session, activeUser);
+  const isSameCompany = Boolean(prev && prev.company?.id === activeUser.id);
+  const sessionHasPayrolls =
+    Array.isArray((session as any).payrollRecords) ||
+    Array.isArray((session.company as any)?.payrollRecords);
+  const sessionHasTaxes =
+    Array.isArray((session as any).taxObligations) ||
+    Array.isArray((session.company as any)?.taxObligations);
+
+  return {
+    ...computed,
+    payrollRecords: sessionHasPayrolls
+      ? computed.payrollRecords || []
+      : isSameCompany
+        ? prev?.payrollRecords || []
+        : [],
+    taxObligations: sessionHasTaxes
+      ? computed.taxObligations || []
+      : isSameCompany
+        ? prev?.taxObligations || []
+        : [],
   };
 }
 
@@ -606,6 +645,25 @@ export default function CompanyDashboard({
     | "muebles_informatica"
     | "inventory"
   >(initialTab);
+  const [employeesSubTab, setEmployeesSubTab] = useState<"current" | "history">(
+    "current",
+  );
+  const payrollHistoryCacheRef = useRef<Map<string, PayrollRecord[]>>(
+    new Map(),
+  );
+  const handleUnfilteredPayrollsLoaded = useCallback(
+    (records: PayrollRecord[], forStudentId: string) => {
+      if (activeUserIdRef.current !== forStudentId) return;
+      setData((prev) => {
+        if (!prev || prev.company?.id !== forStudentId) return prev;
+        return {
+          ...prev,
+          payrollRecords: records,
+        };
+      });
+    },
+    [],
+  );
 
   const VEHICLES_CACHE_KEY = "fleet";
   const initialCachedVehicles = currentUser?.id
@@ -1842,9 +1900,11 @@ export default function CompanyDashboard({
     }
   };
 
-  // Reset fallback attempt ref when user changes
+  // Reset fallback attempt ref and memory payroll history cache when user changes
   useEffect(() => {
     fallbackAttemptedRef.current = false;
+    payrollHistoryCacheRef.current.clear();
+    setEmployeesSubTab("current");
   }, [currentUser.id]);
 
   const currentUserRef = useRef(currentUser);
@@ -1856,20 +1916,7 @@ export default function CompanyDashboard({
   useEffect(() => {
     if (sessionData) {
       const activeUser = currentUserRef.current;
-      setData((prev) => {
-        const computed = buildCompanyDataFromSession(sessionData, activeUser);
-        return {
-          ...computed,
-          payrollRecords:
-            prev?.payrollRecords && prev.payrollRecords.length > 0
-              ? prev.payrollRecords
-              : (computed.payrollRecords || []),
-          taxObligations:
-            prev?.taxObligations && prev.taxObligations.length > 0
-              ? prev.taxObligations
-              : (computed.taxObligations || []),
-        };
-      });
+      setData((prev) => mergeSessionCompanyData(prev, sessionData, activeUser));
 
       const contracts = sessionData.electricity?.contracts || [];
       setElectricityContracts(contracts);
@@ -2794,125 +2841,6 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
     } else {
       setError("No tienes personal logístico sin asignar disponible para este almacén.");
     }
-  };
-
-  const handleDownloadPayrollCsv = () => {
-    if (!data || !data.hiredEmployees || data.hiredEmployees.length === 0)
-      return;
-
-    const currentMonthStr = new Date().toLocaleDateString("es-ES", {
-      month: "long",
-      year: "numeric",
-    });
-    const hiredList = data.hiredEmployees.filter(
-      (e) => e.status !== "despedido",
-    );
-
-    const headers = [
-      "Empleado",
-      "Edad",
-      "Fecha contratación",
-      "Maquinaria asignada",
-      "Turno",
-      "Sueldo bruto (€)",
-      "IRPF retenido 17% (€)",
-      "SS empleado 6,48% (€)",
-      "Sueldo neto (€)",
-      "SS empresa 75% (€)",
-      "Coste total empresa (€)",
-    ];
-
-    let csvContent = `DETALLE DE NÓMINAS DEL MES ACTUAL (${currentMonthStr.toUpperCase()})\n`;
-    csvContent += `Empresa: ${currentUser.name}\n`;
-    csvContent += `CIF / NIF: ${currentUser.nifCif || "B-99887766"}\n`;
-    csvContent += `Fecha generación: ${new Date().toLocaleDateString("es-ES")}\n\n`;
-
-    csvContent += headers.join(";") + "\n";
-
-    let totalGross = 0;
-    let totalIrpf = 0;
-    let totalSsEmp = 0;
-    let totalNet = 0;
-    let totalSsComp = 0;
-    let totalCost = 0;
-
-    hiredList.forEach((e) => {
-      const gross = e.grossSalaryMonthly;
-      const irpf = Math.round(gross * 0.17 * 100) / 100;
-      const ssEmp = Math.round(gross * 0.0648 * 100) / 100;
-      const net = Math.round((gross - irpf - ssEmp) * 100) / 100;
-      const ssComp = Math.round(gross * 0.75 * 100) / 100;
-      const cost = Math.round((gross + ssComp) * 100) / 100;
-
-      totalGross += gross;
-      totalIrpf += irpf;
-      totalSsEmp += ssEmp;
-      totalNet += net;
-      totalSsComp += ssComp;
-      totalCost += cost;
-
-      const mac = data.machineryAcquisitions?.find(
-        (m) => m.id === e.assignedMachineryId,
-      );
-      const macTitle = mac
-        ? `${mac.title || mac.lineTitle} (${mac.installationNaveTitle})`
-        : "Sin asignar";
-      const shiftText =
-        e.shift === 1
-          ? "Turno mañana"
-          : e.shift === 2
-            ? "Turno tarde"
-            : e.shift === 3
-              ? "Turno noche"
-              : "Por defecto";
-
-      const row = [
-        `"${e.employeeName}"`,
-        e.age,
-        `"${new Date(e.hireDate).toLocaleDateString("es-ES")}"`,
-        `"${macTitle}"`,
-        `"${shiftText}"`,
-        formatNumber(gross),
-        formatNumber(irpf),
-        formatNumber(ssEmp),
-        formatNumber(net),
-        formatNumber(ssComp),
-        formatNumber(cost),
-      ];
-      csvContent += row.join(";") + "\n";
-    });
-
-    // Add totals row
-    csvContent += "\n";
-    const totalsRow = [
-      '"TOTALES PLANTILLA"',
-      '""',
-      '""',
-      '""',
-      '""',
-      formatNumber(totalGross),
-      formatNumber(totalIrpf),
-      formatNumber(totalSsEmp),
-      formatNumber(totalNet),
-      formatNumber(totalSsComp),
-      formatNumber(totalCost),
-    ];
-    csvContent += totalsRow.join(";") + "\n";
-
-    // Trigger download
-    const blob = new Blob(["\uFEFF" + csvContent], {
-      type: "text/csv;charset=utf-8;",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute(
-      "download",
-      `detalle_nominas_${currentUser.username}_${new Date().toISOString().slice(0, 7)}.csv`,
-    );
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   return (
@@ -5219,6 +5147,58 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
 
                   return (
                     <div className="space-y-6">
+                      {/* SUBSELECTOR: PLANTILLA ACTUAL VS HISTÓRICO DE NÓMINAS */}
+                      <div className="bg-white rounded-2xl p-2 border border-slate-200/80 shadow-xs flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+                          <button
+                            type="button"
+                            onClick={() => setEmployeesSubTab("current")}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                              employeesSubTab === "current"
+                                ? "bg-white text-slate-900 shadow-xs"
+                                : "text-slate-600 hover:text-slate-900"
+                            }`}
+                          >
+                            <Users className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Plantilla actual ({activeHiredList.length})</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEmployeesSubTab("history")}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                              employeesSubTab === "history"
+                                ? "bg-white text-slate-900 shadow-xs"
+                                : "text-slate-600 hover:text-slate-900"
+                            }`}
+                          >
+                            <Archive className="w-3.5 h-3.5 text-indigo-600" />
+                            <span>Histórico de nóminas emitidas</span>
+                          </button>
+                        </div>
+                        <span className="text-xs text-slate-500 px-2">
+                          {employeesSubTab === "current"
+                            ? "Previsión estimada del mes en curso y gestión de plantilla"
+                            : "Ejecuciones oficiales emitidas, descarga colectiva e individual en PDF"}
+                        </span>
+                      </div>
+
+                      {employeesSubTab === "history" ? (
+                        <PayrollHistorySection
+                          studentId={currentUser.id}
+                          companyName={
+                            currentUser.name || data?.company?.name || "Empresa"
+                          }
+                          sessionToken={currentUser.sessionToken}
+                          cacheRef={payrollHistoryCacheRef}
+                          onOpenDocument={(docData) =>
+                            setActiveDocumentModal(docData)
+                          }
+                          onUnfilteredPayrollsLoaded={
+                            handleUnfilteredPayrollsLoaded
+                          }
+                        />
+                      ) : (
+                        <>
                       {/* SUCCESS DISMISSAL BANNER */}
                       {dismissSuccessMessage && (
                         <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 px-4 py-3 rounded-2xl text-xs font-semibold flex items-center justify-between shadow-xs">
@@ -5266,15 +5246,6 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                             </p>
                           </div>
                           <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-                            <button
-                              onClick={handleDownloadPayrollCsv}
-                              disabled={activeHiredList.length === 0}
-                              className="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
-                              title="Descargar detalle completo de las nóminas del mes actual"
-                            >
-                              <Download className="w-3.5 h-3.5 text-emerald-300" />
-                              <span>Descargar nóminas (CSV)</span>
-                            </button>
                             <span className="text-xs bg-blue-50 text-blue-900 px-3 py-1 rounded-full font-bold border border-blue-200">
                               Gastos Corrientes de Personal
                             </span>
@@ -6121,6 +6092,8 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                             </table>
                           </div>
                         </div>
+                      )}
+                        </>
                       )}
                     </div>
                   );

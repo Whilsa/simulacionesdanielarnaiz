@@ -1128,6 +1128,42 @@ export interface UnifiedMonthlyInvoice {
   status: 'pagado';
 }
 
+export interface PayrollEmployeeSnapshot {
+  employeeId: string;
+  employeeName: string;
+  jobOfferId?: string;
+  role?: JobRole | string;
+  gender?: 'hombre' | 'mujer' | string;
+  shift?: number;
+  hireDate?: string;
+  age?: number;
+  baseMonthlyGross?: number;
+  statusAtIssuance?: 'activo' | 'despedido' | string;
+  assignedMachineryId?: string;
+  assignedMachineryTitle?: string;
+  assignedVehicleId?: string;
+  assignedVehicleTitle?: string;
+  assignedWarehouseIndex?: number;
+  vacationDaysTaken?: number;
+  capturedAt?: string;
+}
+
+export interface PayrollCompanySnapshot {
+  studentId: string;
+  companyName: string;
+  accountDisplayName?: string;
+  username?: string;
+  accountNumber?: string;
+  level?: number;
+  profileId?: string;
+  nifCif?: string;
+  address?: string;
+  ccc?: string;
+  capturedAt?: string;
+}
+
+export type PayrollDocumentCodeOrigin = 'issued' | 'retrospective_archive' | string;
+
 export interface EmployeePayrollBreakdown {
   employeeId: string;
   employeeName: string;
@@ -1141,6 +1177,14 @@ export interface EmployeePayrollBreakdown {
   totalMonthDays?: number;
   transferId?: string;
   paidAt?: string;
+  // Optional documentary metadata & immutable historical snapshots (absent on legacy records)
+  collectiveCode?: string;
+  documentCode?: string;
+  documentIssuedAt?: string;
+  documentCodeVersion?: string;
+  documentCodeOrigin?: PayrollDocumentCodeOrigin;
+  employeeSnapshot?: PayrollEmployeeSnapshot;
+  companySnapshot?: PayrollCompanySnapshot;
 }
 
 export interface PayrollRecord {
@@ -1161,6 +1205,12 @@ export interface PayrollRecord {
   createdAt: string;
   paidEmployeeIds?: string[];
   employeeBreakdown?: EmployeePayrollBreakdown[];
+  // Optional documentary metadata & immutable company snapshot projected from JSONB (absent on legacy records)
+  collectiveCode?: string;
+  documentIssuedAt?: string;
+  documentCodeVersion?: string;
+  documentCodeOrigin?: PayrollDocumentCodeOrigin;
+  companySnapshot?: PayrollCompanySnapshot;
 }
 
 export interface TaxObligation {
