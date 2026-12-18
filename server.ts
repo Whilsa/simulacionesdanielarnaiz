@@ -1362,25 +1362,57 @@ function normalizeItemsArrayFromOrderRow(row: any): any[] | null {
   return null;
 }
 
-function isExcludedOrderForInventoryHistory(row: any): OrderHistoryExclusionResult {
-  if (!row || typeof row !== 'object') {
-    return { excluded: true, reason: 'invalid_row' };
-  }
-  const orderId = String(row.id || '').trim();
-  const announcementId = String(row.announcement_id || '').trim();
-  const sellerId = String(row.seller_id || '').trim();
-  const buyerId = String(row.alumno_id || '').trim();
-  const materialType = String(row.materia_tipo || '').trim().toLowerCase();
-  const estado = String(row.estado || '').trim().toLowerCase();
-  const rawItemsStr = typeof row.items === 'string'
-    ? row.items
-    : (row.items ? JSON.stringify(row.items) : '');
+function isManualChatInvoiceOrder(orderLike: any): boolean {
+  if (!orderLike || typeof orderLike !== 'object') return false;
+  const announcementId = String(orderLike.announcement_id ?? orderLike.announcementId ?? '').trim();
+  const annLower = announcementId.toLowerCase();
+  const sourceLower = String(orderLike.source ?? '').trim().toLowerCase();
+  const noteLower = String(orderLike.note ?? orderLike.nota ?? '').trim().toLowerCase();
 
-  if (!orderId) {
-    return { excluded: true, reason: 'missing_order_id' };
+  if (
+    orderLike.isDirectMessageInvoice === true ||
+    orderLike.isChatInvoice === true ||
+    orderLike.is_direct_message_invoice === true ||
+    orderLike.is_chat_invoice === true ||
+    sourceLower === 'chat'
+  ) {
+    return true;
   }
 
-  // Exclude synthetic transport & fuel invoices (including transfer-stock transport invoices)
+  if (announcementId === 'manual_invoice' || annLower.startsWith('manual')) {
+    return true;
+  }
+
+  if (noteLower.includes('factura emitida manualmente por chat')) {
+    return true;
+  }
+
+  const parsedItems = normalizeItemsArrayFromOrderRow(orderLike);
+  if (parsedItems && parsedItems.length > 0) {
+    for (const item of parsedItems) {
+      const itemAnnId = String(item?.announcementId ?? item?.announcement_id ?? '').trim().toLowerCase();
+      if (itemAnnId === 'manual_item' || itemAnnId === 'manual_invoice' || itemAnnId.startsWith('manual')) {
+        return true;
+      }
+    }
+  }
+
+  if (typeof orderLike.items === 'string') {
+    if (orderLike.items.includes('manual_invoice') || orderLike.items.includes('manual_item')) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isNonPhysicalServiceOrder(orderLike: any): boolean {
+  if (!orderLike || typeof orderLike !== 'object') return false;
+  const orderId = String(orderLike.id ?? '').trim();
+  const announcementId = String(orderLike.announcement_id ?? orderLike.announcementId ?? '').trim();
+  const sellerId = String(orderLike.seller_id ?? orderLike.sellerId ?? '').trim();
+  const materialType = String(orderLike.materia_tipo ?? orderLike.materialType ?? '').trim().toLowerCase();
+
   if (
     orderId.startsWith('rmord_trans_') ||
     announcementId.startsWith('trans-inv-') ||
@@ -1388,16 +1420,67 @@ function isExcludedOrderForInventoryHistory(row: any): OrderHistoryExclusionResu
     INVENTORY_MOVEMENT_NON_MERCH_SELLER_IDS.has(sellerId) ||
     INVENTORY_MOVEMENT_NON_MERCH_TYPES.has(materialType)
   ) {
+    return true;
+  }
+
+  const parsedItems = normalizeItemsArrayFromOrderRow(orderLike);
+  if (parsedItems && parsedItems.length > 0) {
+    const allItemsNonPhysical = parsedItems.every((item) => {
+      const itemAnnId = String(item?.announcementId ?? item?.announcement_id ?? '').trim();
+      const itemMatType = String(item?.materialType ?? item?.materia_tipo ?? '').trim().toLowerCase();
+      return (
+        itemAnnId.startsWith('trans-inv-') ||
+        itemAnnId.startsWith('gaso-inv-') ||
+        INVENTORY_MOVEMENT_NON_MERCH_TYPES.has(itemMatType)
+      );
+    });
+    if (allItemsNonPhysical) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isManualOrNonPhysicalOrder(orderLike: any): boolean {
+  return isManualChatInvoiceOrder(orderLike) || isNonPhysicalServiceOrder(orderLike);
+}
+
+function isOrderEligibleForInventoryCredit(orderLike: any): boolean {
+  if (!orderLike || typeof orderLike !== 'object') return false;
+  if (isManualOrNonPhysicalOrder(orderLike)) return false;
+  return true;
+}
+
+function resolveMappedOrderInventoryCredited(row: any): boolean {
+  if (!row || typeof row !== 'object') return false;
+  if (isManualOrNonPhysicalOrder(row)) return false;
+  if (row.inventory_credited !== null && row.inventory_credited !== undefined) {
+    return Boolean(row.inventory_credited);
+  }
+  return false;
+}
+
+function isExcludedOrderForInventoryHistory(row: any): OrderHistoryExclusionResult {
+  if (!row || typeof row !== 'object') {
+    return { excluded: true, reason: 'invalid_row' };
+  }
+  const orderId = String(row.id || '').trim();
+  const sellerId = String(row.seller_id || '').trim();
+  const buyerId = String(row.alumno_id || '').trim();
+  const estado = String(row.estado || '').trim().toLowerCase();
+
+  if (!orderId) {
+    return { excluded: true, reason: 'missing_order_id' };
+  }
+
+  // Exclude synthetic transport & fuel invoices (including transfer-stock transport invoices)
+  if (isNonPhysicalServiceOrder(row)) {
     return { excluded: true, reason: 'non_merchandise_transport_or_fuel' };
   }
 
   // Exclude manual chat invoices
-  if (
-    announcementId === 'manual_invoice' ||
-    announcementId.startsWith('manual') ||
-    rawItemsStr.includes('manual_invoice') ||
-    rawItemsStr.includes('manual_item')
-  ) {
+  if (isManualChatInvoiceOrder(row)) {
     return { excluded: true, reason: 'manual_chat_invoice' };
   }
 
@@ -5008,10 +5091,10 @@ async function restoreFullLocalCacheFromSupabase(
                   ? JSON.parse(row.negotiation_history)
                   : row.negotiation_history
                 : undefined,
-              inventoryCredited:
-                row.inventory_credited !== null && row.inventory_credited !== undefined
-                  ? Boolean(row.inventory_credited)
-                  : ['entregado', 'finalizado', 'facturado'].includes(String(row.estado)),
+              inventoryCredited: resolveMappedOrderInventoryCredited(row),
+              isDirectMessageInvoice: isManualChatInvoiceOrder(row),
+              isChatInvoice: isManualChatInvoiceOrder(row),
+              source: isManualChatInvoiceOrder(row) ? 'chat' : undefined,
               destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined,
             };
           })
@@ -5899,6 +5982,7 @@ function deductRawMaterialFromSellerInv(sellerInv: any, materialType: string, to
 
 function processStockDeductionForOrder(db: DatabaseSchema, order: any) {
   if (!order) return;
+  if (isManualOrNonPhysicalOrder(order)) return;
   if (order.stockDeducted) return; // Prevent duplicate deductions
   order.stockDeducted = true;
 
@@ -6039,6 +6123,10 @@ function checkAndCalculateProduction(
   if (!db.rawMaterialOrders) db.rawMaterialOrders = [];
 
   const now = new Date();
+  const studentUser = (db.users || []).find(
+    u => u.id === studentId || u.username?.toLowerCase() === studentId.toLowerCase()
+  );
+  const studentLevel = Number(studentUser?.level ?? 1);
 
   let inv = db.rawMaterialInventories.find(i => i.studentId === studentId);
   if (!inv) {
@@ -6058,6 +6146,12 @@ function checkAndCalculateProduction(
 
   if (!inv.naveInventories) {
     inv.naveInventories = {};
+  }
+
+  // FASE P1 (Decisión D / Bloque F): la simulación de fabricación solo aplica al Nivel 1.
+  // Para Nivel 2 y Nivel 3, devolver el inventario intacto sin ejecutar fabricación ni tocar pedidos.
+  if (studentLevel !== 1) {
+    return inv;
   }
 
   const studentNaves = (db.acquisitions || []).filter(a =>
@@ -6380,152 +6474,8 @@ function checkAndCalculateProduction(
     inv.updatedAt = now.toISOString();
   }
 
-  // 2. NOW credit raw materials to student nave inventory for newly arrived/delivered orders
-  for (const ord of db.rawMaterialOrders) {
-    if (ord.studentId === studentId && ['aprobado', 'entregado', 'finalizado', 'facturado'].includes(ord.status)) {
-      const ordBuyer = db.users.find(u => u.id === ord.studentId);
-      const buyerLevel = ordBuyer?.level || 1;
-      const isL1Raw = buyerLevel === 1 && (
-        ['hierro', 'metal', 'plastico', 'epoxi'].includes(ord.materialType) ||
-        ord.sellerId === 'proveedor-materia-prima' || ord.sellerId === 'profesor-1' ||
-        (ord.items && ord.items.some(i => ['hierro', 'metal', 'plastico', 'epoxi'].includes(i.materialType))) ||
-        (ord.materialType && ord.materialType !== 'producto_final')
-      );
-
-      const delivTime = ord.estimatedDeliveryAt ? new Date(ord.estimatedDeliveryAt) : now;
-      const isReadyToDeliver = isL1Raw || now >= delivTime || ord.status !== 'aprobado';
-
-      if (isReadyToDeliver && !ord.inventoryCredited) {
-        if (ord.status === 'aprobado') {
-          ord.status = 'entregado';
-          ord.deliveredAt = ord.deliveredAt || now.toISOString();
-        }
-        ord.inventoryCredited = true;
-
-        const destNaveId = (ord as any).destinationNaveId || (ord as any).targetNaveId || primaryNaveId;
-        const targetNaveInv = getNaveInv(destNaveId);
-
-        if (ord.items && ord.items.length > 0) {
-          for (const item of ord.items) {
-            const mType = item.materialType || ord.materialType;
-            const itemTitleLower = (item.materialTitle || ord.materialTitle || '').toLowerCase();
-            const isRods = itemTitleLower.includes('varilla') || (mType as string) === 'varilla';
-            const isScrewdriver = itemTitleLower.includes('destornillador') || (!isRods && mType === 'producto_final');
-
-            if (isRods) {
-              const qty = item.quantity || (item.totalKg ? Math.round(item.totalKg / 0.1) : 0) || 0;
-              if (itemTitleLower.includes('plana') || itemTitleLower.includes('metal')) {
-                (targetNaveInv as any).producedFlatRodsUnits = ((targetNaveInv as any).producedFlatRodsUnits || 0) + qty;
-                (targetNaveInv as any).producedMetalRodsUnits = ((targetNaveInv as any).producedMetalRodsUnits || 0) + qty;
-              } else {
-                (targetNaveInv as any).producedStarRodsUnits = ((targetNaveInv as any).producedStarRodsUnits || 0) + qty;
-                (targetNaveInv as any).producedIronRodsUnits = ((targetNaveInv as any).producedIronRodsUnits || 0) + qty;
-              }
-              targetNaveInv.producedRodsUnits = (targetNaveInv.producedRodsUnits || 0) + qty;
-            } else if (isScrewdriver) {
-              const qty = item.quantity || (item.totalKg ? Math.round(item.totalKg / 0.1) : 0) || 0;
-              if (itemTitleLower.includes('plana') || itemTitleLower.includes('metal')) {
-                (targetNaveInv as any).flatScrewdriversUnits = ((targetNaveInv as any).flatScrewdriversUnits || 0) + qty;
-                (targetNaveInv as any).metalScrewdriversUnits = ((targetNaveInv as any).metalScrewdriversUnits || 0) + qty;
-              } else {
-                (targetNaveInv as any).starScrewdriversUnits = ((targetNaveInv as any).starScrewdriversUnits || 0) + qty;
-                (targetNaveInv as any).ironScrewdriversUnits = ((targetNaveInv as any).ironScrewdriversUnits || 0) + qty;
-              }
-              targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
-            } else if (mType === 'hierro' || itemTitleLower.includes('hierro')) {
-              targetNaveInv.ironKg = (targetNaveInv.ironKg || 0) + (item.totalKg || 0);
-            } else if (mType === 'metal' || itemTitleLower.includes('metal')) {
-              targetNaveInv.metalKg = (targetNaveInv.metalKg || 0) + (item.totalKg || 0);
-            } else if (mType === 'plastico' || itemTitleLower.includes('plástico') || itemTitleLower.includes('plastico')) {
-              targetNaveInv.plasticKg = (targetNaveInv.plasticKg || 0) + (item.totalKg || 0);
-            } else if (mType === 'epoxi' || itemTitleLower.includes('epoxi')) {
-              targetNaveInv.epoxiKg = (targetNaveInv.epoxiKg || 0) + (item.totalKg || 0);
-            }
-          }
-        } else {
-          const mType = ord.materialType;
-          const titleLower = (ord.materialTitle || '').toLowerCase();
-          const isRods = titleLower.includes('varilla') || (mType as string) === 'varilla';
-          const isScrewdriver = titleLower.includes('destornillador') || (!isRods && mType === 'producto_final');
-
-          if (isRods) {
-            const qty = ord.quantity || (ord.totalKg ? Math.round(ord.totalKg / 0.1) : 0) || 0;
-            if (titleLower.includes('plana') || titleLower.includes('metal')) {
-              (targetNaveInv as any).producedFlatRodsUnits = ((targetNaveInv as any).producedFlatRodsUnits || 0) + qty;
-              (targetNaveInv as any).producedMetalRodsUnits = ((targetNaveInv as any).producedMetalRodsUnits || 0) + qty;
-            } else {
-              (targetNaveInv as any).producedStarRodsUnits = ((targetNaveInv as any).producedStarRodsUnits || 0) + qty;
-              (targetNaveInv as any).producedIronRodsUnits = ((targetNaveInv as any).producedIronRodsUnits || 0) + qty;
-            }
-            targetNaveInv.producedRodsUnits = (targetNaveInv.producedRodsUnits || 0) + qty;
-          } else if (isScrewdriver) {
-            const qty = ord.quantity || (ord.totalKg ? Math.round(ord.totalKg / 0.1) : 0) || 0;
-            if (titleLower.includes('plana') || titleLower.includes('metal')) {
-              (targetNaveInv as any).flatScrewdriversUnits = ((targetNaveInv as any).flatScrewdriversUnits || 0) + qty;
-              (targetNaveInv as any).metalScrewdriversUnits = ((targetNaveInv as any).metalScrewdriversUnits || 0) + qty;
-            } else {
-              (targetNaveInv as any).starScrewdriversUnits = ((targetNaveInv as any).starScrewdriversUnits || 0) + qty;
-              (targetNaveInv as any).ironScrewdriversUnits = ((targetNaveInv as any).ironScrewdriversUnits || 0) + qty;
-            }
-            targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
-          } else if (mType === 'hierro' || titleLower.includes('hierro')) {
-            targetNaveInv.ironKg = (targetNaveInv.ironKg || 0) + (ord.totalKg || 0);
-          } else if (mType === 'metal' || titleLower.includes('metal')) {
-            targetNaveInv.metalKg = (targetNaveInv.metalKg || 0) + (ord.totalKg || 0);
-          } else if (mType === 'plastico' || titleLower.includes('plástico') || titleLower.includes('plastico')) {
-            targetNaveInv.plasticKg = (targetNaveInv.plasticKg || 0) + (ord.totalKg || 0);
-          } else if (mType === 'epoxi' || titleLower.includes('epoxi')) {
-            targetNaveInv.epoxiKg = (targetNaveInv.epoxiKg || 0) + (ord.totalKg || 0);
-          }
-        }
-        recalculateTotalInventory(inv);
-        inv.updatedAt = now.toISOString();
-        if (!options?.skipBackgroundSync) {
-          syncRawMaterialOrderToSupabase(ord).catch(e => console.error(e));
-          syncInventoryToSupabase(inv, ordBuyer?.name).catch(e => console.error(e));
-        }
-      }
-    }
-  }
-
-  // Auto-correction for double-credited inventories
-  if ((inv.producedRodsUnits || 0) === 0 && (inv.producedScrewdriversUnits || 0) === 0) {
-    let deliveredIron = 0, deliveredMetal = 0, deliveredPlastic = 0, deliveredEpoxi = 0;
-    const studentOrders = (db.rawMaterialOrders || []).filter(o => o.studentId === studentId && ['entregado', 'finalizado', 'facturado'].includes(o.status));
-    for (const ord of studentOrders) {
-      if (ord.items && ord.items.length > 0) {
-        for (const item of ord.items) {
-          const mType = item.materialType || ord.materialType;
-          const tLower = (item.materialTitle || '').toLowerCase();
-          if (mType === 'hierro' || tLower.includes('hierro')) deliveredIron += (item.totalKg || 0);
-          else if (mType === 'metal' || tLower.includes('metal')) deliveredMetal += (item.totalKg || 0);
-          else if (mType === 'plastico' || tLower.includes('plástico') || tLower.includes('plastico')) deliveredPlastic += (item.totalKg || 0);
-          else if (mType === 'epoxi' || tLower.includes('epoxi')) deliveredEpoxi += (item.totalKg || 0);
-        }
-      } else {
-        const mType = ord.materialType;
-        const titleLower = (ord.materialTitle || '').toLowerCase();
-        if (mType === 'hierro' || titleLower.includes('hierro')) deliveredIron += (ord.totalKg || 0);
-        else if (mType === 'metal' || titleLower.includes('metal')) deliveredMetal += (ord.totalKg || 0);
-        else if (mType === 'plastico' || titleLower.includes('plástico') || titleLower.includes('plastico')) deliveredPlastic += (ord.totalKg || 0);
-        else if (mType === 'epoxi' || titleLower.includes('epoxi')) deliveredEpoxi += (ord.totalKg || 0);
-      }
-    }
-    let corrected = false;
-    const pN = getNaveInv(primaryNaveId);
-    if (deliveredIron > 0 && pN.ironKg >= 1.8 * deliveredIron) { pN.ironKg = deliveredIron; corrected = true; }
-    if (deliveredMetal > 0 && pN.metalKg >= 1.8 * deliveredMetal) { pN.metalKg = deliveredMetal; corrected = true; }
-    if (deliveredPlastic > 0 && pN.plasticKg >= 1.8 * deliveredPlastic) { pN.plasticKg = deliveredPlastic; corrected = true; }
-    if (deliveredEpoxi > 0 && pN.epoxiKg >= 1.8 * deliveredEpoxi) { pN.epoxiKg = deliveredEpoxi; corrected = true; }
-    if (corrected) {
-      recalculateTotalInventory(inv);
-      const u = db.users.find(usr => usr.id === studentId);
-      if (!options?.skipBackgroundSync) {
-        syncInventoryToSupabase(inv, u?.name).catch(e => console.error(e));
-      }
-    }
-  }
-
+  // FASE P1 (Bloques A, B, E): checkAndCalculateProduction está estrictamente desacoplada de
+  // materias_primas_pedidos y no acredita pedidos ni ejecuta auto-correcciones sobre saldos.
   return inv;
 }
 
@@ -6925,7 +6875,60 @@ async function calculateAndPersistStudentProductionPg(
     const studentName = userRes.rows[0]?.alumno ? String(userRes.rows[0].alumno) : (memUser?.name || 'Estudiante');
     const studentLevel = Number(userRes.rows[0]?.level ?? memUser?.level ?? 1);
 
-    // 2. Ensure row exists in materias_primas_inventario and lock it exclusively FOR UPDATE
+    // FASE P1 (Bloque F): Nivel 2 y Nivel 3 nunca ejecutan fabricación ni mutan inventario/pedidos desde aquí.
+    if (studentLevel !== 1) {
+      const [acqReadRes, machReadRes, invReadRes] = await Promise.all([
+        client.query(
+          `SELECT * FROM adquisiciones
+           WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
+           ORDER BY fecha_compra DESC`,
+          [canonicalStudentId, studentUsername]
+        ),
+        client.query(
+          `SELECT * FROM maquinaria_adquisiciones
+           WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
+           ORDER BY id ASC`,
+          [canonicalStudentId, studentUsername]
+        ),
+        client.query(
+          `SELECT * FROM materias_primas_inventario
+           WHERE alumno_id = $1
+           LIMIT 1`,
+          [canonicalStudentId]
+        )
+      ]);
+      const freshAcquisitions = acqReadRes.rows.map(r => ({ ...mapAcquisitionRowFromPg(r), studentId: canonicalStudentId }));
+      const freshNaves = freshAcquisitions.filter(isWarehouseAcquisitionLike);
+      const freshMachinery = machReadRes.rows.map(r => ({ ...mapMachineryRowFromPg(r), studentId: canonicalStudentId }));
+      const readInv: RawMaterialInventory = invReadRes.rows[0]
+        ? parseInventoryRow(invReadRes.rows[0], freshNaves)
+        : {
+            studentId: canonicalStudentId,
+            ironKg: 0,
+            metalKg: 0,
+            plasticKg: 0,
+            epoxiKg: 0,
+            producedRodsUnits: 0,
+            producedScrewdriversUnits: 0,
+            lastCalculatedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+      return {
+        canonicalStudentId,
+        studentName,
+        studentLevel,
+        inventory: readInv,
+        machinery: freshMachinery,
+        orders: [] as RawMaterialOrder[],
+        acquisitions: freshAcquisitions,
+        employees: [] as HiredEmployee[],
+        electricityContracts: [] as ElectricityContract[],
+        vehicles: [] as PurchasedVehicle[],
+        skipCacheWrite: true
+      };
+    }
+
+    // 2. Ensure row exists in materias_primas_inventario and lock it exclusively FOR UPDATE (solo Nivel 1)
     await client.query(
       `INSERT INTO materias_primas_inventario (
         alumno_id, alumno_nombre, fragmentos_hierro_kg, fragmentos_metal_kg,
@@ -6943,7 +6946,8 @@ async function calculateAndPersistStudentProductionPg(
     const invRow = invLockRes.rows[0];
 
     // 3. Hydrate all production-relevant student entities freshly from PostgreSQL
-    const [acqRes, machRes, empRes, elecRes, vehRes, ordRes] = await Promise.all([
+    // FASE P1: desacoplado por completo de materias_primas_pedidos (no se leen ni acreditan pedidos aquí)
+    const [acqRes, machRes, empRes, elecRes, vehRes] = await Promise.all([
       client.query(
         `SELECT * FROM adquisiciones
          WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
@@ -6974,13 +6978,6 @@ async function calculateAndPersistStudentProductionPg(
         `SELECT * FROM vehiculos_comprados
          WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
          ORDER BY fecha_compra DESC`,
-        [canonicalStudentId, studentUsername]
-      ),
-      client.query(
-        `SELECT * FROM materias_primas_pedidos
-         WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
-         ORDER BY fecha_pedido DESC
-         FOR UPDATE`,
         [canonicalStudentId, studentUsername]
       )
     ]);
@@ -7052,8 +7049,6 @@ async function calculateAndPersistStudentProductionPg(
     const freshEmployees = empRes.rows.map(r => ({ ...mapHiredEmployeeRow(r), studentId: canonicalStudentId }));
     const freshElecContracts = elecRes.rows.map(r => ({ ...mapElectricityContractRowFromPg(r), studentId: canonicalStudentId }));
     const freshVehicles = vehRes.rows.map(r => ({ ...mapVehicleRowFromPg(r), studentId: canonicalStudentId }));
-    const freshOrders = ordRes.rows.map(r => ({ ...parseRawMaterialOrderRow(r), studentId: canonicalStudentId }));
-    const previouslyCreditedOrderIds = new Set(freshOrders.filter(o => o.inventoryCredited).map(o => o.id));
 
     const parsedInv = parseInventoryRow(invRow, freshNaves);
 
@@ -7073,7 +7068,7 @@ async function calculateAndPersistStudentProductionPg(
       hiredEmployees: freshEmployees,
       electricityContracts: freshElecContracts,
       purchasedVehicles: freshVehicles,
-      rawMaterialOrders: freshOrders,
+      rawMaterialOrders: [],
       rawMaterialInventories: [parsedInv],
       properties: [],
       paymentObligations: [],
@@ -7089,13 +7084,7 @@ async function calculateAndPersistStudentProductionPg(
       calculatedInv.updatedAt = new Date().toISOString();
     }
 
-    // 5. Persist any newly credited orders and the calculated inventory BEFORE committing
-    for (const ord of freshOrders) {
-      if (ord.inventoryCredited && !previouslyCreditedOrderIds.has(ord.id)) {
-        await syncRawMaterialOrderToSupabase(ord, client);
-      }
-    }
-
+    // 5. Persist exclusively the Level 1 manufacturing inventory BEFORE committing (never orders)
     await syncInventoryToSupabase(calculatedInv, studentName, client);
 
     return {
@@ -7104,101 +7093,95 @@ async function calculateAndPersistStudentProductionPg(
       studentLevel,
       inventory: calculatedInv,
       machinery: freshMachinery,
-      orders: freshOrders,
+      orders: [] as RawMaterialOrder[],
       acquisitions: freshAcquisitions,
       employees: freshEmployees,
       electricityContracts: freshElecContracts,
-      vehicles: freshVehicles
+      vehicles: freshVehicles,
+      skipCacheWrite: false
     };
   }, options?.idempotencyKey);
 
-  // 6. Post-commit local memory/db.json cache sync (only after PG commit succeeds)
-  try {
-    const db = readDb();
-    if (!db.users) db.users = [];
-    if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-    if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
-    if (!db.acquisitions) db.acquisitions = [];
-    if (!db.hiredEmployees) db.hiredEmployees = [];
-    if (!db.electricityContracts) db.electricityContracts = [];
-    if (!db.purchasedVehicles) db.purchasedVehicles = [];
+  // 6. Post-commit local memory/db.json cache sync (only after PG commit succeeds and only for Level 1)
+  if (!txResult.skipCacheWrite) {
+    try {
+      const db = readDb();
+      if (!db.users) db.users = [];
+      if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
+      if (!db.machineryAcquisitions) db.machineryAcquisitions = [];
+      if (!db.acquisitions) db.acquisitions = [];
+      if (!db.hiredEmployees) db.hiredEmployees = [];
+      if (!db.electricityContracts) db.electricityContracts = [];
+      if (!db.purchasedVehicles) db.purchasedVehicles = [];
 
-    const hasCanonicalUser = db.users.some(u => u.id === txResult.canonicalStudentId);
-    if (!hasCanonicalUser && db.users.length <= 1 && txResult.canonicalStudentId !== 'profesor-1') {
-      console.warn('[Production Cache Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
-    } else {
-      let dbDirty = false;
-      const invIdx = db.rawMaterialInventories.findIndex(i => i.studentId === txResult.canonicalStudentId);
-      if (invIdx !== -1) {
-        if (JSON.stringify(db.rawMaterialInventories[invIdx]) !== JSON.stringify(txResult.inventory)) {
-          db.rawMaterialInventories[invIdx] = txResult.inventory;
-          dbDirty = true;
-        }
+      const hasCanonicalUser = db.users.some(u => u.id === txResult.canonicalStudentId);
+      if (!hasCanonicalUser && db.users.length <= 1 && txResult.canonicalStudentId !== 'profesor-1') {
+        console.warn('[Production Cache Sync Warning]: readDb() devolvió un estado mínimo sin el alumno; se omite writeDb.');
       } else {
-        db.rawMaterialInventories.push(txResult.inventory);
-        dbDirty = true;
-      }
-
-      const nextMachinery = [
-        ...db.machineryAcquisitions.filter(m => m.studentId !== txResult.canonicalStudentId),
-        ...txResult.machinery
-      ];
-      if (JSON.stringify(db.machineryAcquisitions) !== JSON.stringify(nextMachinery)) {
-        db.machineryAcquisitions = nextMachinery;
-        dbDirty = true;
-      }
-
-      const nextAcquisitions = [
-        ...db.acquisitions.filter(a => a.studentId !== txResult.canonicalStudentId),
-        ...txResult.acquisitions
-      ];
-      if (JSON.stringify(db.acquisitions) !== JSON.stringify(nextAcquisitions)) {
-        db.acquisitions = nextAcquisitions;
-        dbDirty = true;
-      }
-
-      const nextEmployees = [
-        ...db.hiredEmployees.filter(e => e.studentId !== txResult.canonicalStudentId),
-        ...txResult.employees
-      ];
-      if (JSON.stringify(db.hiredEmployees) !== JSON.stringify(nextEmployees)) {
-        db.hiredEmployees = nextEmployees;
-        dbDirty = true;
-      }
-
-      const nextElecContracts = [
-        ...db.electricityContracts.filter(c => !(c.studentId === txResult.canonicalStudentId && c.status === 'active')),
-        ...txResult.electricityContracts
-      ];
-      if (JSON.stringify(db.electricityContracts) !== JSON.stringify(nextElecContracts)) {
-        db.electricityContracts = nextElecContracts;
-        dbDirty = true;
-      }
-
-      const nextVehicles = [
-        ...db.purchasedVehicles.filter(v => v.studentId !== txResult.canonicalStudentId),
-        ...txResult.vehicles
-      ];
-      if (JSON.stringify(db.purchasedVehicles) !== JSON.stringify(nextVehicles)) {
-        db.purchasedVehicles = nextVehicles;
-        dbDirty = true;
-      }
-
-      if (db.rawMaterialOrders) {
-        const ordMap = new Map(txResult.orders.map(o => [o.id, o]));
-        const nextOrders = db.rawMaterialOrders.map(o => ordMap.get(o.id) || o);
-        if (JSON.stringify(db.rawMaterialOrders) !== JSON.stringify(nextOrders)) {
-          db.rawMaterialOrders = nextOrders;
+        let dbDirty = false;
+        const invIdx = db.rawMaterialInventories.findIndex(i => i.studentId === txResult.canonicalStudentId);
+        if (invIdx !== -1) {
+          if (JSON.stringify(db.rawMaterialInventories[invIdx]) !== JSON.stringify(txResult.inventory)) {
+            db.rawMaterialInventories[invIdx] = txResult.inventory;
+            dbDirty = true;
+          }
+        } else {
+          db.rawMaterialInventories.push(txResult.inventory);
           dbDirty = true;
         }
-      }
 
-      if (dbDirty) {
-        writeDb(db);
+        const nextMachinery = [
+          ...db.machineryAcquisitions.filter(m => m.studentId !== txResult.canonicalStudentId),
+          ...txResult.machinery
+        ];
+        if (JSON.stringify(db.machineryAcquisitions) !== JSON.stringify(nextMachinery)) {
+          db.machineryAcquisitions = nextMachinery;
+          dbDirty = true;
+        }
+
+        const nextAcquisitions = [
+          ...db.acquisitions.filter(a => a.studentId !== txResult.canonicalStudentId),
+          ...txResult.acquisitions
+        ];
+        if (JSON.stringify(db.acquisitions) !== JSON.stringify(nextAcquisitions)) {
+          db.acquisitions = nextAcquisitions;
+          dbDirty = true;
+        }
+
+        const nextEmployees = [
+          ...db.hiredEmployees.filter(e => e.studentId !== txResult.canonicalStudentId),
+          ...txResult.employees
+        ];
+        if (JSON.stringify(db.hiredEmployees) !== JSON.stringify(nextEmployees)) {
+          db.hiredEmployees = nextEmployees;
+          dbDirty = true;
+        }
+
+        const nextElecContracts = [
+          ...db.electricityContracts.filter(c => !(c.studentId === txResult.canonicalStudentId && c.status === 'active')),
+          ...txResult.electricityContracts
+        ];
+        if (JSON.stringify(db.electricityContracts) !== JSON.stringify(nextElecContracts)) {
+          db.electricityContracts = nextElecContracts;
+          dbDirty = true;
+        }
+
+        const nextVehicles = [
+          ...db.purchasedVehicles.filter(v => v.studentId !== txResult.canonicalStudentId),
+          ...txResult.vehicles
+        ];
+        if (JSON.stringify(db.purchasedVehicles) !== JSON.stringify(nextVehicles)) {
+          db.purchasedVehicles = nextVehicles;
+          dbDirty = true;
+        }
+
+        if (dbDirty) {
+          writeDb(db);
+        }
       }
+    } catch (cacheErr) {
+      console.warn('[Production Cache Sync Warning]:', cacheErr);
     }
-  } catch (cacheErr) {
-    console.warn('[Production Cache Sync Warning]:', cacheErr);
   }
 
   return {
@@ -24486,7 +24469,10 @@ app.get('/api/student/session-init', async (req, res) => {
             insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
             transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
             lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-            inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
+            inventoryCredited: resolveMappedOrderInventoryCredited(row),
+            isDirectMessageInvoice: isManualChatInvoiceOrder(row),
+            isChatInvoice: isManualChatInvoiceOrder(row),
+            source: isManualChatInvoiceOrder(row) ? 'chat' : undefined,
             destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined
           };
         });
@@ -36161,8 +36147,7 @@ function mapRawMaterialOrderListRowFromPg(row: any): RawMaterialOrder {
     : (isFacturadoState
         ? (row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : undefined)
         : undefined);
-  const hasManualItems = Boolean(row.items && typeof row.items === 'string' && (row.items.includes('manual_invoice') || row.items.includes('manual_item')));
-  const isDirectMessageInvoice = row.announcement_id === 'manual_invoice' || String(row.announcement_id).startsWith('manual') || hasManualItems;
+  const isDirectMessageInvoice = isManualChatInvoiceOrder(row);
   return {
     id: String(row.id),
     studentId: String(row.alumno_id),
@@ -36197,7 +36182,7 @@ function mapRawMaterialOrderListRowFromPg(row: any): RawMaterialOrder {
     insuranceFee: row.insurance_fee ? Number(row.insurance_fee) : 0,
     transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
     lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
-    inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
+    inventoryCredited: resolveMappedOrderInventoryCredited(row),
     destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined,
     rejectionReason: row.rejection_reason ? String(row.rejection_reason) : undefined,
     isDirectMessageInvoice,
@@ -38870,8 +38855,7 @@ function parseRawMaterialOrderRow(row: any): RawMaterialOrder {
       : (isFacturadoState
           ? (row.fecha_pedido ? new Date(row.fecha_pedido).toISOString() : undefined)
           : undefined);
-    const hasManualItems = Boolean(itemsParsed && itemsParsed.some(i => i.announcementId === 'manual_item' || (i.announcementId && i.announcementId.includes('manual'))));
-    const isDirectMessageInvoice = row.announcement_id === 'manual_invoice' || String(row.announcement_id).startsWith('manual') || hasManualItems;
+    const isDirectMessageInvoice = isManualChatInvoiceOrder({ ...row, items: itemsParsed || row.items });
 
     return {
       id: String(row.id),
@@ -38908,7 +38892,7 @@ function parseRawMaterialOrderRow(row: any): RawMaterialOrder {
       transportMethod: row.transport_method ? String(row.transport_method) as any : 'vendedor_envio',
       lastTurnUserId: row.last_turn_user_id ? String(row.last_turn_user_id) : undefined,
       negotiationHistory: historyParsed,
-      inventoryCredited: row.inventory_credited !== null && row.inventory_credited !== undefined ? Boolean(row.inventory_credited) : (['entregado', 'finalizado', 'facturado'].includes(String(row.estado))),
+      inventoryCredited: resolveMappedOrderInventoryCredited({ ...row, items: itemsParsed || row.items }),
       destinationNaveId: row.destination_nave_id ? String(row.destination_nave_id) : undefined,
       rejectionReason: row.rejection_reason ? String(row.rejection_reason) : undefined,
       isDirectMessageInvoice,
@@ -38956,6 +38940,12 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
         }
 
         const order = parseRawMaterialOrderRow(orderRes.rows[0]);
+
+        if (isManualOrNonPhysicalOrder(order)) {
+          const err: any = new Error('Las facturas manuales o de servicios no corresponden a pedidos físicos aprobables en Mercado.');
+          err.statusCode = 400;
+          throw err;
+        }
 
         // Validate state strictly on the locked PostgreSQL row
         if (order.status === 'aprobado' || order.status === 'entregado' || order.status === 'finalizado' || order.status === 'facturado') {
@@ -39520,104 +39510,11 @@ app.post('/api/raw-materials/orders/:id/approve', requireAuth, async (req, res) 
 
         // Credit to buyer inventory if isL1Raw
         let buyerInv: RawMaterialInventory | null = null;
-        if (isL1Raw && buyerId) {
+        if (isL1Raw && buyerId && isOrderEligibleForInventoryCredit(order)) {
           buyerInv = invMap.get(buyerId) || null;
           if (buyerInv) {
             const destNaveId = (order as any).destinationNaveId || (order as any).targetNaveId || (fleetData.acquisitions.find(a => String(a.studentId) === String(buyerId))?.id) || 'nave_principal';
-            if (!buyerInv.naveInventories) buyerInv.naveInventories = {};
-            if (!buyerInv.naveInventories[destNaveId]) {
-              buyerInv.naveInventories[destNaveId] = {
-                ironKg: 0,
-                metalKg: 0,
-                plasticKg: 0,
-                epoxiKg: 0,
-                producedRodsUnits: 0,
-                producedStarRodsUnits: 0,
-                producedFlatRodsUnits: 0,
-                producedScrewdriversUnits: 0,
-                starScrewdriversUnits: 0,
-                flatScrewdriversUnits: 0,
-                ironScrewdriversUnits: 0,
-                metalScrewdriversUnits: 0
-              };
-            }
-            const targetNaveInv = buyerInv.naveInventories[destNaveId];
-
-            if (order.items && order.items.length > 0) {
-              for (const item of order.items) {
-                const mType = item.materialType || order.materialType;
-                const itemTitleLower = (item.materialTitle || order.materialTitle || '').toLowerCase();
-                const isRods = itemTitleLower.includes('varilla') || (mType as string) === 'varilla';
-                const isScrewdriver = itemTitleLower.includes('destornillador') || (!isRods && mType === 'producto_final');
-
-                if (isRods) {
-                  const qty = item.quantity || (item.totalKg ? Math.round(item.totalKg / 0.1) : 0) || 0;
-                  if (itemTitleLower.includes('plana') || itemTitleLower.includes('metal')) {
-                    (targetNaveInv as any).producedFlatRodsUnits = ((targetNaveInv as any).producedFlatRodsUnits || 0) + qty;
-                    (targetNaveInv as any).producedMetalRodsUnits = ((targetNaveInv as any).producedMetalRodsUnits || 0) + qty;
-                  } else {
-                    (targetNaveInv as any).producedStarRodsUnits = ((targetNaveInv as any).producedStarRodsUnits || 0) + qty;
-                    (targetNaveInv as any).producedIronRodsUnits = ((targetNaveInv as any).producedIronRodsUnits || 0) + qty;
-                  }
-                  targetNaveInv.producedRodsUnits = (targetNaveInv.producedRodsUnits || 0) + qty;
-                } else if (isScrewdriver) {
-                  const qty = item.quantity || (item.totalKg ? Math.round(item.totalKg / 0.1) : 0) || 0;
-                  if (itemTitleLower.includes('plana') || itemTitleLower.includes('metal')) {
-                    (targetNaveInv as any).flatScrewdriversUnits = ((targetNaveInv as any).flatScrewdriversUnits || 0) + qty;
-                    (targetNaveInv as any).metalScrewdriversUnits = ((targetNaveInv as any).metalScrewdriversUnits || 0) + qty;
-                  } else {
-                    (targetNaveInv as any).starScrewdriversUnits = ((targetNaveInv as any).starScrewdriversUnits || 0) + qty;
-                    (targetNaveInv as any).ironScrewdriversUnits = ((targetNaveInv as any).ironScrewdriversUnits || 0) + qty;
-                  }
-                  targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
-                } else if (mType === 'hierro' || itemTitleLower.includes('hierro')) {
-                  targetNaveInv.ironKg = Math.round(((targetNaveInv.ironKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
-                } else if (mType === 'metal' || itemTitleLower.includes('metal')) {
-                  targetNaveInv.metalKg = Math.round(((targetNaveInv.metalKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
-                } else if (mType === 'plastico' || itemTitleLower.includes('plástico') || itemTitleLower.includes('plastico')) {
-                  targetNaveInv.plasticKg = Math.round(((targetNaveInv.plasticKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
-                } else if (mType === 'epoxi' || itemTitleLower.includes('epoxi')) {
-                  targetNaveInv.epoxiKg = Math.round(((targetNaveInv.epoxiKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
-                }
-              }
-            } else {
-              const mType = order.materialType;
-              const titleLower = (order.materialTitle || '').toLowerCase();
-              const isRods = titleLower.includes('varilla') || (mType as string) === 'varilla';
-              const isScrewdriver = titleLower.includes('destornillador') || (!isRods && mType === 'producto_final');
-
-              if (isRods) {
-                const qty = order.quantity || (order.totalKg ? Math.round(order.totalKg / 0.1) : 0) || 0;
-                if (titleLower.includes('plana') || titleLower.includes('metal')) {
-                  (targetNaveInv as any).producedFlatRodsUnits = ((targetNaveInv as any).producedFlatRodsUnits || 0) + qty;
-                  (targetNaveInv as any).producedMetalRodsUnits = ((targetNaveInv as any).producedMetalRodsUnits || 0) + qty;
-                } else {
-                  (targetNaveInv as any).producedStarRodsUnits = ((targetNaveInv as any).producedStarRodsUnits || 0) + qty;
-                  (targetNaveInv as any).producedIronRodsUnits = ((targetNaveInv as any).producedIronRodsUnits || 0) + qty;
-                }
-                targetNaveInv.producedRodsUnits = (targetNaveInv.producedRodsUnits || 0) + qty;
-              } else if (isScrewdriver) {
-                const qty = order.quantity || (order.totalKg ? Math.round(order.totalKg / 0.1) : 0) || 0;
-                if (titleLower.includes('plana') || titleLower.includes('metal')) {
-                  (targetNaveInv as any).flatScrewdriversUnits = ((targetNaveInv as any).flatScrewdriversUnits || 0) + qty;
-                  (targetNaveInv as any).metalScrewdriversUnits = ((targetNaveInv as any).metalScrewdriversUnits || 0) + qty;
-                } else {
-                  (targetNaveInv as any).starScrewdriversUnits = ((targetNaveInv as any).starScrewdriversUnits || 0) + qty;
-                  (targetNaveInv as any).ironScrewdriversUnits = ((targetNaveInv as any).ironScrewdriversUnits || 0) + qty;
-                }
-                targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
-              } else if (mType === 'hierro' || titleLower.includes('hierro')) {
-                targetNaveInv.ironKg = Math.round(((targetNaveInv.ironKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
-              } else if (mType === 'metal' || titleLower.includes('metal')) {
-                targetNaveInv.metalKg = Math.round(((targetNaveInv.metalKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
-              } else if (mType === 'plastico' || titleLower.includes('plástico') || titleLower.includes('plastico')) {
-                targetNaveInv.plasticKg = Math.round(((targetNaveInv.plasticKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
-              } else if (mType === 'epoxi' || titleLower.includes('epoxi')) {
-                targetNaveInv.epoxiKg = Math.round(((targetNaveInv.epoxiKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
-              }
-            }
-
-            recalculateTotalInventory(buyerInv);
+            creditOrderMaterialsToInventory(buyerInv, order, destNaveId);
             buyerInv.updatedAt = now.toISOString();
             await syncInventoryToSupabase(buyerInv, buyerDisplayName, client);
           }
@@ -40515,6 +40412,11 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
           err.statusCode = 404;
           throw err;
         }
+        if (isManualOrNonPhysicalOrder(order)) {
+          const err: any = new Error('Las facturas manuales o de servicios no corresponden a expediciones físicas de inventario.');
+          err.statusCode = 400;
+          throw err;
+        }
         if (order.status !== 'aprobado') {
           const err: any = new Error(`No se puede enviar un pedido en estado "${order.status}". Debe estar previamente aprobado.`);
           err.statusCode = 400;
@@ -40526,7 +40428,9 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
           err.statusCode = 403;
           throw err;
         }
-        processStockDeductionForOrder(db, order);
+        if (!order.approvedAt && !order.shippedAt) {
+          processStockDeductionForOrder(db, order);
+        }
         const now = new Date();
         order.status = 'en_transito';
         order.shippedAt = now.toISOString();
@@ -40562,6 +40466,12 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
 
         const order = parseRawMaterialOrderRow(orderRes.rows[0]);
 
+        if (isManualOrNonPhysicalOrder(order)) {
+          const err: any = new Error('Las facturas manuales o de servicios no corresponden a expediciones físicas de inventario.');
+          err.statusCode = 400;
+          throw err;
+        }
+
         // Validate state strictly on the locked PostgreSQL row
         if (order.status !== 'aprobado') {
           const err: any = new Error(`No se puede enviar un pedido en estado "${order.status}". Debe estar previamente aprobado.`);
@@ -40579,9 +40489,10 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
 
         const now = new Date();
         let sellerInv: RawMaterialInventory | null = null;
+        const shouldDeductSellerOnShip = Boolean(isStudentSeller && order.sellerId && !order.approvedAt && !order.shippedAt);
 
         // 4. DETERMINISTIC LOCK AND STOCK DEDUCTION ON SELLER INVENTORY IN POSTGRESQL
-        if (isStudentSeller && order.sellerId) {
+        if (shouldDeductSellerOnShip && order.sellerId) {
           await client.query(
             `INSERT INTO materias_primas_inventario (alumno_id, alumno_nombre, desglose_almacenes)
              VALUES ($1, $2, '{}'::jsonb)
@@ -40716,31 +40627,33 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
           await syncInventoryToSupabase(sellerInv, order.sellerName, client);
         }
 
-        // 5. DEDUCT ANNOUNCEMENT STOCK IN POSTGRESQL (IF APPLICABLE)
+        // 5. DEDUCT ANNOUNCEMENT STOCK IN POSTGRESQL (ONLY IF NOT ALREADY DEDUCTED ON APPROVE/SHIP)
         const itemsToDeductAnn: Array<{ announcementId?: string; quantity: number }> = [];
-        if (order.items && order.items.length > 0) {
-          for (const item of order.items) {
-            if (item.announcementId) itemsToDeductAnn.push({ announcementId: item.announcementId, quantity: item.quantity || 1 });
+        if (!order.approvedAt && !order.shippedAt) {
+          if (order.items && order.items.length > 0) {
+            for (const item of order.items) {
+              if (item.announcementId) itemsToDeductAnn.push({ announcementId: item.announcementId, quantity: item.quantity || 1 });
+            }
+          } else if (order.announcementId) {
+            itemsToDeductAnn.push({ announcementId: order.announcementId, quantity: order.quantity || 1 });
           }
-        } else if (order.announcementId) {
-          itemsToDeductAnn.push({ announcementId: order.announcementId, quantity: order.quantity || 1 });
-        }
 
-        for (const annItem of itemsToDeductAnn) {
-          await client.query(
-            `UPDATE anuncios_materia_prima
-             SET stock = CASE
-               WHEN stock != 'ilimitado' AND stock ~ '^[0-9]+$' THEN GREATEST(0, (stock::numeric - $1))::text
-               ELSE stock
-             END,
-             active = CASE
-               WHEN stock != 'ilimitado' AND stock ~ '^[0-9]+$' AND (stock::numeric - $1) <= 0 THEN false
-               ELSE active
-             END,
-             updated_at = NOW()
-             WHERE id = $2`,
-            [annItem.quantity, annItem.announcementId]
-          );
+          for (const annItem of itemsToDeductAnn) {
+            await client.query(
+              `UPDATE anuncios_materia_prima
+               SET stock = CASE
+                 WHEN stock != 'ilimitado' AND stock ~ '^[0-9]+$' THEN GREATEST(0, (stock::numeric - $1))::text
+                 ELSE stock
+               END,
+               active = CASE
+                 WHEN stock != 'ilimitado' AND stock ~ '^[0-9]+$' AND (stock::numeric - $1) <= 0 THEN false
+                 ELSE active
+               END,
+               updated_at = NOW()
+               WHERE id = $2`,
+              [annItem.quantity, annItem.announcementId]
+            );
+          }
         }
 
         // 6. UPDATE ORDER IN POSTGRESQL
@@ -40858,7 +40771,11 @@ app.post('/api/raw-materials/orders/:id/ship', requireAuth, async (req, res) => 
 });
 
 function creditOrderMaterialsToInventory(inv: RawMaterialInventory, order: any, targetNaveId?: string) {
-  if (!inv) return;
+  if (!inv || !order) return;
+  if (!isOrderEligibleForInventoryCredit(order)) {
+    console.warn(`[Inventory Guard P1] Bloqueada acreditación de pedido manual/no físico: ${order.id || 'sin-id'} (announcementId=${order.announcementId || ''})`);
+    return;
+  }
   if (!inv.naveInventories) {
     inv.naveInventories = {};
   }
@@ -40891,6 +40808,7 @@ function creditOrderMaterialsToInventory(inv: RawMaterialInventory, order: any, 
 
   if (order.items && order.items.length > 0) {
     for (const item of order.items) {
+      if (isManualOrNonPhysicalOrder(item)) continue;
       const mType = item.materialType || order.materialType;
       const itemTitleLower = (item.materialTitle || order.materialTitle || '').toLowerCase();
       const isRods = itemTitleLower.includes('varilla') || (mType as string) === 'varilla';
@@ -40917,13 +40835,13 @@ function creditOrderMaterialsToInventory(inv: RawMaterialInventory, order: any, 
         }
         targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
       } else if (mType === 'hierro' || itemTitleLower.includes('hierro')) {
-        targetNaveInv.ironKg = (targetNaveInv.ironKg || 0) + (item.totalKg || 0);
+        targetNaveInv.ironKg = Math.round(((targetNaveInv.ironKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
       } else if (mType === 'metal' || itemTitleLower.includes('metal')) {
-        targetNaveInv.metalKg = (targetNaveInv.metalKg || 0) + (item.totalKg || 0);
+        targetNaveInv.metalKg = Math.round(((targetNaveInv.metalKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
       } else if (mType === 'plastico' || itemTitleLower.includes('plástico') || itemTitleLower.includes('plastico')) {
-        targetNaveInv.plasticKg = (targetNaveInv.plasticKg || 0) + (item.totalKg || 0);
+        targetNaveInv.plasticKg = Math.round(((targetNaveInv.plasticKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
       } else if (mType === 'epoxi' || itemTitleLower.includes('epoxi')) {
-        targetNaveInv.epoxiKg = (targetNaveInv.epoxiKg || 0) + (item.totalKg || 0);
+        targetNaveInv.epoxiKg = Math.round(((targetNaveInv.epoxiKg || 0) + (item.totalKg || 0)) * 1000) / 1000;
       }
     }
   } else {
@@ -40953,13 +40871,13 @@ function creditOrderMaterialsToInventory(inv: RawMaterialInventory, order: any, 
       }
       targetNaveInv.producedScrewdriversUnits = (targetNaveInv.producedScrewdriversUnits || 0) + qty;
     } else if (mType === 'hierro' || titleLower.includes('hierro')) {
-      targetNaveInv.ironKg = (targetNaveInv.ironKg || 0) + (order.totalKg || 0);
+      targetNaveInv.ironKg = Math.round(((targetNaveInv.ironKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
     } else if (mType === 'metal' || titleLower.includes('metal')) {
-      targetNaveInv.metalKg = (targetNaveInv.metalKg || 0) + (order.totalKg || 0);
+      targetNaveInv.metalKg = Math.round(((targetNaveInv.metalKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
     } else if (mType === 'plastico' || titleLower.includes('plástico') || titleLower.includes('plastico')) {
-      targetNaveInv.plasticKg = (targetNaveInv.plasticKg || 0) + (order.totalKg || 0);
+      targetNaveInv.plasticKg = Math.round(((targetNaveInv.plasticKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
     } else if (mType === 'epoxi' || titleLower.includes('epoxi')) {
-      targetNaveInv.epoxiKg = (targetNaveInv.epoxiKg || 0) + (order.totalKg || 0);
+      targetNaveInv.epoxiKg = Math.round(((targetNaveInv.epoxiKg || 0) + (order.totalKg || 0)) * 1000) / 1000;
     }
   }
 
@@ -41002,6 +40920,12 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
 
         const order = parseRawMaterialOrderRow(orderRes.rows[0]);
 
+        if (isManualOrNonPhysicalOrder(order)) {
+          const err: any = new Error('Las facturas manuales o de servicios no corresponden a entregas físicas de inventario.');
+          err.statusCode = 400;
+          throw err;
+        }
+
         // 2. VALIDATE STATE AND INVENTORY_CREDITED STRICTLY ON THE LOCKED POSTGRESQL ROW
         if (order.status === 'entregado' || order.status === 'finalizado' || order.status === 'facturado' || order.inventoryCredited) {
           const err: any = new Error('El pedido ya ha sido entregado previamente.');
@@ -41024,9 +40948,9 @@ app.post(['/api/raw-materials/orders/:id/deliver', '/api/raw-materials/orders/:i
 
         const now = new Date();
 
-        // 4. CHECK IF SELLER STOCK DEDUCTION IS NEEDED (if student seller and not shipped yet)
+        // 4. CHECK IF SELLER STOCK DEDUCTION IS NEEDED (only if not already deducted on /approve or /ship)
         const isStudentSeller = order.sellerId && order.sellerId !== 'proveedor-materia-prima' && order.sellerId !== 'profesor-1';
-        const sellerDeductionNeeded = isStudentSeller && !order.shippedAt;
+        const sellerDeductionNeeded = Boolean(isStudentSeller && !order.shippedAt && !order.approvedAt);
 
         // 5. DETERMINISTIC LOCKING OF INVOLVED INVENTORIES
         // Order of locks: sort studentIds lexicographically to avoid deadlocks
@@ -46089,6 +46013,7 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
       linkedOrder.isChatInvoice = true;
       linkedOrder.source = 'chat';
       linkedOrder.announcementId = 'manual_invoice';
+      linkedOrder.inventoryCredited = false;
       linkedOrder.paymentMethod = finalLegacyPaymentMethod;
       linkedOrder.paymentTermDays = finalLegacyPaymentTermDays;
       linkedOrder.paymentDueDate = finalLegacyPaymentDueDate;
@@ -46155,7 +46080,8 @@ app.post('/api/market/messages/send-manual-invoice', requireAuth, async (req, re
         paymentTerms: finalPaymentTerms,
         isDirectMessageInvoice: true,
         isChatInvoice: true,
-        source: 'chat'
+        source: 'chat',
+        inventoryCredited: false
       };
     }
 
@@ -48803,8 +48729,57 @@ app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentI
   }
 
   try {
+    // FASE P1 (Bloque C): Endpoint 100% de solo lectura. No recalcula producción, no acredita pedidos y no escribe en BD/db.json.
     if (dbPool) {
-      const { inventory: inv, machinery } = await calculateAndPersistStudentProductionPg(studentId);
+      const userRes = await safeDbQuery(
+        `SELECT id, alumno, usuario, level
+         FROM cuentas
+         WHERE id = $1 OR LOWER(usuario) = LOWER($1)
+         LIMIT 1`,
+        [studentId]
+      );
+      const canonicalStudentId = userRes?.rows?.[0]?.id ? String(userRes.rows[0].id) : studentId;
+      const studentUsername = userRes?.rows?.[0]?.usuario ? String(userRes.rows[0].usuario) : '';
+
+      const [invRes, acqRes, machRes] = await Promise.all([
+        safeDbQuery(
+          `SELECT * FROM materias_primas_inventario WHERE alumno_id = $1 LIMIT 1`,
+          [canonicalStudentId]
+        ),
+        safeDbQuery(
+          `SELECT * FROM adquisiciones
+           WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
+           ORDER BY fecha_compra DESC`,
+          [canonicalStudentId, studentUsername]
+        ),
+        safeDbQuery(
+          `SELECT * FROM maquinaria_adquisiciones
+           WHERE alumno_id = $1 OR ($2 <> '' AND LOWER(alumno_id) = LOWER($2))
+           ORDER BY id ASC`,
+          [canonicalStudentId, studentUsername]
+        )
+      ]);
+
+      const studentNaves = (acqRes?.rows || [])
+        .map(r => ({ ...mapAcquisitionRowFromPg(r), studentId: canonicalStudentId }))
+        .filter(isWarehouseAcquisitionLike);
+      const machinery = (machRes?.rows || [])
+        .map(r => ({ ...mapMachineryRowFromPg(r), studentId: canonicalStudentId }));
+
+      const inv: RawMaterialInventory = invRes?.rows?.[0]
+        ? parseInventoryRow(invRes.rows[0], studentNaves)
+        : {
+            studentId: canonicalStudentId,
+            ironKg: 0,
+            metalKg: 0,
+            plasticKg: 0,
+            epoxiKg: 0,
+            producedRodsUnits: 0,
+            producedScrewdriversUnits: 0,
+            lastCalculatedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          };
+
       const rawMaterials = buildRawMaterialsPayload(inv);
       const producedGoods = buildProducedGoodsPayload(inv);
       const machineryStatuses = machinery.map(m => ({
@@ -48824,47 +48799,47 @@ app.get(['/api/raw-materials/inventory', '/api/raw-materials/inventory/:studentI
       });
     }
 
-    const memResult = await runWithStudentInventoryMutex(studentId, async () => {
-      const db = readDb();
-      if (!db.rawMaterialInventories) db.rawMaterialInventories = [];
-      const memUser = (db.users || []).find(
-        u => u.id === studentId || u.username?.toLowerCase() === studentId.toLowerCase()
-      );
-      const canonicalStudentId = memUser ? memUser.id : studentId;
-      const prevInvJson = JSON.stringify((db.rawMaterialInventories || []).find(i => i.studentId === canonicalStudentId) || null);
-      const prevOrdersJson = JSON.stringify((db.rawMaterialOrders || []).filter(o => o.studentId === canonicalStudentId));
-      const prevMachJson = JSON.stringify((db.machineryAcquisitions || []).filter(m => String(m.studentId) === String(canonicalStudentId)));
-      const inv = checkAndCalculateProduction(db, canonicalStudentId);
-      const nextInvJson = JSON.stringify((db.rawMaterialInventories || []).find(i => i.studentId === canonicalStudentId) || null);
-      const nextOrdersJson = JSON.stringify((db.rawMaterialOrders || []).filter(o => o.studentId === canonicalStudentId));
-      const nextMachJson = JSON.stringify((db.machineryAcquisitions || []).filter(m => String(m.studentId) === String(canonicalStudentId)));
-      if (prevInvJson !== nextInvJson || prevOrdersJson !== nextOrdersJson || prevMachJson !== nextMachJson) {
-        writeDb(db);
-      }
-      const machineryStatuses = (db.machineryAcquisitions || [])
-        .filter(m => String(m.studentId) === String(canonicalStudentId))
-        .map(m => ({
-          id: m.id,
-          status: m.status,
-          relocationStatus: m.relocationStatus,
-          installedAtNaveId: m.installedAtNaveId,
-          installedAtNaveTitle: m.installedAtNaveTitle
-        }));
-      return { inv, machineryStatuses };
-    });
+    const db = readDb();
+    const memUser = (db.users || []).find(
+      u => u.id === studentId || u.username?.toLowerCase() === studentId.toLowerCase()
+    );
+    const canonicalStudentId = memUser ? memUser.id : studentId;
+    const existingInv = (db.rawMaterialInventories || []).find(i => i.studentId === canonicalStudentId);
+    const inv: RawMaterialInventory = existingInv
+      ? existingInv
+      : {
+          studentId: canonicalStudentId,
+          ironKg: 0,
+          metalKg: 0,
+          plasticKg: 0,
+          epoxiKg: 0,
+          producedRodsUnits: 0,
+          producedScrewdriversUnits: 0,
+          lastCalculatedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+    const machineryStatuses = (db.machineryAcquisitions || [])
+      .filter(m => String(m.studentId) === String(canonicalStudentId))
+      .map(m => ({
+        id: m.id,
+        status: m.status,
+        relocationStatus: m.relocationStatus,
+        installedAtNaveId: m.installedAtNaveId,
+        installedAtNaveTitle: m.installedAtNaveTitle
+      }));
 
     return res.json({
       success: true,
-      inventory: memResult.inv,
-      rawMaterials: buildRawMaterialsPayload(memResult.inv),
-      producedGoods: buildProducedGoodsPayload(memResult.inv),
-      machineryStatuses: memResult.machineryStatuses
+      inventory: inv,
+      rawMaterials: buildRawMaterialsPayload(inv),
+      producedGoods: buildProducedGoodsPayload(inv),
+      machineryStatuses
     });
   } catch (err: any) {
     console.error('[Inventory Route Error]:', err);
     return res.status(err?.statusCode || 500).json({
       success: false,
-      error: 'Error al calcular y persistir las existencias en la base de datos: ' + (err?.message || String(err))
+      error: 'Error al consultar las existencias en la base de datos: ' + (err?.message || String(err))
     });
   }
 });
@@ -48894,6 +48869,16 @@ app.post('/api/raw-materials/rod-production-mode', requireAuth, async (req, res)
   try {
     const result = await executeWithIdempotency(idemKey, async (key) => {
       if (dbPool) {
+        const lvlCheckRes = await safeDbQuery(
+          `SELECT id, level FROM cuentas WHERE id = $1 OR LOWER(usuario) = LOWER($1) LIMIT 1`,
+          [studentId]
+        );
+        const targetLevel = Number(lvlCheckRes?.rows?.[0]?.level ?? (authUser as any).level ?? 1);
+        if (targetLevel !== 1) {
+          const err: any = new Error('La fabricación de varillas y selección de modo solo está disponible para empresas de Nivel 1.');
+          err.statusCode = 403;
+          throw err;
+        }
         const { inventory: inv } = await calculateAndPersistStudentProductionPg(studentId, {
           rodModeOverride: mode,
           idempotencyKey: key
@@ -48907,6 +48892,14 @@ app.post('/api/raw-materials/rod-production-mode', requireAuth, async (req, res)
       } else {
         return await runWithStudentInventoryMutex(studentId, async () => {
           const db = readDb();
+          const memUser = (db.users || []).find(
+            u => u.id === studentId || u.username?.toLowerCase() === studentId.toLowerCase()
+          );
+          if (Number(memUser?.level ?? 1) !== 1) {
+            const err: any = new Error('La fabricación de varillas y selección de modo solo está disponible para empresas de Nivel 1.');
+            err.statusCode = 403;
+            throw err;
+          }
           const inv = checkAndCalculateProduction(db, studentId);
           (inv as any).rodProductionMode = mode;
           inv.updatedAt = new Date().toISOString();
@@ -52931,7 +52924,17 @@ export {
   backfillInventoryMovementsFromOrders,
   readDb,
   atomicWriteDbFile,
-  invalidateTeacherPopupsCache
+  invalidateTeacherPopupsCache,
+  isManualChatInvoiceOrder,
+  isNonPhysicalServiceOrder,
+  isManualOrNonPhysicalOrder,
+  isOrderEligibleForInventoryCredit,
+  resolveMappedOrderInventoryCredited,
+  creditOrderMaterialsToInventory,
+  checkAndCalculateProduction,
+  calculateAndPersistStudentProductionPg,
+  parseRawMaterialOrderRow,
+  mapRawMaterialOrderListRowFromPg
 };
 
 if (process.env.CONTALAB_TEST_NO_LISTEN !== '1') {

@@ -28,7 +28,6 @@ import {
   TelecomContract,
   TelecomInvoice,
   OfficePurchaseOrder,
-  RawMaterialOrder,
   RawMaterialInventory,
   RawMaterialNaveInventory,
   FiniquitoData,
@@ -831,9 +830,8 @@ export default function CompanyDashboard({
     inventory?: RawMaterialInventory;
     machineryStatuses?: any[];
   } | null>(null);
-  const [userOrders, setUserOrders] = useState<RawMaterialOrder[]>([]);
-  const [isRefreshingInventory, setIsRefreshingInventory] = useState(false);
-  const [inventoryRefreshError, setInventoryRefreshError] = useState<string | null>(null);
+  const [isLoadingInventory, setIsLoadingInventory] = useState(false);
+  const [inventoryError, setInventoryError] = useState<string | null>(null);
   const isFetchingInventoryRef = useRef(false);
   const lastInventorySyncAtRef = useRef<number>(0);
 
@@ -1009,7 +1007,7 @@ export default function CompanyDashboard({
   const handleSetRodProductionMode = async (mode: 'estrella' | 'plana') => {
     try {
       setIsUpdatingRodMode(true);
-      setInventoryRefreshError(null);
+      setInventoryError(null);
       const res = await authFetch('/api/raw-materials/rod-production-mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1034,7 +1032,7 @@ export default function CompanyDashboard({
       }
     } catch (e: any) {
       console.error('Error al cambiar modo de producción de varillas:', e);
-      setInventoryRefreshError(e?.message || 'Error al cambiar el modo de producción de varillas.');
+      setInventoryError(e?.message || 'Error al cambiar el modo de producción de varillas.');
     } finally {
       setIsUpdatingRodMode(false);
     }
@@ -1199,48 +1197,6 @@ export default function CompanyDashboard({
           destEstrellaStock =
             inventoryData.producedGoods.producedScrewdriversUnits;
         }
-      } else {
-        const deliveredBoughtOrders = (userOrders || []).filter(
-          (o) =>
-            o.studentId === currentUser.id &&
-            ["entregado", "finalizado", "facturado"].includes(
-              o.status,
-            ),
-        );
-
-        deliveredBoughtOrders.forEach((ord) => {
-          if (ord.items && ord.items.length > 0) {
-            ord.items.forEach((it) => {
-              const titleLower = (
-                it.materialTitle ||
-                it.title ||
-                ""
-              ).toLowerCase();
-              if (
-                titleLower.includes("plana") ||
-                titleLower.includes("metal") ||
-                it.materialType === "metal"
-              ) {
-                destPlanaStock += it.quantity || 0;
-              } else {
-                destEstrellaStock += it.quantity || 0;
-              }
-            });
-          } else {
-            const titleLower = (
-              ord.materialTitle || ""
-            ).toLowerCase();
-            if (
-              titleLower.includes("plana") ||
-              titleLower.includes("metal") ||
-              ord.materialType === "metal"
-            ) {
-              destPlanaStock += ord.quantity || 0;
-            } else {
-              destEstrellaStock += ord.quantity || 0;
-            }
-          }
-        });
       }
 
       ironKgStock =
@@ -1561,13 +1517,14 @@ export default function CompanyDashboard({
   const fetchInventoryData = async () => {
     if (isFetchingInventoryRef.current) return;
     isFetchingInventoryRef.current = true;
-    setIsRefreshingInventory(true);
-    setInventoryRefreshError(null);
+    setIsLoadingInventory(true);
+    setInventoryError(null);
     try {
-      const [res, ordersRes] = await Promise.all([
-        authFetch(`/api/raw-materials/inventory?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken),
-        authFetch(`/api/raw-materials/orders?studentId=${encodeURIComponent(currentUser.id)}`, {}, currentUser.sessionToken),
-      ]);
+      const res = await authFetch(
+        `/api/raw-materials/inventory?studentId=${encodeURIComponent(currentUser.id)}`,
+        {},
+        currentUser.sessionToken,
+      );
       const invContentType = res.headers.get("content-type") || "";
       const json = invContentType.includes("application/json")
         ? await res.json().catch(() => ({}))
@@ -1575,20 +1532,8 @@ export default function CompanyDashboard({
 
       if (!res.ok || json.success === false) {
         throw new Error(
-          json?.error || "Error al calcular y actualizar las existencias en el servidor.",
+          json?.error || "Error al consultar las existencias almacenadas en el servidor.",
         );
-      }
-
-      let nextOrders: RawMaterialOrder[] | null = null;
-      if (ordersRes.ok) {
-        const ordContentType = ordersRes.headers.get("content-type") || "";
-        const ordersJson = ordContentType.includes("application/json")
-          ? await ordersRes.json().catch(() => ({}))
-          : {};
-        if (ordersJson.orders) {
-          nextOrders = ordersJson.orders;
-          setUserOrders(ordersJson.orders);
-        }
       }
 
       setInventoryData(json);
@@ -1598,7 +1543,6 @@ export default function CompanyDashboard({
         updateSessionData((prev) => ({
           ...prev,
           inventory: json.inventory,
-          rawMaterialOrders: nextOrders ?? prev.rawMaterialOrders,
           company: Array.isArray(json.machineryStatuses)
             ? {
                 ...prev.company,
@@ -1624,13 +1568,13 @@ export default function CompanyDashboard({
         }));
       }
     } catch (e: any) {
-      console.error("[CompanyDashboard] Error actualizando existencias:", e);
-      setInventoryRefreshError(
-        e?.message || "No se pudo actualizar el stock en la base de datos.",
+      console.error("[CompanyDashboard] Error consultando existencias:", e);
+      setInventoryError(
+        e?.message || "No se pudo consultar el stock almacenado en la base de datos.",
       );
     } finally {
       isFetchingInventoryRef.current = false;
-      setIsRefreshingInventory(false);
+      setIsLoadingInventory(false);
     }
   };
 
@@ -1934,7 +1878,6 @@ export default function CompanyDashboard({
       if (sessionData.inventory) {
         setInventoryData(buildInventoryDataFromSession(sessionData.inventory));
       }
-      setUserOrders(sessionData.rawMaterialOrders || []);
 
       if (sessionData.user?.balance !== undefined && onUserBalanceUpdatedRef.current) {
         const nextBalance = Number(sessionData.user.balance);
@@ -1964,16 +1907,15 @@ export default function CompanyDashboard({
     fetchInventoryData();
   }, [sessionData, isSessionLoading, isLoaded, sessionError, currentUser.id]);
 
-  // Calcular y sincronizar producción pendiente al entrar en la pestaña Existencias (Nivel 1),
-  // evitando duplicar la llamada si session-init o una actualización reciente ocurrió hace < 5s.
+  // Cargar existencias almacenadas (consulta de solo lectura) si todavía no constan en memoria al entrar en Existencias.
   useEffect(() => {
     if (activeTab !== "inventory") return;
-    if ((currentUser.level || 1) !== 1) return;
     if (isSessionLoading) return;
+    if (inventoryData) return;
     const latestSync = Math.max(lastSyncTimestamp || 0, lastInventorySyncAtRef.current || 0);
     if (latestSync > 0 && Date.now() - latestSync < 5000) return;
     fetchInventoryData();
-  }, [activeTab, currentUser.id, currentUser.level, isSessionLoading]);
+  }, [activeTab, currentUser.id, isSessionLoading, inventoryData]);
 
   const handleOpenDismissModal = async (emp: HiredEmployee) => {
     setDismissModalEmployee(emp);
@@ -3816,14 +3758,7 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                 const studentLevel = currentUser.level || 1;
                 const isLevel1 = studentLevel === 1;
 
-                // Calculate delivered orders purchased by student in Mercado
-                const deliveredBoughtOrders = userOrders.filter(
-                  (o) =>
-                    o.studentId === currentUser.id &&
-                    ["entregado", "finalizado", "facturado"].includes(o.status),
-                );
-
-                // Calculate Destornilladores con Punta Estrella and Destornilladores con Punta Plana
+                // Read finished goods exclusively from stored official inventory (no reconstruction from orders)
                 let destornilladoresEstrella = 0;
                 let destornilladoresPlana = 0;
 
@@ -3844,38 +3779,6 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                     destornilladoresEstrella =
                       inventoryData.producedGoods.producedScrewdriversUnits;
                   }
-                } else {
-                  deliveredBoughtOrders.forEach((ord) => {
-                    if (ord.items && ord.items.length > 0) {
-                      ord.items.forEach((it) => {
-                        const titleLower = (
-                          it.materialTitle || ""
-                        ).toLowerCase();
-                        if (
-                          titleLower.includes("plana") ||
-                          titleLower.includes("metal") ||
-                          it.materialType === "metal"
-                        ) {
-                          destornilladoresPlana += it.quantity || 0;
-                        } else {
-                          destornilladoresEstrella += it.quantity || 0;
-                        }
-                      });
-                    } else {
-                      const titleLower = (
-                        ord.materialTitle || ""
-                      ).toLowerCase();
-                      if (
-                        titleLower.includes("plana") ||
-                        titleLower.includes("metal") ||
-                        ord.materialType === "metal"
-                      ) {
-                        destornilladoresPlana += ord.quantity || 0;
-                      } else {
-                        destornilladoresEstrella += ord.quantity || 0;
-                      }
-                    }
-                  });
                 }
 
                 const destornilladoresHierro = destornilladoresEstrella;
@@ -3911,24 +3814,23 @@ Gasto total de personal para la empresa: ${formatNumber(totalGrossSum + totalSSC
                             : "Consulta tu stock de mercaderías adquiridas en el Mercado y el historial de recepciones de mercancía."}
                         </p>
                       </div>
-                      <button
-                        onClick={() => fetchInventoryData()}
-                        disabled={isRefreshingInventory}
-                        className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition flex items-center gap-2 shadow-xs cursor-pointer self-start sm:self-auto"
-                      >
-                        <RefreshCw className={`w-4 h-4 ${isRefreshingInventory ? "animate-spin" : ""}`} />
-                        <span>{isRefreshingInventory ? "Actualizando stock..." : "Actualizar stock"}</span>
-                      </button>
                     </div>
 
-                    {inventoryRefreshError && (
+                    {!inventoryData && isLoadingInventory && (
+                      <div className="bg-slate-50 border border-slate-200 text-slate-700 px-4 py-3 rounded-xl text-xs font-medium flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-slate-500 animate-spin shrink-0" />
+                        <span>Cargando existencias almacenadas...</span>
+                      </div>
+                    )}
+
+                    {inventoryError && (
                       <div className="bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-xl text-xs font-medium flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2">
                           <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                          <span>{inventoryRefreshError}</span>
+                          <span>{inventoryError}</span>
                         </div>
                         <button
-                          onClick={() => setInventoryRefreshError(null)}
+                          onClick={() => setInventoryError(null)}
                           className="text-red-500 hover:text-red-700 font-bold cursor-pointer"
                           aria-label="Cerrar aviso de error"
                         >
